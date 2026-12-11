@@ -1,0 +1,252 @@
+import { realpathSync } from 'node:fs';
+import type { JsonValue } from '../ledger/events.js';
+import type { Ledger } from '../ledger/ledger.js';
+import { withKernelGit, type KernelGit } from '../handoff/git.js';
+import { WorktreeBusyError, WorktreeWriterLock } from '../handoff/writer-lock.js';
+import { isSquashMerged } from '../merge/squash.js';
+import { TaskStateMachine } from '../state/state-machine.js';
+import type { TaskStatus } from '../state/status.js';
+import type { ObservedWorker, ReconcileOrca } from './orca.js';
+
+export type ReconcileReason = 'periodic' | 'wake_from_sleep' | 'startup';
+
+export interface RecoveredCommitRequest {
+  taskId: string;
+  repoPath: string;
+  commit: string;
+  baseCommit: string | null;
+}
+
+export interface ReconcilerOptions {
+  intervalMs?: number;
+  wakeThresholdMs?: number;
+  clock?: () => number;
+  tempRoot?: string;
+  verifyRecoveredCommit?: (candidate: RecoveredCommitRequest) => boolean | Promise<boolean>;
+  onError?: (error: unknown) => void;
+}
+
+export interface ReconcileReport {
+  reason: ReconcileReason;
+  reclaimed: string[];
+  recoveredMerges: string[];
+  settledExecutions: string[];
+  cleanedWorkers: string[];
+  errors: { subject: string; message: string }[];
+}
+
+type TaskRow = { taskId: string; repoPath: string; defaultBranch: string; status: TaskStatus; verdict: string | null;
+  verdictEvidence: string | null; fencingToken: number };
+type ExecutionRow = TaskRow & { executionId: string; dispatchId: string; executionToken: number;
+  worktreePath: string | null; baseCommit: string | null; wipCommit: string | null };
+
+const terminal = new Set<TaskStatus>(['done', 'failed', 'cancelled']);
+const oid = /^(?:[a-f\d]{40}|[a-f\d]{64})$/i;
+const finishedTerminals = new Set(['reclaimable', 'release_pending', 'retained', 'release_unknown']);
+
+function verifiedHead(task: TaskRow): string | null {
+  if (task.verdict !== 'verified' || !task.verdictEvidence) return null;
+  const evidence = JSON.parse(task.verdictEvidence) as { headCommit?: unknown } | null;
+  return typeof evidence?.headCommit === 'string' && oid.test(evidence.headCommit) ? evidence.headCommit : null;
+}
+
+export class Reconciler {
+  private readonly state: TaskStateMachine;
+  private readonly locks = new WorktreeWriterLock();
+  private readonly clock: () => number;
+  private readonly intervalMs: number;
+  private readonly wakeThresholdMs: number;
+  private previousTick: number | undefined;
+  private timer: NodeJS.Timeout | undefined;
+  private active: Promise<ReconcileReport> | undefined;
+
+  constructor(private readonly ledger: Ledger, private readonly orca: ReconcileOrca, private readonly options: ReconcilerOptions = {}) {
+    this.state = new TaskStateMachine(ledger);
+    this.intervalMs = options.intervalMs ?? 240_000;
+    this.wakeThresholdMs = options.wakeThresholdMs ?? 480_000;
+    this.clock = options.clock ?? Date.now;
+    if (!Number.isSafeInteger(this.intervalMs) || this.intervalMs < 1 || this.intervalMs > 2_147_483_647
+      || !Number.isSafeInteger(this.wakeThresholdMs) || this.wakeThresholdMs < 1) throw new RangeError('Invalid reconciliation interval');
+    const previous = ledger.db.prepare("SELECT ts FROM events WHERE event_type = 'reconcile.cycle_completed' ORDER BY seq DESC LIMIT 1").get();
+    if (typeof previous?.ts === 'number') this.previousTick = previous.ts;
+  }
+
+  start(): Promise<ReconcileReport> {
+    if (!this.timer) {
+      this.timer = setInterval(() => { void this.tick().catch((error: unknown) => this.options.onError?.(error)); }, this.intervalMs);
+      this.timer.unref();
+    }
+    return this.tick('startup');
+  }
+
+  async stop(): Promise<void> {
+    clearInterval(this.timer);
+    this.timer = undefined;
+    await this.active;
+  }
+
+  tick(defaultReason: 'periodic' | 'startup' = 'periodic'): Promise<ReconcileReport> {
+    const elapsed = this.previousTick === undefined ? 0 : this.clock() - this.previousTick;
+    return this.reconcile(elapsed > Math.max(this.intervalMs * 2, this.wakeThresholdMs) ? 'wake_from_sleep' : defaultReason);
+  }
+
+  reconcile(reason: ReconcileReason): Promise<ReconcileReport> {
+    if (this.active) return this.active;
+    const now = this.clock();
+    if (reason === 'wake_from_sleep') this.ledger.appendEvent({ ts: now, entityType: 'kernel', entityId: 'reconciler',
+      eventType: 'reconcile.wake_detected', payload: { previousTick: this.previousTick ?? null, now } });
+    this.previousTick = now;
+    this.active = this.run(reason, now).finally(() => { this.active = undefined; });
+    return this.active;
+  }
+
+  private async run(reason: ReconcileReason, now: number): Promise<ReconcileReport> {
+    const report: ReconcileReport = { reason, reclaimed: this.state.reclaimExpiredLeases(now).map(({ id }) => id),
+      recoveredMerges: [], settledExecutions: [], cleanedWorkers: [], errors: [] };
+    const reportError = (subject: string, error: unknown): void => {
+      const message = error instanceof Error ? error.message : String(error);
+      report.errors.push({ subject, message: message.slice(0, 1200) });
+    };
+    const merging = this.ledger.db.prepare(`
+      SELECT t.id AS taskId, p.repo_path AS repoPath, p.default_branch AS defaultBranch, t.status,
+        t.verdict, t.verdict_evidence_json AS verdictEvidence, t.fencing_token AS fencingToken
+      FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.status = 'merging' OR (t.status = 'ready_to_merge' AND EXISTS (
+        SELECT 1 FROM events e WHERE e.task_id = t.id AND e.fencing_token = t.fencing_token
+          AND e.event_type = 'lease.reclaimed' AND json_extract(e.payload_json, '$.fromStatus') = 'merging'
+      )) ORDER BY t.id
+    `).all() as unknown as TaskRow[];
+    for (const task of merging) {
+      try {
+        if (await this.recoverMerge(task)) report.recoveredMerges.push(task.taskId);
+      } catch (error) {
+        if (!(error instanceof WorktreeBusyError)) reportError(task.taskId, error);
+      }
+    }
+
+    let inventory: ObservedWorker[] = [];
+    try { inventory = await this.orca.listWorkers(); } catch (error) { reportError('orca_inventory', error); }
+    const observations = new Map(inventory.map((worker) => [worker.dispatchId, worker]));
+    const known = this.ledger.db.prepare(`
+      SELECT e.id AS executionId,e.dispatch_id AS dispatchId,e.fencing_token AS executionToken,e.worktree_path AS worktreePath,
+        e.base_commit AS baseCommit,e.wip_commit AS wipCommit,t.id AS taskId,t.verdict,t.verdict_evidence_json AS verdictEvidence,
+        t.status,t.fencing_token AS fencingToken,p.repo_path AS repoPath,p.default_branch AS defaultBranch,e.status AS executionStatus
+      FROM executions e JOIN tasks t ON t.id=e.task_id JOIN projects p ON p.id=t.project_id
+      WHERE e.dispatch_id IS NOT NULL ORDER BY e.started_at,e.id
+    `).all() as unknown as (ExecutionRow & { executionStatus: string })[];
+    const duplicates = new Set<string>();
+    const ids = new Set<string>();
+    for (const { dispatchId } of known) {
+      if (ids.has(dispatchId)) duplicates.add(dispatchId);
+      ids.add(dispatchId);
+    }
+    for (const execution of known) {
+      const { dispatchId, executionId, taskId, executionToken } = execution;
+      if (duplicates.has(dispatchId)) continue;
+      const active = execution.executionStatus === 'starting' || execution.executionStatus === 'running';
+      try {
+        let worker = observations.get(dispatchId);
+        if (active && (!worker || worker.state === 'unknown')) worker = await this.orca.inspectWorker(dispatchId);
+        if (!worker || worker.dispatchId !== dispatchId) continue;
+        const current = this.state.getTask(taskId);
+        const orphan = terminal.has(current.status) || current.fencingToken > executionToken;
+        if (orphan && (worker.state === 'live' || (worker.state === 'exited' && finishedTerminals.has(worker.terminalState ?? '')))) {
+          if (await this.cleanOrphan(execution, worker)) {
+            report.cleanedWorkers.push(dispatchId);
+            worker = { ...worker, state: 'exited' };
+          }
+        }
+        if (active && (worker.state === 'missing' || worker.state === 'exited')) {
+          const proof = await this.inspectLost(execution);
+          if (this.state.reconcileLostExecution({ taskId, executionId, dispatchId, fencingToken: executionToken },
+            proof.completed ? 'completed' : 'reconciled_lost', { ...proof, orcaState: worker.state }, this.clock())) report.settledExecutions.push(executionId);
+        }
+      } catch (error) { reportError(dispatchId, error); }
+    }
+    this.ledger.appendEvent({ ts: this.clock(), entityType: 'kernel', entityId: 'reconciler', eventType: 'reconcile.cycle_completed',
+      payload: { reason, reclaimed: report.reclaimed.length, recoveredMerges: report.recoveredMerges.length,
+        settledExecutions: report.settledExecutions.length, cleanedWorkers: report.cleanedWorkers.length, errors: report.errors.length } });
+    return report;
+  }
+
+  private async cleanOrphan(execution: ExecutionRow, worker: ObservedWorker): Promise<boolean> {
+    const recorded = this.ledger.db.prepare(`SELECT 1 FROM events WHERE entity_type='dispatch' AND entity_id=?
+      AND event_type='reconcile.orphan_worker_cleaned' LIMIT 1`).get(worker.dispatchId);
+    if (recorded) return false;
+    if (worker.state === 'live' && !(await this.orca.stopWorker(worker.dispatchId))) return false;
+    if (!(await this.orca.releaseWorker(worker.dispatchId))) return false;
+    this.ledger.appendEvent({ entityType: 'dispatch', entityId: worker.dispatchId, taskId: execution.taskId,
+      fencingToken: execution.executionToken, ts: this.clock(), eventType: 'reconcile.orphan_worker_cleaned',
+      payload: { executionId: execution.executionId, dispatchId: worker.dispatchId } });
+    return true;
+  }
+
+  private async inspectLost(execution: ExecutionRow): Promise<{ completed: boolean; git: JsonValue }> {
+    if (!execution.worktreePath) return { completed: false, git: null };
+    try {
+      return await withKernelGit(this.options.tempRoot, async (git) => {
+        const path = execution.worktreePath!;
+        const head = await git.commitOid(path, 'HEAD');
+        const clean = await git.isClean(path);
+        const completed = clean && head !== execution.baseCommit && (head === verifiedHead(execution)
+          || Boolean(await this.options.verifyRecoveredCommit?.({ taskId: execution.taskId, repoPath: path,
+            commit: head, baseCommit: execution.baseCommit })));
+        return { completed, git: { head, clean, worktreePath: path } };
+      });
+    } catch (error) {
+      return { completed: false, git: { error: error instanceof Error ? error.message : String(error) } };
+    }
+  }
+
+  private async recoverMerge(task: TaskRow): Promise<boolean> {
+    const ownerId = 'kernel-reconciler';
+    const evidence = verifiedHead(task);
+    const saved = this.ledger.db.prepare(`SELECT wip_commit AS commitId,base_commit AS baseCommit FROM executions
+      WHERE task_id=? AND wip_commit IS NOT NULL ORDER BY started_at DESC LIMIT 1`).get(task.taskId) as
+      { commitId: string; baseCommit: string | null } | undefined;
+    const commit = evidence ?? saved?.commitId;
+    if (!commit || (!evidence && !this.options.verifyRecoveredCommit) || !oid.test(commit)) return false;
+    const writer = this.locks.acquire(task.repoPath, { ownerId, fencingToken: Math.max(task.fencingToken, 1) });
+    try {
+      return await withKernelGit(this.options.tempRoot, async (git) => {
+        const path = writer.worktreePath;
+        const ref = task.defaultBranch.startsWith('refs/heads/') ? task.defaultBranch : `refs/heads/${task.defaultBranch}`;
+        const head = await git.commitOid(path, ref);
+        if (!evidence && !(await this.options.verifyRecoveredCommit?.({ taskId: task.taskId, repoPath: path,
+          commit, baseCommit: saved?.baseCommit ?? null }))) return false;
+        const matches = await git.isAncestor(path, commit, head) || await isSquashMerged({ repoPath: path,
+          sourceCommit: commit, targetCommit: head, tempRoot: git.directory });
+        if (!matches || head !== await git.commitOid(path, ref)) return false;
+        await this.repairPublishedCheckout(git, path, ref, head);
+        const now = this.clock();
+        let active = this.state.getTask(task.taskId);
+        if (active.status !== task.status || active.fencingToken !== task.fencingToken) return false;
+        if (active.status === 'ready_to_merge') {
+          const busy = this.ledger.db.prepare(`SELECT 1 FROM tasks WHERE status='merging' AND lease_expires_at>?
+            AND project_id=(SELECT project_id FROM tasks WHERE id=?) LIMIT 1`).get(now, task.taskId);
+          if (busy) return false;
+          active = this.state.transitionTask(task.taskId, 'merging', { ownerId, leaseDurationMs: 10_000, nowMs: now });
+        }
+        if (active.status !== 'merging' || !active.leaseOwner || active.leaseExpiresAt === null || active.leaseExpiresAt <= now) return false;
+        this.state.transitionTask(task.taskId, 'done', { ownerId: active.leaseOwner, fencingToken: active.fencingToken, nowMs: now });
+        for (const eventType of ['reconcile.merge_recovered', 'merge.completed']) {
+          this.ledger.appendEvent({ entityType: 'task', entityId: task.taskId, taskId: task.taskId, ts: now,
+            fencingToken: active.fencingToken, eventType, payload: { commit, integratedHead: head, recovered: true } });
+        }
+        return true;
+      });
+    } finally { writer.release(); }
+  }
+
+  private async repairPublishedCheckout(git: KernelGit, path: string, ref: string, head: string): Promise<void> {
+    if (await git.isClean(path)) return;
+    const checkedOut = (await git.run(path, ['symbolic-ref', '-q', 'HEAD']).catch(() => '')).trim();
+    if (checkedOut !== ref || realpathSync((await git.run(path, ['rev-parse', '--show-toplevel'])).trim()) !== realpathSync(path)) return;
+    if (await git.run(path, ['diff-files', '--name-only', '-z']) || await git.run(path, ['ls-files', '--others', '--exclude-standard', '-z'])) return;
+    const subject = (await git.run(path, ['reflog', 'show', '-1', '--format=%gs', ref])).trim();
+    if (subject !== 'Publish verified agent integration') return;
+    const before = await git.commitOid(path, `${ref}@{1}`);
+    if ((await git.run(path, ['write-tree'])).trim() === (await git.run(path, ['rev-parse', `${before}^{tree}`])).trim()) {
+      await git.run(path, ['read-tree', '-m', '-u', before, head]);
+    }
+  }
+}

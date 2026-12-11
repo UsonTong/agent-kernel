@@ -1,0 +1,193 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import type { Ledger } from '../ledger/ledger.js';
+import type { Scheduler } from '../scheduler/scheduler.js';
+import { CompletionEventHub, type CompletionEventHubOptions } from './event-hub.js';
+import { createMcpHandler, rpcError } from './mcp.js';
+import { apiError, ApiError, integer, KernelApiService, object } from './service.js';
+import { EventSocket, rejectUpgrade, upgradeKey } from './websocket.js';
+
+export interface KernelApiOptions extends CompletionEventHubOptions {
+  ledger: Ledger;
+  token: string;
+  scheduler?: Scheduler;
+  host?: string;
+  port?: number;
+  allowedHosts?: readonly string[];
+  allowedOrigins?: readonly string[];
+}
+
+const loopback = new Set(['localhost', '127.0.0.1', '[::1]']);
+const bodyLimit = 1024 * 1024;
+const utf8 = new TextDecoder('utf-8', { fatal: true });
+
+function json(response: ServerResponse, status: number, value: unknown): void {
+  const body = JSON.stringify(value);
+  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+  response.end(body);
+}
+
+async function readBody(request: IncomingMessage): Promise<unknown> {
+  if (Number(request.headers['content-length']) > bodyLimit) throw new ApiError(413, 'Request body is too large');
+  // Do not destroy the underlying socket when a chunked body exceeds the limit.
+  return new Promise((resolve, reject) => {
+    const parts: Buffer[] = [];
+    let length = 0;
+    let oversized = false;
+    request.on('data', (part: Buffer) => {
+      length += part.length;
+      if (length <= bodyLimit) parts.push(part);
+      else if (!oversized) { oversized = true; parts.length = 0; reject(new ApiError(413, 'Request body is too large')); }
+    });
+    request.once('error', reject);
+    request.once('end', () => {
+      if (length > bodyLimit) { reject(new ApiError(413, 'Request body is too large')); return; }
+      try { resolve(length ? JSON.parse(utf8.decode(Buffer.concat(parts))) : undefined); }
+      catch { reject(new ApiError(400, 'Malformed JSON')); }
+    });
+  });
+}
+
+function isLoopbackOrigin(origin: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    return parsed.protocol === 'http:' && loopback.has(parsed.hostname) && parsed.origin === origin;
+  } catch { return false; }
+}
+
+function idFromPath(value: string): string {
+  try {
+    const id = decodeURIComponent(value);
+    if (!id.trim() || id.length > 200 || id.includes('\0')) throw new Error('Invalid identifier');
+    return id;
+  } catch { throw new ApiError(400, 'Malformed identifier'); }
+}
+
+function requestUrl(request: IncomingMessage): URL {
+  if (!request.url?.startsWith('/') || request.url.startsWith('//')) throw new ApiError(400, 'Invalid request target');
+  return new URL(request.url, 'http://kernel.invalid');
+}
+
+export function createKernelApiServer(options: KernelApiOptions) {
+  if (typeof options.token !== 'string' || !options.token || /\s/.test(options.token)) throw new TypeError('A non-empty bearer token is required');
+  const hash = createHash('sha256').update(options.token).digest();
+  const allowedHosts = new Set((options.allowedHosts ?? []).map((value) => value.toLowerCase()));
+  const allowedOrigins = options.allowedOrigins === undefined ? undefined : new Set(options.allowedOrigins);
+  const sockets = new Set<EventSocket>();
+  const hub = new CompletionEventHub(options.ledger, options);
+  const service = new KernelApiService(options.ledger, options.scheduler, () => hub.notify());
+  const mcp = createMcpHandler(service);
+  const server = createServer({ headersTimeout: 15_000, requestTimeout: 15_000, keepAliveTimeout: 5000, maxHeaderSize: 16_384 }, handle);
+
+  function authorize(request: IncomingMessage): 401 | 403 | null {
+    const auth = request.headersDistinct.authorization;
+    const match = auth?.length === 1 ? /^Bearer ([^\s,]+)$/i.exec(auth[0]!) : null;
+    const incoming = createHash('sha256').update(match?.[1] ?? '').digest();
+    const valid = timingSafeEqual(hash, incoming);
+    if (!match || !valid) return 401;
+
+    const address = server.address() as AddressInfo | null;
+    const hosts = request.headersDistinct.host;
+    const host = hosts?.length === 1 ? hosts[0]!.toLowerCase() : '';
+    if (!host || (!allowedHosts.has(host) && ![...loopback].some((name) => `${name}:${address?.port}` === host))) return 403;
+    const origins = request.headersDistinct.origin;
+    if (origins && (origins.length !== 1 || !(allowedOrigins ? allowedOrigins.has(origins[0]!) : isLoopbackOrigin(origins[0]!)))) return 403;
+    return null;
+  }
+
+  function deny(response: ServerResponse, status: 401 | 403): void {
+    if (status === 401) response.setHeader('WWW-Authenticate', 'Bearer');
+    json(response, status, { error: status === 401 ? 'Unauthorized' : 'Forbidden' });
+  }
+
+  function handle(request: IncomingMessage, response: ServerResponse): void {
+    const denied = authorize(request);
+    if (denied) { deny(response, denied); request.resume(); return; }
+    void route(request, response).catch((error: unknown) => {
+      const failure = apiError(error);
+      if (failure.status === 500) options.onError?.(error);
+      if (!response.headersSent && !response.destroyed) json(response, failure.status, { error: failure.message });
+    });
+  }
+
+  async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    const url = requestUrl(request);
+    const path = url.pathname;
+    const method = request.method;
+    const query = Object.fromEntries(url.searchParams);
+    if (path === '/mcp') {
+      if (method !== 'POST') { response.setHeader('Allow', 'POST'); json(response, 405, { error: 'Method not allowed' }); return; }
+      let body: unknown;
+      try { body = await readBody(request); } catch (error) {
+        if (error instanceof ApiError && error.status === 400) { json(response, 400, rpcError(null, -32700, 'Parse error')); return; }
+        throw error;
+      }
+      const result = mcp(body);
+      if (result.body) json(response, result.status, result.body);
+      else { response.writeHead(result.status); response.end(); }
+      return;
+    }
+    if (method === 'GET') {
+      switch (path) {
+        case '/health': json(response, 200, service.health()); return;
+        case '/api/projects': json(response, 200, service.listProjects()); return;
+        case '/api/tasks': json(response, 200, service.listTasks(query)); return;
+        case '/api/decisions': json(response, 200, service.listDecisions(query)); return;
+        case '/api/events': json(response, 200, service.pollEvents(query)); return;
+      }
+    }
+    if (method === 'POST') {
+      if (path === '/api/projects') { json(response, 201, service.registerProject(object(await readBody(request)))); return; }
+      if (path === '/api/tasks') { json(response, 201, service.enqueueTask(object(await readBody(request)))); return; }
+      const action = /^\/api\/tasks\/([^/]+)\/(defer|pause|resume)$/.exec(path);
+      if (action) { json(response, 200, service.taskAction(idFromPath(action[1]!), action[2] as 'defer' | 'pause' | 'resume',
+        object((await readBody(request)) ?? {}))); return; }
+      const decision = /^\/api\/decisions\/([^/]+)\/answer$/.exec(path);
+      if (decision) { json(response, 200, service.answerDecision(idFromPath(decision[1]!), object(await readBody(request)))); return; }
+    }
+    throw new ApiError(404, 'Not found');
+  }
+
+  server.on('checkContinue', (request, response) => {
+    const denied = authorize(request);
+    if (denied) { deny(response, denied); request.resume(); return; }
+    response.writeContinue();
+    handle(request, response);
+  });
+  server.on('upgrade', (request, socket, head) => {
+    const denied = authorize(request);
+    if (denied) { rejectUpgrade(socket, denied, denied === 401 ? 'Unauthorized' : 'Forbidden'); return; }
+    try {
+      const url = requestUrl(request);
+      if (url.pathname !== '/ws') { rejectUpgrade(socket, 404, 'Not Found'); return; }
+      const key = upgradeKey(request);
+      if (!key) { rejectUpgrade(socket, 400, 'Bad Request'); return; }
+      const cursor = url.searchParams.get('afterSeq');
+      const afterSeq = cursor === null ? undefined : integer(cursor, 'afterSeq', 0);
+      const client = new EventSocket(socket, hub, key, afterSeq, head, () => sockets.delete(client));
+      sockets.add(client);
+    } catch { rejectUpgrade(socket, 400, 'Bad Request'); }
+  });
+
+  return {
+    server, hub,
+    listen(): Promise<AddressInfo> {
+      return new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(options.port ?? 0, options.host ?? '127.0.0.1', () => {
+          server.removeListener('error', reject);
+          resolve(server.address() as AddressInfo);
+        });
+      });
+    },
+    async close(): Promise<void> {
+      for (const client of sockets) client.close();
+      await Promise.all([hub.close(), new Promise<void>((resolve, reject) => {
+        if (!server.listening) { resolve(); return; }
+        server.close((error) => error ? reject(error) : resolve());
+      })]);
+    },
+  };
+}

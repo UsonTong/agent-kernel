@@ -1,0 +1,261 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { request } from 'node:http';
+import { connect, type Socket } from 'node:net';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createKernelApiServer, Ledger, ObservableLedger, type CompletionReceiver, type KernelApiOptions } from '../src/index.js';
+
+const token = 'test-bearer-fixture';
+const auth = { Authorization: `Bearer ${token}` };
+
+async function fixture(t: TestContext, settings: Partial<KernelApiOptions> = {}) {
+  const root = mkdtempSync(join(process.cwd(), '.test-tmp-api-'));
+  const ledger = new ObservableLedger(join(root, 'ledger.sqlite'));
+  const api = createKernelApiServer({ ledger, token, pollIntervalMs: 10, ...settings });
+  const { port } = await api.listen();
+  t.after(async () => { await api.close(); ledger.close(); rmSync(root, { recursive: true }); });
+  return { ledger, api, port };
+}
+
+function http(port: number, path: string, options: { method?: string; headers?: Record<string, string>; body?: unknown } = {}):
+  Promise<{ status: number; body: any }> {
+  return new Promise((resolve, reject) => {
+    const body = options.body === undefined ? undefined : JSON.stringify(options.body);
+    const req = request({ host: '127.0.0.1', port, path, method: options.method ?? 'GET', headers: {
+      ...options.headers, ...(body === undefined ? {} : { 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(body)) }),
+    } }, (res) => {
+      const parts: Buffer[] = [];
+      res.on('data', (part: Buffer) => parts.push(part));
+      res.on('error', reject);
+      res.on('end', () => {
+        const text = Buffer.concat(parts).toString('utf8');
+        resolve({ status: res.statusCode!, body: text ? JSON.parse(text) : null });
+      });
+    });
+    req.on('error', reject);
+    req.setTimeout(6000, () => req.destroy(new Error('HTTP fixture timed out')));
+    req.end(body);
+  });
+}
+
+function masked(opcode: number, value: Buffer, fin = true): Buffer {
+  const mask = Buffer.from([4, 7, 9, 13]);
+  const size = value.length;
+  const header = Buffer.alloc(size < 126 ? 2 : size < 65536 ? 4 : 10);
+  header[0] = (fin ? 0x80 : 0) | opcode;
+  header[1] = 0x80 | (size < 126 ? size : size < 65536 ? 126 : 127);
+  if (header.length === 4) header.writeUInt16BE(size, 2);
+  if (header.length === 10) header.writeBigUInt64BE(BigInt(size), 2);
+  const encoded = Buffer.from(value.map((byte, index) => byte ^ mask[index % mask.length]!));
+  return Buffer.concat([header, mask, encoded]);
+}
+
+class RawSocket {
+  private buffer: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+  constructor(readonly socket: Socket) {
+    socket.on('data', (chunk: Buffer) => { this.buffer = Buffer.concat([this.buffer, chunk]); });
+    socket.on('error', () => {});
+  }
+
+  private async until<T>(read: () => T | undefined): Promise<T> {
+    const signal = AbortSignal.timeout(8000);
+    for (;;) {
+      const value = read();
+      if (value !== undefined) return value;
+      if (this.socket.destroyed) throw new Error('WebSocket fixture closed before the expected reply');
+      await once(this.socket, 'data', { signal });
+    }
+  }
+
+  headers(): Promise<string> {
+    return this.until(() => {
+      const end = this.buffer.indexOf('\r\n\r\n');
+      if (end === -1) return undefined;
+      const result = this.buffer.subarray(0, end).toString('ascii');
+      this.buffer = this.buffer.subarray(end + 4);
+      return result;
+    });
+  }
+
+  frame(): Promise<{ opcode: number; payload: Buffer }> {
+    return this.until(() => {
+      if (this.buffer.length < 2) return undefined;
+      assert.equal(this.buffer[1]! & 0x80, 0, 'Server frames are unmasked');
+      const opcode = this.buffer[0]! & 0xf;
+      let length = this.buffer[1]!;
+      let offset = 2;
+      if (length === 126) {
+        if (this.buffer.length < 4) return undefined;
+        length = this.buffer.readUInt16BE(2); offset = 4;
+      } else if (length === 127) {
+        if (this.buffer.length < 10) return undefined;
+        length = Number(this.buffer.readBigUInt64BE(2)); offset = 10;
+      }
+      if (this.buffer.length < offset + length) return undefined;
+      const payload = this.buffer.subarray(offset, offset + length);
+      this.buffer = this.buffer.subarray(offset + length);
+      return { opcode, payload };
+    });
+  }
+
+  async event() {
+    const response = await this.frame();
+    assert.equal(response.opcode, 1);
+    return JSON.parse(response.payload.toString('utf8')) as { seq: number; eventId: string; eventType: string; taskId: string | null; payload: unknown };
+  }
+}
+
+async function websocket(port: number, path: string, headers: Record<string, string>, first?: Buffer) {
+  const socket = connect(port, '127.0.0.1');
+  const client = new RawSocket(socket);
+  await once(socket, 'connect');
+  const lines = [`GET ${path} HTTP/1.1`, `Host: ${headers.Host ?? `127.0.0.1:${port}`}`, 'Upgrade: websocket', 'Connection: Upgrade',
+    'Sec-WebSocket-Version: 13', 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+    ...Object.entries(headers).filter(([name]) => name !== 'Host').map(([name, value]) => `${name}: ${value}`), '', ''];
+  socket.write(Buffer.concat([Buffer.from(lines.join('\r\n')), ...(first ? [first] : [])]));
+  return { client, headers: await client.headers() };
+}
+
+test('requires constant-time bearer authentication and validates Host and Origin across every transport', async (t) => {
+  const f = await fixture(t);
+  const init = { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } };
+  const authCases: Record<string, string>[] = [{}, { Authorization: 'Bearer wrong' }, { Authorization: 'Basic wrong' }];
+  for (const headers of authCases) {
+    assert.equal((await http(f.port, '/health', { headers })).status, 401);
+    assert.equal((await http(f.port, '/mcp', { method: 'POST', headers, body: init })).status, 401);
+    const ws = await websocket(f.port, '/ws', headers);
+    assert.match(ws.headers, /^HTTP\/1\.1 401 Unauthorized/);
+    assert.doesNotMatch(ws.headers, /Sec-WebSocket-Accept/i);
+    ws.client.socket.destroy();
+  }
+  for (const headers of [{ ...auth, Host: 'untrusted.local' }, { ...auth, Origin: 'https://untrusted.local' }]) {
+    assert.equal((await http(f.port, '/health', { headers })).status, 403);
+    assert.equal((await http(f.port, '/mcp', { method: 'POST', headers, body: init })).status, 403);
+    const ws = await websocket(f.port, '/ws', headers as Record<string, string>);
+    assert.match(ws.headers, /^HTTP\/1\.1 403 Forbidden/);
+    assert.doesNotMatch(ws.headers, /Sec-WebSocket-Accept/i);
+    ws.client.socket.destroy();
+  }
+  assert.equal((await http(f.port, '/health', { headers: { ...auth, Origin: 'http://localhost:1234' } })).status, 200);
+});
+
+function decision(ledger: Ledger, id: string, taskId: string | null): void {
+  ledger.db.prepare(`INSERT INTO decision_cards (id,project_id,task_id,kind,title,context_md,question,options_json,created_at)
+    VALUES (?,'p',?,'review','Review','','Which?','["a","b"]',0)`).run(id, taskId);
+}
+
+test('runs project, task, decision and cursor operations through SQLite REST endpoints', async (t) => {
+  const { port, ledger } = await fixture(t);
+  const post = (path: string, body?: unknown) => http(port, path, { headers: auth, method: 'POST', body });
+  const get = (path: string) => http(port, path, { headers: auth });
+  assert.equal((await post('/api/projects', { id: 'p', name: 'Test', repoPath: '/repo', verifyCommand: 'pnpm test' })).status, 201);
+  assert.equal((await get('/api/projects')).body[0].id, 'p');
+  assert.equal((await post('/api/tasks', { id: 't', projectId: 'p', title: 'Task', spec: { provider: 'codex' } })).status, 201);
+  assert.equal((await get('/api/tasks?status=queued&projectId=p')).body[0].spec.provider, 'codex');
+  const deferred = await post('/api/tasks/t/defer');
+  assert.equal(deferred.status, 200);
+  assert.deepEqual(deferred.body, { queueOrder: 2, deferCount: 1 });
+  assert.equal((await post('/api/tasks/t/pause')).body.status, 'paused');
+  assert.equal((await get('/api/tasks?status=queued')).body.length, 0);
+  assert.equal((await post('/api/tasks/t/resume')).body.status, 'queued');
+  decision(ledger, 'd', 't');
+  assert.equal((await get('/health')).body.pendingDecisions, 1);
+  assert.deepEqual((await get('/api/decisions')).body[0].options, ['a', 'b']);
+  assert.equal((await post('/api/decisions/d/answer', { answer: 'a' })).body.status, 'answered');
+  assert.equal((await post('/api/decisions/d/answer', { answer: 'a' })).status, 200);
+  assert.equal((await post('/api/decisions/d/answer', { answer: 'b' })).status, 409);
+  assert.equal((await get('/api/decisions')).body.length, 0);
+  const first = (await get('/api/events?afterSeq=0&limit=2')).body;
+  assert.deepEqual(first.map((event: { eventType: string }) => event.eventType), ['project.registered', 'task.enqueued']);
+  const rest = (await get(`/api/events?afterSeq=${first[1].seq}&limit=100`)).body;
+  assert.deepEqual(rest.map((event: { eventType: string }) => event.eventType), ['task.deferred', 'task.transitioned', 'task.transitioned', 'decision.answered']);
+});
+
+test('MCP initializes, lists tools, enqueues tasks and answers decisions over authenticated JSON-RPC', async (t) => {
+  const { port, ledger } = await fixture(t);
+  const rpc = (id: number, method: string, params?: unknown) => http(port, '/mcp', { headers: auth, method: 'POST',
+    body: { jsonrpc: '2.0', id, method, params } });
+  assert.equal((await rpc(1, 'initialize', { protocolVersion: '2025-06-18' })).body.result.protocolVersion, '2025-06-18');
+  const initialized = await http(port, '/mcp', { headers: auth, method: 'POST', body: { jsonrpc: '2.0', method: 'notifications/initialized' } });
+  assert.deepEqual(initialized, { status: 202, body: null });
+  const list = (await rpc(2, 'tools/list')).body.result.tools.map(({ name }: { name: string }) => name);
+  for (const name of ['kernel_status','list_projects','register_project','list_tasks','enqueue_task','defer_task','pause_task',
+    'resume_task','list_decisions','answer_decision','poll_events']) assert.ok(list.includes(name));
+  const call = async (id: number, name: string, args: unknown) => JSON.parse((await rpc(id, 'tools/call', { name, arguments: args })).body.result.content[0].text);
+  assert.equal((await call(3, 'register_project', { id: 'p', name: 'MCP', repoPath: '/repo', verifyCommand: 'test' })).id, 'p');
+  assert.equal((await call(4, 'enqueue_task', { id: 'task', projectId: 'p', title: 'queued over MCP' })).status, 'queued');
+  decision(ledger, 'd', 'task');
+  assert.equal((await call(5, 'answer_decision', { decisionId: 'd', answer: 'accept' })).answerText, 'accept');
+  assert.equal((await call(6, 'poll_events', { afterSeq: 0 })).at(-1).eventType, 'decision.answered');
+});
+
+test('pushes live events and replays every disconnected event in sequence across pages and concurrent appends', async (t) => {
+  const { ledger, port } = await fixture(t);
+  const first = await websocket(port, '/ws?afterSeq=0', auth);
+  const separate = new Ledger(ledger.path);
+  const publish = (id: string, connection: Ledger = ledger, value = 'done') => connection.appendEvent({
+    entityType: 'task', entityId: id, eventId: id, eventType: 'merge.completed', payload: { value },
+  });
+  try {
+    assert.match(first.headers, /^HTTP\/1\.1 101 Switching Protocols/);
+    assert.match(first.headers, /Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK\+xOo=/);
+    const value = 'x'.repeat(70_000);
+    const published = publish('first', ledger, value);
+    const live = await first.client.event();
+    assert.deepEqual(live.payload, { value });
+    assert.equal(live.seq, published.seq);
+    assert.equal(live.eventId, 'first');
+    assert.equal(live.eventType, 'merge.completed');
+    assert.equal(live.taskId, null);
+    first.client.socket.write(masked(9, Buffer.from('ping')));
+    assert.deepEqual(await first.client.frame(), { opcode: 10, payload: Buffer.from('ping') });
+    const done = once(first.client.socket, 'close');
+    first.client.socket.destroy();
+    await done;
+    const missed = Array.from({ length: 142 }, (_, index) => publish(`missed-${index}`, separate).seq);
+    const resumed = await websocket(port, `/ws?afterSeq=${live.seq}`, auth);
+    try {
+      const later = publish('later', separate).seq;
+      const received: number[] = [];
+      for (let index = 0; index <= missed.length; index++) received.push((await resumed.client.event()).seq);
+      assert.deepEqual(received, [...missed, later]);
+      resumed.client.socket.write(masked(8, Buffer.from([3, 232])));
+      assert.equal((await resumed.client.frame()).opcode, 8);
+    } finally { resumed.client.socket.destroy(); }
+
+    const text = JSON.stringify({ type: 'subscribe', afterSeq: live.seq, pad: 'a'.repeat(70_000) });
+    const fragmented = Buffer.concat([masked(1, Buffer.from(text.slice(0, 3500)), false), masked(0, Buffer.from(text.slice(3500)))]);
+    const subscribed = await websocket(port, '/ws', auth, fragmented);
+    try { assert.equal((await subscribed.client.event()).seq, missed[0]); }
+    finally { subscribed.client.socket.destroy(); }
+  } finally { first.client.socket.destroy(); separate.close(); }
+});
+
+test('persists callback retry across a server restart and reuses the idempotency key', async (t) => {
+  const f = await fixture(t);
+  const attempts: { key: string; attempt: number }[] = [];
+  const receiver: CompletionReceiver = { id: 'receiver', retryDelayMs: 300, async deliver(_, context) {
+    attempts.push({ key: context.idempotencyKey, attempt: context.attempt });
+    if (context.attempt === 1) throw new Error('transient recipient error');
+  } };
+  const first = createKernelApiServer({ ledger: f.ledger, token, receivers: [receiver], pollIntervalMs: 10 });
+  const check = async (type: string) => {
+    const until = Date.now() + 5000;
+    while (Date.now() < until) {
+      if (f.ledger.queryEvents().some(({ eventType }) => eventType === type)) return;
+      await delay(10);
+    }
+    assert.fail(`Expected delivery event ${type}`);
+  };
+  try {
+    f.ledger.appendEvent({ entityType: 'task', entityId: 'fixture', eventType: 'task.completed' });
+    await check('notification.delivery_failed');
+  } finally { await first.close(); }
+  const restarted = createKernelApiServer({ ledger: f.ledger, token, receivers: [receiver], pollIntervalMs: 10 });
+  try { await check('notification.delivered'); } finally { await restarted.close(); }
+  assert.deepEqual(attempts.map(({ attempt }) => attempt), [1, 2]);
+  assert.equal(attempts[0]?.key, attempts[1]?.key);
+});

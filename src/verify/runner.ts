@@ -18,6 +18,16 @@ const checks: readonly VerificationCheckId[] = [
   'new_commit', 'sensitive_paths', 'protected_files', 'source_test_refs', 'clean_commands', 'cross_model_review',
 ];
 
+async function waitForGit<const T extends readonly Promise<unknown>[]>(operations: T) {
+  try {
+    return await Promise.all(operations);
+  } catch (error) {
+    // A sibling Git process can still hold its working directory open on Windows.
+    await Promise.allSettled(operations);
+    throw error;
+  }
+}
+
 function errorMessage(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).slice(0, 1000);
 }
@@ -99,7 +109,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     const hooks = join(directory, 'empty-hooks');
     await mkdir(hooks);
     const git = new VerificationGit(resolve(request.repoPath), hooks);
-    const [base, head] = await Promise.all([git.resolveCommit(request.baseCommit), git.resolveCommit(request.headCommit)]);
+    const [base, head] = await waitForGit([git.resolveCommit(request.baseCommit), git.resolveCommit(request.headCommit)]);
     evidence.baseCommit = base;
     evidence.headCommit = head;
     if (base === head || !(await git.isAncestor(base, head))) {
@@ -108,7 +118,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     setCheck('passed', 'The candidate is a new descendant of the baseline');
 
     current = 'sensitive_paths';
-    const [baseTree, headTree, history] = await Promise.all([git.tree(base), git.tree(head), git.historyPaths(base, head)]);
+    const [baseTree, headTree, history] = await waitForGit([git.tree(base), git.tree(head), git.historyPaths(base, head)]);
     const changed = changedPaths(baseTree, headTree);
     const sensitive = sensitivePaths([...changed, ...history]);
     if (sensitive.length) return finish('falsified', 'The candidate changes sensitive configuration', sensitive);

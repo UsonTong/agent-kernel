@@ -198,6 +198,48 @@ export class TaskStateMachine {
     });
   }
 
+  /** Kernel-only settlement after the exact dispatch was confirmed missing or exited. */
+  reconcileLostExecution(observed: { taskId: string; executionId: string; fencingToken: number; dispatchId: string },
+    outcome: 'reconciled_lost' | 'completed', evidence: JsonValue, nowMs: number): boolean {
+    return writeTransaction(this.ledger.db, () => {
+      timestamp(nowMs);
+      const task = this.getTask(observed.taskId);
+      const result = this.ledger.db.prepare(`
+        UPDATE executions SET status = ?, finished_at = ?, failure_class = ?
+        WHERE id = ? AND task_id = ? AND fencing_token = ? AND dispatch_id = ? AND status IN ('starting', 'running')
+      `).run(outcome, nowMs, outcome === 'reconciled_lost' ? 'unknown' : null,
+        observed.executionId, observed.taskId, observed.fencingToken, observed.dispatchId);
+      if (result.changes === 0) return false;
+
+      let active = task;
+      const ownsCurrent = task.fencingToken === observed.fencingToken && task.leaseExpiresAt !== null
+        && task.leaseExpiresAt > nowMs && task.leaseOwner !== null;
+      const move = (status: TaskStatus, release = false): void => {
+        const previous = active;
+        active = this.setTaskState(task.id, status, release ? null : previous.leaseOwner,
+          release ? null : previous.leaseExpiresAt, release, nowMs);
+        this.appendTaskEvent(active, 'task.transitioned', {
+          fromStatus: previous.status, toStatus: status, previousFencingToken: previous.fencingToken,
+          reason: 'worker_reconciliation',
+        });
+      };
+      if (ownsCurrent && (active.status === 'claimed' || active.status === 'running' || active.status === 'verifying')) {
+        if (outcome === 'completed') {
+          if (active.status === 'claimed') move('running');
+          if (active.status === 'running') move('verifying');
+          move('ready_to_merge', true);
+        } else {
+          // A vanished worker in claimed has never begun work and returns to the primary queue.
+          move(active.status === 'claimed' ? 'queued' : 'rework_queued', true);
+        }
+      }
+      this.ledger.appendEvent({ entityType: 'execution', entityId: observed.executionId, taskId: task.id,
+        ts: nowMs, fencingToken: observed.fencingToken, eventType: 'reconcile.execution_reconciled',
+        payload: { dispatchId: observed.dispatchId, outcome, evidence, taskStatus: active.status } });
+      return true;
+    });
+  }
+
   recordVerdict(taskId: string, verdict: Verdict, evidence: JsonValue, opts: LeaseWriteOptions): void {
     writeTransaction(this.ledger.db, () => {
       const nowMs = timestamp(opts.nowMs);
