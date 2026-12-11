@@ -38,3 +38,16 @@ export type {
   VerificationResult, VerifyCommitRequest,
 } from './verify/contract.js';
 export { verifyCommit } from './verify/runner.js';
+export { WorktreeWriterLock, WorktreeBusyError, InvalidWorktreeWriterError } from './handoff/writer-lock.js';
+export type { WriterCredentials, WorktreeWriteLease } from './handoff/writer-lock.js';
+export { createWipCheckpoint } from './handoff/checkpoint.js';
+export type { WipCheckpoint, WipCheckpointOptions, CheckpointPersistence } from './handoff/checkpoint.js';
+export { prepareHandoff, executeHandoff, claimHandoff } from './handoff/handoff.js';
+export type {
+  QuotaBudgetGuard, HandoffContext, HandoffClaimOptions, HandoffPacket, HandoffResult, HandoffDependencies, HandoffEscalation,
+} from './handoff/handoff.js';
+export { MergeCoordinator, ProjectMergeBusyError } from './merge/coordinator.js';
+export type { MergeTaskOptions, MergeTaskResult } from './merge/coordinator.js';
+export type { MergeStrategy } from './merge/integration.js';
+export { isSquashMerged } from './merge/squash.js';
+export type { SquashMergeQuery } from './merge/squash.js';
