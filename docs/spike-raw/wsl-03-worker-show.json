@@ -1,0 +1,1 @@
+{"ok":true,"result":{"dispatchId":"ctx_a7aa68c9d029","taskId":"task_d75ad803fbf3","runId":"run_bc94637a0c86","state":"starting","stage":"server_record","server":"wsl-kernel","asOf":"2026-12-11T04:33:11Z","note":"wsl-kernel's state as of 2026-12-11T04:33:11Z. wsl-kernel last answered 11 s ago. Its output is kept only on wsl-kernel.","waitingOnHuman":"unknown"}}

@@ -1,0 +1,59 @@
+{
+  "id": "dec50f36-6e9e-4c56-8d7d-a251117f5229",
+  "ok": true,
+  "result": {
+    "terminal": {
+      "handle": "term_3495f512-66d1-455a-9c64-c048d3e5a15f",
+      "status": "running",
+      "tail": [
+        "  Welcome to Codex, OpenAI's command-line coding agent",
+        "  Choose how you want to use Codex.",
+        "> 1. Sign in with ChatGPT",
+        "     Usage included with Plus, Pro, Business, and Enterprise plans",
+        "  2. Sign in with Device Code",
+        "     Sign in from another device with a one-time code",
+        "  3. Sign in another way",
+        "     Use an API key or another provider",
+        "  Press enter to continue"
+      ],
+      "truncated": false,
+      "limited": false,
+      "oldestCursor": "0",
+      "nextCursor": "1",
+      "latestCursor": "1",
+      "returnedLineCount": 9,
+      "tailRows": [
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wr

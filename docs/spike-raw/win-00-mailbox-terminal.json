@@ -1,0 +1,22 @@
+{
+  "id": "9faaa5b3-1879-4a7b-b420-1ec29c1258eb",
+  "ok": true,
+  "result": {
+    "terminal": {
+      "processId": 47456,
+      "handle": "term_696cf02c-bb93-4ff7-b30f-03c9a4103445",
+      "tabId": "21d48044-af4a-40f5-9cfa-fb2c5f52299b",
+      "paneKey": "21d48044-af4a-40f5-9cfa-fb2c5f52299b:6f474f37-e9e9-4fa5-90a3-17eaa2765070",
+      "ptyId": "f0d5a85f-669e-4869-8326-f899f7f4b2ce::C:/Users/SC990785/projects/agent-kernel@@6b2db235",
+      "worktreeId": "f0d5a85f-669e-4869-8326-f899f7f4b2ce::C:/Users/SC990785/projects/agent-kernel",
+      "title": "spike-kernel-mailbox",
+      "executionHostId": "local",
+      "incarnationId": "507f3e2f-7f3f-46c8-a28e-c85a02508588",
+      "hostPlatform": "win32",
+      "surface": "visible"
+    }
+  },
+  "_meta": {
+    "runtimeId": "499d0896-b1a3-4825-b160-02c5a9705a73"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "id": "8b1cb649-064d-4dd1-bd4a-1ac2a46711a9",
+  "ok": true,
+  "result": {
+    "removed": true,
+    "branchDeleted": true,
+    "branchDeleteOutcome": "deleted"
+  },
+  "_meta": {
+    "runtimeId": "71e25266-c723-41d9-ae42-cc39eede1d42"
+  }
+}

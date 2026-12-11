@@ -1,0 +1,16 @@
+{
+  "id": "b289b46c-7ba6-45c7-ba53-46f7e8c0127a",
+  "ok": true,
+  "result": {
+    "removed": true,
+    "branchDeleted": true,
+    "branchDeleteOutcome": "deleted",
+    "catalogVersion": {
+      "epoch": "93f10f78-06d1-480b-88fc-2cace5b35c47",
+      "sequence": 84
+    }
+  },
+  "_meta": {
+    "runtimeId": "499d0896-b1a3-4825-b160-02c5a9705a73"
+  }
+}

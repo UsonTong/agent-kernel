@@ -1,0 +1,28 @@
+{
+  "id": "2f318972-d243-44bc-9d9a-162d8e331d6e",
+  "ok": true,
+  "result": {
+    "repo": {
+      "id": "36937a48-7278-4104-8c26-2c9e6230a4e8",
+      "path": "/home/agent/wt/spike-repo",
+      "displayName": "spike-repo",
+      "badgeColor": "#737373",
+      "addedAt": 1796963582947,
+      "kind": "git",
+      "externalWorktreeVisibilityLegacy": false,
+      "gitUsername": "",
+      "hookSettings": {
+        "mode": "auto",
+        "setupRunPolicy": "run-by-default",
+        "setupAgentStartupPolicy": "start-immediately",
+        "scripts": {
+          "setup": "",
+          "archive": ""
+        }
+      }
+    }
+  },
+  "_meta": {
+    "runtimeId": "71e25266-c723-41d9-ae42-cc39eede1d42"
+  }
+}

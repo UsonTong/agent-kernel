@@ -237,4 +237,27 @@ fi
 ln -sfn "$ORCA_DIR" "$ORCA_ROOT/current"
 ln -sfn "$ORCA_ROOT/current/bin/orca-ide" /usr/local/bin/orca-ide
 
+# orca serve 以 agent 身份作为 systemd user 服务运行（AI CLI 因此跑在 agent 下，用 agent 的登录态）。
+# 端口用 6790：Windows 端 Orca 桌面占用 0.0.0.0:6768，WSL 的 localhost 转发若也用 6768 会撞车。
+ORCA_PORT="${ORCA_PORT:-6790}"
+log "orca serve user service (agent, 127.0.0.1:${ORCA_PORT})"
+if [ "$(ps -p 1 -o comm=)" = systemd ]; then
+  AUID=$(id -u "$AGENT_USER")
+  as_agent mkdir -p "$AH/.config/systemd/user/orca-serve.service.d"
+  write_if_changed "$AH/.config/systemd/user/orca-serve.service.d/agent-kernel.conf" 644 "$AGENT_USER:$AGENT_USER" <<'EOF'
+# managed by agent-kernel: 版本锁定变量 + 主人填写的 CLI 凭证（KEY=VALUE 格式）
+[Service]
+EnvironmentFile=/etc/environment
+EnvironmentFile=-%h/.config/agent-env
+EOF
+  UNIT="$AH/.config/systemd/user/orca-serve.service"
+  if ! grep -qs -- "--port ${ORCA_PORT} " "$UNIT" || ! grep -qs "$ORCA_ROOT/current/bin/orca-ide" "$UNIT"; then
+    runuser -l "$AGENT_USER" -c "XDG_RUNTIME_DIR=/run/user/$AUID orca-ide serve service install --port $ORCA_PORT --bind 127.0.0.1 --pairing-address 127.0.0.1 --command $ORCA_ROOT/current/bin/orca-ide"
+  fi
+  runuser -l "$AGENT_USER" -c "XDG_RUNTIME_DIR=/run/user/$AUID systemctl --user daemon-reload && XDG_RUNTIME_DIR=/run/user/$AUID systemctl --user enable --now orca-serve.service" >/dev/null 2>&1 || true
+  note "$(runuser -l "$AGENT_USER" -c "XDG_RUNTIME_DIR=/run/user/$AUID orca-ide serve service status" 2>&1 | head -1)"
+else
+  note "systemd 未运行，跳过（wsl --shutdown 后重跑本脚本）"
+fi
+
 log "done. 如果 /etc/wsl.conf 有变化，需要在 Windows 侧执行 wsl --shutdown 再重新进入。"

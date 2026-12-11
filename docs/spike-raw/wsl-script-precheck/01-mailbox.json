@@ -1,0 +1,22 @@
+{
+  "id": "d7dab7a3-97a3-4011-a378-bb9bce2c24b6",
+  "ok": true,
+  "result": {
+    "terminal": {
+      "processId": 1598,
+      "handle": "term_6ac650b2-1d8a-4c95-994a-54f02715563c",
+      "tabId": "555239a4-be31-4a4d-b0ed-4076fb379f44",
+      "paneKey": "555239a4-be31-4a4d-b0ed-4076fb379f44:df2bce90-9af7-425d-af2b-8c1de6a72a05",
+      "ptyId": "36937a48-7278-4104-8c26-2c9e6230a4e8::/home/agent/wt/spike-repo@@a0667b12",
+      "worktreeId": "36937a48-7278-4104-8c26-2c9e6230a4e8::/home/agent/wt/spike-repo",
+      "title": "spike-kernel-mailbox",
+      "executionHostId": "local",
+      "incarnationId": "58948409-ecdb-45a8-8e91-cfaaf39523c9",
+      "hostPlatform": "linux",
+      "surface": "background"
+    }
+  },
+  "_meta": {
+    "runtimeId": "71e25266-c723-41d9-ae42-cc39eede1d42"
+  }
+}

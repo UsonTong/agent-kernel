@@ -80,7 +80,8 @@ echo "== Orca runtime"
 check "orca-ide = ${ORCA_VERSION}"      bash -c "[ \"\$(orca-ide --version 2>/dev/null)\" = '${ORCA_VERSION}' ]"
 if [ $WITH_ORCA = 1 ]; then
   check "orca serve user service active (agent)" bash -c 'runuser -u agent -- env XDG_RUNTIME_DIR=/run/user/$(id -u agent) systemctl --user is-active orca-serve.service'
-  check "orca status (agent) reachable"          bash -c 'runuser -l agent -c "orca-ide status --json" | grep -q "\"reachable\": *true\|\"runtime\""'
+  check "orca runtime ready + reachable (agent)" bash -c 'runuser -l agent -c "orca-ide status --json" | jq -e ".result.runtime.state == \"ready\" and .result.runtime.reachable == true" >/dev/null'
+  check "orca serve listens on 127.0.0.1:6790"   bash -c 'ss -ltn | grep -q "127.0.0.1:6790 "'
 fi
 
 if [ $WITH_LOGIN = 1 ]; then
