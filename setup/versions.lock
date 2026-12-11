@@ -1,0 +1,24 @@
+# agent-kernel 阶段 0：WSL 内工具与 CLI 的锁定版本。
+# 格式：KEY=VALUE（可被 bash `source`）。wsl-bootstrap.sh 按此安装，wsl-check.sh 按此核对。
+# 升级流程：先改这里（版本 + sha256）→ 重跑 wsl-bootstrap.sh → 跑 wsl-check.sh 和冒烟测试 → 提交。
+
+# 发行版
+DISTRO=Ubuntu-24.04
+
+# 基础工具链
+NODE_MAJOR=22
+PNPM_VERSION=10.34.10
+GIT_MIN_VERSION=2.43
+
+# 四家 AI CLI（2026-12-11 与 Windows 端核对：claude 2.1.335 / codex 0.177.0 / agy 1.5.28 / grok 1.0.106）
+# 注：任务书写的 agy 是 1.5.25，但 Windows 端 agy 已自动更新到 1.5.28，这里跟随实际值。
+CLAUDE_CODE_VERSION=2.1.335          # npm @anthropic-ai/claude-code（npm registry 做完整性校验）
+CODEX_VERSION=0.177.0                # npm @openai/codex
+AGY_VERSION=1.5.28                   # github.com/google-antigravity/antigravity-cli release
+AGY_SHA256_LINUX_X64=b648a39bbab6d15c9b8516395cc59a14e39ae6c3ead23dc7f9d98cfe37371613   # GitHub asset digest
+GROK_VERSION=1.0.106                 # https://x.ai/cli/grok-<ver>-linux-x86_64
+GROK_SHA256_LINUX_X64=73e6e0dcb737e85ead1f463073fae12662262493e4bbc4df5368042ae0bfa1cd  # 首次下载时记录（官方不发布 .sha256）
+
+# Orca 无头运行时（与 Windows 桌面端同版本）
+ORCA_VERSION=1.4.304
+ORCA_SERVER_SHA256_LINUX_X64=575ae9ba9e9cd4e9099000146a9082e8e7e9bbe5f150f230b824f13571e7f68c  # orca-server-sha256sums.txt
