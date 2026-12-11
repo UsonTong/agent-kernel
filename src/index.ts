@@ -10,3 +10,17 @@ export {
   ExecutionLeaseConflictError, InvalidStateTransitionError, LeaseExpiredError,
   StaleFencingTokenError, TaskNotClaimableError, TaskNotFoundError,
 } from './state/errors.js';
+export { Scheduler, TaskNotDeferrableError } from './scheduler/scheduler.js';
+export type {
+  CandidateSkip, DispatchPlan, SchedulerOptions, SchedulingBlock, SchedulingCandidate, TickResult,
+} from './scheduler/scheduler.js';
+export { OrcaAdapter } from './orca/adapter.js';
+export type {
+  OrcaAdapterOptions, OrcaCapabilities, OrcaWorkerEvent, OrcaWorkerOutput, OrcaWorkerReadOptions,
+} from './orca/adapter.js';
+export {
+  ExecFileOrcaCommandRunner, OrcaCommandError, OrcaStartOutcomeUnknownError,
+  OrcaUnavailableError, OrcaVersionMismatchError, OrcaWorkerBlockedError,
+} from './orca/runner.js';
+export type { OrcaCommandFailure, OrcaCommandOptions, OrcaCommandRunner, OrcaRecord } from './orca/runner.js';
+export type { OrcaWorkerHandle, StartRequestMode, WorkerStartRequest } from './orca/start.js';

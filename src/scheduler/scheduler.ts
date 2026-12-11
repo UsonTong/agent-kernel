@@ -1,0 +1,247 @@
+import type { JsonValue } from '../ledger/events.js';
+import type { Ledger } from '../ledger/ledger.js';
+import { writeTransaction } from '../ledger/transaction.js';
+import { InvalidStateTransitionError, TaskNotClaimableError, TaskNotFoundError } from '../state/errors.js';
+import { TaskStateMachine, type TaskLeaseState, type TransitionOptions } from '../state/state-machine.js';
+import type { TaskStatus } from '../state/status.js';
+
+export interface SchedulingCandidate {
+  taskId: string;
+  projectId: string;
+  spec: JsonValue;
+}
+
+export interface SchedulerOptions {
+  ownerId?: string;
+  leaseDurationMs?: number;
+  maxGlobalCoding?: number;
+  maxPendingReview?: number;
+  maxPerProvider?: number | Readonly<Record<string, number>>;
+  routeProvider?: (candidate: SchedulingCandidate) => string | undefined;
+}
+
+export type SchedulingBlock = 'scheduler_paused' | 'pending_review_backpressure';
+export type CandidateSkip = 'global_concurrency' | 'project_concurrency' | 'provider_concurrency'
+  | 'no_provider' | 'task_no_longer_claimable';
+
+export interface DispatchPlan extends SchedulingCandidate {
+  provider: string;
+  task: TaskLeaseState;
+}
+
+export interface TickResult {
+  dispatches: DispatchPlan[];
+  skipped: { taskId: string; reason: CandidateSkip }[];
+  reclaimed: TaskLeaseState[];
+  blockedReason: SchedulingBlock | null;
+}
+
+export class TaskNotDeferrableError extends Error {
+  constructor(readonly taskId: string, readonly status: TaskStatus) {
+    super(`Task ${taskId} cannot be deferred in status ${status}`);
+    this.name = 'TaskNotDeferrableError';
+  }
+}
+
+interface CandidateRow {
+  taskId: string;
+  projectId: string;
+  specJson: string;
+  maxConcurrency: number;
+}
+
+interface ProviderReservation {
+  provider: string;
+  fencingToken: number;
+}
+
+const codingStatuses = "'claimed', 'running', 'verifying'";
+const queuedStatuses = "'queued', 'rework_queued'";
+
+function nonnegativeInteger(value: number, name: string): number {
+  if (!Number.isSafeInteger(value) || value < 0) throw new RangeError(`${name} must be a non-negative safe integer`);
+  return value;
+}
+
+function readProvider(spec: JsonValue): string | undefined {
+  if (spec && typeof spec === 'object' && !Array.isArray(spec)
+    && typeof spec.provider === 'string' && spec.provider.trim()) return spec.provider.trim();
+  return undefined;
+}
+
+/** One Scheduler instance owns the dispatch loop for a kernel. */
+export class Scheduler {
+  private paused = false;
+  private readonly state: TaskStateMachine;
+  private readonly reservations = new Map<string, ProviderReservation>();
+  private readonly ownerId: string;
+  private readonly leaseDurationMs: number;
+  private readonly maxGlobalCoding: number;
+  private readonly maxPendingReview: number;
+  private readonly defaultProviderLimit: number;
+  private readonly providerLimits: ReadonlyMap<string, number>;
+  private readonly routeProvider: NonNullable<SchedulerOptions['routeProvider']>;
+
+  constructor(private readonly ledger: Ledger, options: SchedulerOptions = {}) {
+    this.state = new TaskStateMachine(ledger);
+    this.ownerId = options.ownerId ?? 'kernel-scheduler';
+    if (!this.ownerId.trim()) throw new TypeError('Scheduler ownerId must be non-empty');
+    this.leaseDurationMs = nonnegativeInteger(options.leaseDurationMs ?? 30_000, 'leaseDurationMs');
+    if (this.leaseDurationMs === 0) throw new RangeError('leaseDurationMs must be positive');
+    this.maxGlobalCoding = nonnegativeInteger(options.maxGlobalCoding ?? 3, 'maxGlobalCoding');
+    this.maxPendingReview = nonnegativeInteger(options.maxPendingReview ?? 2, 'maxPendingReview');
+    this.defaultProviderLimit = nonnegativeInteger(
+      typeof options.maxPerProvider === 'number' ? options.maxPerProvider : 2, 'maxPerProvider',
+    );
+    this.providerLimits = new Map(Object.entries(typeof options.maxPerProvider === 'object' ? options.maxPerProvider : {})
+      .map(([provider, limit]) => [provider, nonnegativeInteger(limit, `maxPerProvider.${provider}`)]));
+    this.routeProvider = options.routeProvider ?? (() => 'codex');
+  }
+
+  pause(): void {
+    this.paused = true;
+  }
+
+  resume(): void {
+    this.paused = false;
+  }
+
+  pauseProject(projectId: string, nowMs: number): void {
+    this.setProjectStatus(projectId, 'paused', nowMs);
+  }
+
+  resumeProject(projectId: string, nowMs: number): void {
+    this.setProjectStatus(projectId, 'active', nowMs);
+  }
+
+  pauseTask(taskId: string, opts?: TransitionOptions): TaskLeaseState {
+    return this.state.transitionTask(taskId, 'paused', opts);
+  }
+
+  resumeTask(taskId: string, opts?: TransitionOptions): TaskLeaseState {
+    const task = this.state.getTask(taskId);
+    if (task.status !== 'paused') throw new InvalidStateTransitionError(taskId, task.status, 'queued');
+    return this.state.transitionTask(taskId, 'queued', opts);
+  }
+
+  deferTask(taskId: string, nowMs: number): { queueOrder: number; deferCount: number } {
+    nonnegativeInteger(nowMs, 'nowMs');
+    return writeTransaction(this.ledger.db, () => {
+      const task = this.state.getTask(taskId);
+      if (task.status !== 'queued' && task.status !== 'rework_queued') {
+        throw new TaskNotDeferrableError(taskId, task.status);
+      }
+      const deferred = this.ledger.db.prepare(`
+        UPDATE tasks
+        SET queue_order = (SELECT COALESCE(MAX(queue_order), 0) + 1 FROM tasks),
+          defer_count = defer_count + 1, updated_at = ?
+        WHERE id = ? RETURNING queue_order AS queueOrder, defer_count AS deferCount
+      `).get(nowMs, taskId) as { queueOrder: number; deferCount: number };
+      this.ledger.appendEvent({
+        ts: nowMs, entityType: 'task', entityId: taskId, taskId,
+        fencingToken: task.fencingToken, eventType: 'task.deferred', payload: { ...deferred },
+      });
+      return { ...deferred };
+    });
+  }
+
+  tick(nowMs: number): TickResult {
+    const outcome: TickResult = {
+      reclaimed: this.state.reclaimExpiredLeases(nowMs), dispatches: [], skipped: [], blockedReason: null,
+    };
+    if (this.paused) return { ...outcome, blockedReason: 'scheduler_paused' };
+    if (this.pendingReviewCount() >= this.maxPendingReview) {
+      return { ...outcome, blockedReason: 'pending_review_backpressure' };
+    }
+
+    const coding = this.ledger.db.prepare(`
+      SELECT id, project_id AS projectId, fencing_token AS fencingToken FROM tasks WHERE status IN (${codingStatuses})
+    `).all() as { id: string; projectId: string; fencingToken: number }[];
+    const projectCounts = new Map<string, number>();
+    for (const { projectId } of coding) projectCounts.set(projectId, (projectCounts.get(projectId) ?? 0) + 1);
+    const providerCounts = this.providerCounts(new Map(coding.map(({ id, fencingToken }) => [id, fencingToken])));
+    const candidates = this.ledger.db.prepare(`
+      SELECT t.id AS taskId, t.project_id AS projectId, t.spec_json AS specJson, p.max_concurrency AS maxConcurrency
+      FROM tasks t JOIN projects p ON p.id = t.project_id
+      WHERE p.status = 'active' AND t.status IN (${queuedStatuses})
+      ORDER BY t.priority DESC, t.queue_order ASC, t.created_at ASC, t.id ASC
+    `).all() as unknown as CandidateRow[];
+
+    let codingTotal = coding.length;
+    for (const { taskId, projectId, maxConcurrency, specJson } of candidates) {
+      const projectCount = projectCounts.get(projectId) ?? 0;
+      if (codingTotal >= this.maxGlobalCoding || projectCount >= maxConcurrency) {
+        outcome.skipped.push({ taskId, reason: codingTotal >= this.maxGlobalCoding ? 'global_concurrency' : 'project_concurrency' });
+        continue;
+      }
+      const candidate = { taskId, projectId, spec: JSON.parse(specJson) as JsonValue };
+      const provider = readProvider(candidate.spec) ?? this.routeProvider(candidate)?.trim();
+      if (!provider) {
+        outcome.skipped.push({ taskId, reason: 'no_provider' });
+        continue;
+      }
+      const providerCount = providerCounts.get(provider) ?? 0;
+      if (providerCount >= (this.providerLimits.get(provider) ?? this.defaultProviderLimit)) {
+        outcome.skipped.push({ taskId, reason: 'provider_concurrency' });
+        continue;
+      }
+
+      try {
+        const task = this.state.claimTask(taskId, this.ownerId, this.leaseDurationMs, nowMs);
+        this.reservations.set(taskId, { provider, fencingToken: task.fencingToken });
+        outcome.dispatches.push({ ...candidate, provider, task });
+        codingTotal += 1;
+        projectCounts.set(projectId, projectCount + 1);
+        providerCounts.set(provider, providerCount + 1);
+      } catch (error) {
+        if (!(error instanceof TaskNotClaimableError || error instanceof TaskNotFoundError)) throw error;
+        outcome.skipped.push({ taskId, reason: 'task_no_longer_claimable' });
+      }
+    }
+    return outcome;
+  }
+
+  private pendingReviewCount(): number {
+    const result = this.ledger.db.prepare(`
+      SELECT COUNT(*) AS total FROM (
+        SELECT id FROM tasks WHERE status = 'needs_decision'
+        UNION SELECT task_id FROM decision_cards WHERE status = 'open' AND task_id IS NOT NULL
+        UNION ALL SELECT NULL FROM decision_cards WHERE status = 'open' AND task_id IS NULL
+      )
+    `).get() as { total: number };
+    return result.total;
+  }
+
+  private providerCounts(codingTokens: ReadonlyMap<string, number>): Map<string, number> {
+    const active = this.ledger.db.prepare(`
+      SELECT provider, COUNT(*) AS total FROM executions WHERE status IN ('starting', 'running') GROUP BY provider
+    `).all() as { provider: string; total: number }[];
+    const counts = new Map(active.map(({ provider, total }) => [provider, total]));
+    const hasExecution = this.ledger.db.prepare('SELECT 1 FROM executions WHERE task_id = ? AND fencing_token = ? LIMIT 1');
+    for (const [taskId, { provider, fencingToken }] of this.reservations) {
+      if (codingTokens.get(taskId) !== fencingToken || hasExecution.get(taskId, fencingToken)) {
+        this.reservations.delete(taskId);
+      } else {
+        counts.set(provider, (counts.get(provider) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }
+
+  private setProjectStatus(projectId: string, status: 'active' | 'paused', nowMs: number): void {
+    nonnegativeInteger(nowMs, 'nowMs');
+    writeTransaction(this.ledger.db, () => {
+      const project = this.ledger.db.prepare('SELECT status FROM projects WHERE id = ?').get(projectId);
+      if (!project) throw new Error(`Project ${projectId} does not exist`);
+      if (project.status === status) return;
+      if (project.status !== 'active' && project.status !== 'paused') {
+        throw new Error(`Project ${projectId} cannot change scheduling status from ${String(project.status)}`);
+      }
+      this.ledger.db.prepare('UPDATE projects SET status = ?, updated_at = ? WHERE id = ?').run(status, nowMs, projectId);
+      this.ledger.appendEvent({
+        ts: nowMs, entityType: 'project', entityId: projectId,
+        eventType: status === 'paused' ? 'project.paused' : 'project.resumed', payload: { status },
+      });
+    });
+  }
+}
