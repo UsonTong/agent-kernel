@@ -24,3 +24,17 @@ export {
 } from './orca/runner.js';
 export type { OrcaCommandFailure, OrcaCommandOptions, OrcaCommandRunner, OrcaRecord } from './orca/runner.js';
 export type { OrcaWorkerHandle, StartRequestMode, WorkerStartRequest } from './orca/start.js';
+export { classifyFailure } from './routing/failures.js';
+export type { FailureSignal, FailureCategory, FailureClassification } from './routing/failures.js';
+export { parseResetTime } from './routing/usage-limit.js';
+export { ExecFileQuotaCommandRunner, probeAgyUsage, probeCodexRateLimits, probeProviderQuota, parseAgyUsage, parseCodexRateLimits } from './routing/quota.js';
+export type { ProviderQuota, QuotaProvider, QuotaWindow, QuotaCommandRunner, QuotaCommandOptions, QuotaProbeOptions } from './routing/quota.js';
+export { ProviderBudget } from './routing/budget.js';
+export type { BudgetOptions, DispatchBudgetBlock, DispatchBudgetOptions, HandoffBlock, ProviderBudgetLimit } from './routing/budget.js';
+export { decideRework } from './verify/contract.js';
+export type {
+  AcceptanceContract, CommandEvidence, CrossModelReviewer, CrossModelReviewRequest, CrossModelReviewResult,
+  ReviewEvidence, ReworkDecision, VerificationCheck, VerificationCheckId, VerificationCommand, VerificationEvidence,
+  VerificationResult, VerifyCommitRequest,
+} from './verify/contract.js';
+export { verifyCommit } from './verify/runner.js';

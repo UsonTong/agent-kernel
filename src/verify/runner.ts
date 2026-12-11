@@ -1,0 +1,188 @@
+// Adapted from Enderfga/claw-orchestrator src/verify/runner.ts, bf42e42981f18c09654501d4f20d7adbcac05aac (MIT).
+// Copyright (c) 2026 enderfga. See THIRD_PARTY_NOTICES.md.
+
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
+import type { Verdict } from '../state/state-machine.js';
+import type {
+  CommandEvidence, VerificationCheck, VerificationCheckId, VerificationCommand,
+  VerificationEvidence, VerificationResult, VerifyCommitRequest,
+} from './contract.js';
+import { isInside, VerificationGit, type TreeEntry } from './git.js';
+import { checkProtectedFiles, isTestPath, sensitivePaths } from './protected-tests.js';
+import { checkSourceTestRefs, isSourcePath } from './tamper.js';
+
+const checks: readonly VerificationCheckId[] = [
+  'new_commit', 'sensitive_paths', 'protected_files', 'source_test_refs', 'clean_commands', 'cross_model_review',
+];
+
+function errorMessage(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error)).slice(0, 1000);
+}
+
+function tail(output: string): string {
+  return output.trimEnd().split(/\r?\n/).slice(-40).join('\n').slice(-8192);
+}
+
+function commandEnv(scratch: string, hooks: string): NodeJS.ProcessEnv {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+    /^(?:PATH|PATHEXT|SYSTEMROOT|WINDIR|SYSTEMDRIVE|COMSPEC|LANG|LC_\w+|TZ)$/i.test(name)));
+  return {
+    ...env, HOME: scratch, USERPROFILE: scratch, TMPDIR: scratch, TEMP: scratch, TMP: scratch,
+    GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: hooks,
+    GIT_CONFIG_KEY_1: 'core.fsmonitor', GIT_CONFIG_VALUE_1: 'false',
+  };
+}
+
+async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.ProcessEnv): Promise<CommandEvidence> {
+  const cwd = check.cwd ?? '.';
+  const args = [...(check.args ?? [])];
+  const timeout = check.timeoutMs ?? 120_000;
+  const base = { file: check.file, args, cwd, exitCode: null, timedOut: false, stdoutTail: '', stderrTail: '' };
+  try {
+    if (isAbsolute(cwd) || !isInside(tree, resolve(tree, cwd))) throw new Error('Acceptance command cwd is outside the clean checkout');
+    const directory = await realpath(resolve(tree, cwd));
+    if (!isInside(tree, directory)) throw new Error('Acceptance command cwd resolves outside the clean checkout');
+    if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2_147_483_647) throw new Error('Invalid acceptance command timeout');
+    return await new Promise((complete) => {
+      execFile(check.file, args, { cwd: directory, env, windowsHide: true, timeout, maxBuffer: 16 * 1024 * 1024 },
+        (error, stdout, stderr) => complete({
+          ...base, exitCode: error ? typeof error.code === 'number' ? error.code : null : 0,
+          timedOut: error?.killed === true, stdoutTail: tail(stdout), stderrTail: tail(stderr),
+          // execFile errors include the raw command and captured stderr. Keep that output in its bounded evidence fields.
+          ...(error && typeof error.code !== 'number' ? { error: String(error.code ?? error.signal ?? 'process error') } : {}),
+        }));
+    });
+  } catch (error) {
+    return { ...base, error: errorMessage(error) };
+  }
+}
+
+function changedPaths(base: ReadonlyMap<string, TreeEntry>, head: ReadonlyMap<string, TreeEntry>): string[] {
+  return [...new Set([...base.keys(), ...head.keys()])].filter((path) => {
+    const before = base.get(path);
+    const after = head.get(path);
+    return before?.id !== after?.id || before?.mode !== after?.mode;
+  }).sort();
+}
+
+function providerIdentity(provider: string): string {
+  const name = provider.trim().toLowerCase();
+  if (name === 'agy') return 'antigravity';
+  if (name === 'codex-app') return 'codex';
+  if (name === 'claude-code') return 'claude';
+  return name;
+}
+
+export async function verifyCommit(request: VerifyCommitRequest): Promise<VerificationResult> {
+  const evidence: VerificationEvidence = {
+    baseCommit: request.baseCommit, headCommit: request.headCommit,
+    checks: checks.map((id) => ({ id, status: 'not_run', detail: 'Awaiting earlier checks' })),
+    commands: [], protectedFingerprints: {},
+    review: { status: 'not_run', authorProvider: request.authorProvider, reviewerProvider: request.reviewerProvider },
+  };
+  let current: VerificationCheckId = 'new_commit';
+  let directory: string | undefined;
+  const setCheck = (status: VerificationCheck['status'], detail: string, paths?: string[]): void => {
+    evidence.checks[checks.indexOf(current)] = { id: current, status, detail, ...(paths ? { paths } : {}) };
+  };
+  const finish = (verdict: Verdict, detail: string, paths?: string[]): VerificationResult => {
+    setCheck(verdict === 'verified' ? 'passed' : verdict === 'falsified' ? 'failed' : 'unverified', detail, paths);
+    return { verdict, evidence };
+  };
+
+  try {
+    const contract = structuredClone(request.contract);
+    directory = await mkdtemp(join(resolve(request.tempRoot ?? tmpdir()), 'agent-kernel-verify-'));
+    const hooks = join(directory, 'empty-hooks');
+    await mkdir(hooks);
+    const git = new VerificationGit(resolve(request.repoPath), hooks);
+    const [base, head] = await Promise.all([git.resolveCommit(request.baseCommit), git.resolveCommit(request.headCommit)]);
+    evidence.baseCommit = base;
+    evidence.headCommit = head;
+    if (base === head || !(await git.isAncestor(base, head))) {
+      return finish('falsified', 'The candidate must be a new descendant of the baseline commit');
+    }
+    setCheck('passed', 'The candidate is a new descendant of the baseline');
+
+    current = 'sensitive_paths';
+    const [baseTree, headTree, history] = await Promise.all([git.tree(base), git.tree(head), git.historyPaths(base, head)]);
+    const changed = changedPaths(baseTree, headTree);
+    const sensitive = sensitivePaths([...changed, ...history]);
+    if (sensitive.length) return finish('falsified', 'The candidate changes sensitive configuration', sensitive);
+    setCheck('passed', 'Sensitive configuration is intact');
+
+    current = 'protected_files';
+    const protectedFiles = await checkProtectedFiles(git, baseTree, headTree, contract.protectedPaths);
+    evidence.protectedFingerprints = protectedFiles.fingerprints;
+    if (protectedFiles.changed.length) return finish('falsified', 'Protected tests, fixtures or verification configuration changed', protectedFiles.changed);
+    const testChanges = changed.filter(isTestPath);
+    if (!contract.allowNewTestsWithSourceChanges && testChanges.length && changed.some(isSourcePath)) {
+      return finish('falsified', 'The candidate changes production source and tests in the same delivery', testChanges);
+    }
+    setCheck('passed', 'Protected file SHA-256 fingerprints match the baseline');
+
+    current = 'source_test_refs';
+    const suspicious = await checkSourceTestRefs(git, baseTree, headTree, changed);
+    if (suspicious.length) return finish('falsified', suspicious.map(({ path, label }) => `${path} (${label})`).join(', '),
+      [...new Set(suspicious.map(({ path }) => path))]);
+    setCheck('passed', 'Production changes introduced no detected test-specific branches or references');
+
+    current = 'clean_commands';
+    if (!contract.commands.length) return finish('unverified', 'No trusted acceptance commands were configured');
+    const tree = join(directory, 'tree');
+    const scratch = join(directory, 'runtime');
+    await mkdir(tree);
+    await mkdir(scratch);
+    await git.exportTree(headTree, tree);
+    const env = commandEnv(scratch, hooks);
+    for (const command of contract.commands) {
+      const result = await runCommand(command, tree, env);
+      evidence.commands.push(result);
+      if (result.exitCode === null) return finish('unverified', `Acceptance command could not complete (${result.error ?? 'process error'})`);
+      if (result.exitCode !== 0) return finish('falsified', `Acceptance command exited ${result.exitCode}`);
+    }
+    setCheck('passed', 'All acceptance commands passed in the clean commit export');
+
+    current = 'cross_model_review';
+    const author = providerIdentity(request.authorProvider);
+    const reviewer = providerIdentity(request.reviewerProvider);
+    if (!author || !reviewer || author === reviewer) {
+      evidence.review.status = 'unavailable';
+      return finish('unverified', 'Cross-model review requires a distinct author and reviewer provider');
+    }
+    if (!request.reviewer) {
+      evidence.review.status = 'unavailable';
+      return finish('unverified', 'Cross-model reviewer is unavailable');
+    }
+    const result = await request.reviewer({ authorProvider: request.authorProvider, reviewerProvider: request.reviewerProvider,
+      diff: await git.diff(base, head), evidence: structuredClone(evidence) });
+    if (typeof result.summary === 'string') evidence.review.summary = result.summary.slice(0, 8192);
+    if (result.decision === 'approve') {
+      evidence.review.status = 'approved';
+      return finish('verified', 'Cross-model reviewer approved the candidate');
+    }
+    if (result.decision === 'reject') {
+      evidence.review.status = 'rejected';
+      return finish('falsified', 'Cross-model reviewer rejected the candidate');
+    }
+    evidence.review.status = 'unavailable';
+    return finish('unverified', 'Cross-model reviewer did not return an approval or rejection');
+  } catch (error) {
+    if (current === 'cross_model_review') {
+      evidence.review.status = 'unavailable';
+      evidence.review.summary = errorMessage(error);
+    }
+    return finish('unverified', errorMessage(error));
+  } finally {
+    if (directory) {
+      try {
+        await rm(directory, { recursive: true, force: true, maxRetries: 3 });
+      } catch (error) {
+        evidence.cleanupError = errorMessage(error);
+      }
+    }
+  }
+}
