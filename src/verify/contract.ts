@@ -1,0 +1,97 @@
+// Adapted from Enderfga/claw-orchestrator src/verify/contract.ts, bf42e42981f18c09654501d4f20d7adbcac05aac (MIT).
+// Copyright (c) 2026 enderfga. See THIRD_PARTY_NOTICES.md.
+
+import type { Verdict } from '../state/state-machine.js';
+
+export interface VerificationCommand {
+  file: string;
+  args?: readonly string[];
+  cwd?: string;
+  timeoutMs?: number;
+}
+
+/** The kernel supplies this contract from trusted project configuration. */
+export interface AcceptanceContract {
+  commands: readonly VerificationCommand[];
+  protectedPaths?: readonly string[];
+  allowNewTestsWithSourceChanges?: boolean;
+}
+
+export type VerificationCheckId = 'new_commit' | 'sensitive_paths' | 'protected_files' | 'source_test_refs'
+  | 'clean_commands' | 'cross_model_review';
+
+export type VerificationCheck = {
+  id: VerificationCheckId;
+  status: 'passed' | 'failed' | 'unverified' | 'not_run';
+  detail: string;
+  paths?: string[];
+};
+
+export type CommandEvidence = {
+  file: string;
+  args: string[];
+  cwd: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  stdoutTail: string;
+  stderrTail: string;
+  error?: string;
+};
+
+export type ReviewEvidence = {
+  status: 'approved' | 'rejected' | 'unavailable' | 'not_run';
+  authorProvider: string;
+  reviewerProvider: string;
+  summary?: string;
+};
+
+export type VerificationEvidence = {
+  baseCommit: string;
+  headCommit: string;
+  checks: VerificationCheck[];
+  protectedFingerprints: Record<string, string>;
+  commands: CommandEvidence[];
+  review: ReviewEvidence;
+  cleanupError?: string;
+};
+
+export interface VerificationResult {
+  verdict: Verdict;
+  evidence: VerificationEvidence;
+}
+
+export interface CrossModelReviewRequest {
+  readonly authorProvider: string;
+  readonly reviewerProvider: string;
+  readonly diff: string;
+  readonly evidence: Readonly<VerificationEvidence>;
+}
+
+export interface CrossModelReviewResult {
+  decision: 'approve' | 'reject' | 'unavailable';
+  summary?: string;
+}
+
+/** The reviewer receives the diff and evidence without a working-directory or mutation interface. */
+export type CrossModelReviewer = (request: CrossModelReviewRequest) => CrossModelReviewResult | Promise<CrossModelReviewResult>;
+
+export interface VerifyCommitRequest {
+  repoPath: string;
+  baseCommit: string;
+  headCommit: string;
+  contract: AcceptanceContract;
+  authorProvider: string;
+  reviewerProvider: string;
+  reviewer?: CrossModelReviewer;
+  tempRoot?: string;
+}
+
+export type ReworkDecision = 'accepted' | 'rework' | 'escalate_needs_decision';
+
+export function decideRework(verdict: Verdict, reworkCount: number, maxRework = 2): ReworkDecision {
+  if (!Number.isSafeInteger(reworkCount) || reworkCount < 0 || !Number.isSafeInteger(maxRework) || maxRework < 0) {
+    throw new RangeError('Rework counts must be non-negative safe integers');
+  }
+  if (verdict === 'verified') return 'accepted';
+  return reworkCount < maxRework ? 'rework' : 'escalate_needs_decision';
+}

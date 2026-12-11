@@ -1,0 +1,76 @@
+import { OrcaAdapter, type OrcaAdapterOptions } from '../orca/adapter.js';
+import { ExecFileOrcaCommandRunner, OrcaCommandError, record, string, type OrcaRecord } from '../orca/runner.js';
+
+export interface ObservedWorker {
+  dispatchId: string;
+  state: 'live' | 'exited' | 'missing' | 'unknown';
+  terminalState?: string;
+}
+
+export interface ReconcileOrca {
+  listWorkers(): Promise<ObservedWorker[]>;
+  inspectWorker(dispatchId: string): Promise<ObservedWorker>;
+  stopWorker(dispatchId: string): Promise<boolean>;
+  releaseWorker(dispatchId: string): Promise<boolean>;
+}
+
+function worker(row: OrcaRecord, expected?: string): ObservedWorker | undefined {
+  const dispatchId = string(row.dispatchId);
+  if (!dispatchId || (expected && dispatchId !== expected)) return undefined;
+  const terminalState = string(row.terminalState);
+  const state = row.liveness === 'live' ? 'live' : row.liveness === 'exited' || terminalState === 'released' ? 'exited' : 'unknown';
+  return { dispatchId, state, ...(terminalState ? { terminalState } : {}) };
+}
+
+export class OrcaReconcileClient implements ReconcileOrca {
+  private readonly runner: NonNullable<OrcaAdapterOptions['runner']>;
+  private readonly adapter: OrcaAdapter;
+
+  constructor(private readonly options: OrcaAdapterOptions = {}) {
+    this.runner = options.runner ?? new ExecFileOrcaCommandRunner(options.executable);
+    this.adapter = new OrcaAdapter({ ...options, runner: this.runner });
+  }
+
+  async listWorkers(): Promise<ObservedWorker[]> {
+    const workers: ObservedWorker[] = [];
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const result = await this.runner.run(['orchestration', 'worker-list', '--limit', '100',
+        ...(this.options.environment ? ['--environment', this.options.environment] : []),
+        ...(cursor ? ['--cursor', cursor] : []), '--json']);
+      if (!Array.isArray(result.workers)) throw new Error('Orca worker-list did not return a worker inventory');
+      for (const row of result.workers) {
+        const observed = worker(record(row) ?? {});
+        if (observed) workers.push(observed);
+      }
+      cursor = string(result.nextCursor);
+      if (cursor && seen.has(cursor)) throw new Error('Orca returned a repeated worker inventory cursor');
+      if (cursor) seen.add(cursor);
+    } while (cursor);
+    return workers;
+  }
+
+  async inspectWorker(dispatchId: string): Promise<ObservedWorker> {
+    try {
+      return worker(await this.adapter.showWorker(dispatchId), dispatchId) ?? { dispatchId, state: 'unknown' };
+    } catch (error) {
+      if (error instanceof OrcaCommandError && error.code === 'dispatch_not_found') return { dispatchId, state: 'missing' };
+      throw error;
+    }
+  }
+
+  async stopWorker(dispatchId: string): Promise<boolean> {
+    const reply = await this.adapter.stopWorker(dispatchId);
+    if (reply.dispatchId !== dispatchId) return false;
+    if (reply.state === 'stopped' || reply.processAction === 'closed_agent_terminal') return true;
+    const status = await this.inspectWorker(dispatchId);
+    return status.state === 'exited' || status.state === 'missing';
+  }
+
+  async releaseWorker(dispatchId: string): Promise<boolean> {
+    const reply = await this.adapter.releaseWorker(dispatchId);
+    return (reply.dispatchId === undefined || reply.dispatchId === dispatchId)
+      && (reply.state === 'released' || reply.state === 'already_released');
+  }
+}

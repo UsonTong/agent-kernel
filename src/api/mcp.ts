@@ -1,0 +1,76 @@
+import { apiError, object, stringField, type KernelApiService } from './service.js';
+
+const versions = ['2025-06-18', '2025-03-26'];
+const str = { type: 'string' };
+const num = { type: 'integer' };
+const obj = { type: 'object' };
+
+function tools(service: KernelApiService) {
+  function tool(description: string, properties: Record<string, object>, required: string[], call: (a: Record<string, unknown>) => unknown) {
+    return { description, inputSchema: { type: 'object', properties, required }, call };
+  }
+  return new Map(Object.entries({
+    kernel_status: tool('Read kernel health and counts', {}, [], () => service.health()),
+    list_projects: tool('List registered projects', {}, [], () => service.listProjects()),
+    register_project: tool('Register a project in the ledger', {
+      id: str, name: str, repoPath: str, defaultBranch: str, verifyCommand: str, maxConcurrency: num,
+    }, ['name', 'repoPath', 'verifyCommand'], (a) => service.registerProject(a)),
+    list_tasks: tool('List tasks by project and status', { projectId: str, status: str }, [], (a) => service.listTasks(a)),
+    enqueue_task: tool('Enqueue a task in a registered project', {
+      id: str, projectId: str, title: str, spec: obj, priority: num, maxRework: num,
+    }, ['projectId', 'title'], (a) => service.enqueueTask(a)),
+    defer_task: tool('Defer a queued task to the tail', { taskId: str }, ['taskId'], (a) => service.taskAction(stringField(a, 'taskId'), 'defer')),
+    pause_task: tool('Pause a task', { taskId: str, ownerId: str, fencingToken: num }, ['taskId'],
+      (a) => service.taskAction(stringField(a, 'taskId'), 'pause', a)),
+    resume_task: tool('Return a paused task to the queue', { taskId: str }, ['taskId'], (a) => service.taskAction(stringField(a, 'taskId'), 'resume')),
+    list_decisions: tool('List open decisions in queue order', { projectId: str, limit: num }, [], (a) => service.listDecisions(a)),
+    answer_decision: tool('Answer an open decision', { decisionId: str, answer: str }, ['decisionId', 'answer'],
+      (a) => service.answerDecision(stringField(a, 'decisionId'), a)),
+    poll_events: tool('Read ledger events after a sequence cursor', { afterSeq: num, limit: num }, [], (a) => service.pollEvents(a)),
+  }));
+}
+
+export function rpcError(id: string | number | null, code: number, message: string) {
+  return { jsonrpc: '2.0', id, error: { code, message } };
+}
+
+export function createMcpHandler(service: KernelApiService) {
+  const available = tools(service);
+  return (body: unknown): { status: number; body?: object } => {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return { status: 400, body: rpcError(null, -32600, 'Invalid Request') };
+    const request = body as Record<string, unknown>;
+    const hasId = Object.hasOwn(request, 'id');
+    const id = typeof request.id === 'string' || (typeof request.id === 'number' && Number.isFinite(request.id)) ? request.id : null;
+    if (request.jsonrpc !== '2.0' || (hasId && id === null)) return { status: 400, body: rpcError(null, -32600, 'Invalid Request') };
+    if (!hasId) {
+      if (typeof request.method === 'string') return { status: 202 };
+      return { status: 400, body: rpcError(null, -32600, 'Invalid Request') };
+    }
+    if (typeof request.method !== 'string') return { status: 400, body: rpcError(id, -32600, 'Invalid Request') };
+    const result = (value: unknown) => ({ status: 200, body: { jsonrpc: '2.0', id, result: value } });
+    try {
+      const params = request.params === undefined ? {} : object(request.params);
+      if (request.method === 'initialize') {
+        const version = typeof params.protocolVersion === 'string' && versions.includes(params.protocolVersion) ? params.protocolVersion : versions[0];
+        return result({ protocolVersion: version, capabilities: { tools: {} }, serverInfo: { name: 'agent-kernel', version: '0.1.0' } });
+      }
+      if (request.method === 'ping') return result({});
+      if (request.method === 'tools/list') {
+        return result({ tools: [...available].map(([name, { description, inputSchema }]) => ({ name, description, inputSchema })) });
+      }
+      if (request.method === 'tools/call') {
+        const name = stringField(params, 'name');
+        const tool = available.get(name);
+        if (!tool) return { status: 200, body: rpcError(id, -32602, 'Unknown tool') };
+        const args = params.arguments === undefined ? {} : object(params.arguments);
+        try {
+          const value = tool.call(args);
+          return result({ content: [{ type: 'text', text: JSON.stringify(value) }] });
+        } catch (error) {
+          return result({ isError: true, content: [{ type: 'text', text: apiError(error).message }] });
+        }
+      }
+      return { status: 200, body: rpcError(id, -32601, 'Method not found') };
+    } catch { return { status: 200, body: rpcError(id, -32602, 'Invalid params') }; }
+  };
+}

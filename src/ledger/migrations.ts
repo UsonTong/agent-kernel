@@ -1,0 +1,153 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { LEASED_TASK_STATUSES, TASK_STATUSES } from '../state/status.js';
+import { writeTransaction } from './transaction.js';
+
+const taskStatuses = TASK_STATUSES.map((status) => `'${status}'`).join(', ');
+const leasedStatuses = LEASED_TASK_STATUSES.map((status) => `'${status}'`).join(', ');
+
+const migrations = [
+  {
+    version: 1,
+    sql: `
+      CREATE TABLE projects (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        repo_path TEXT NOT NULL,
+        default_branch TEXT NOT NULL,
+        verify_command TEXT NOT NULL,
+        max_concurrency INTEGER NOT NULL DEFAULT 1 CHECK (max_concurrency > 0),
+        status TEXT NOT NULL DEFAULT 'active',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      ) STRICT;
+
+      CREATE TABLE tasks (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        title TEXT NOT NULL,
+        spec_json TEXT NOT NULL CHECK (json_valid(spec_json)),
+        status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN (${taskStatuses})),
+        priority INTEGER NOT NULL DEFAULT 0,
+        queue_order INTEGER NOT NULL DEFAULT 0,
+        defer_count INTEGER NOT NULL DEFAULT 0 CHECK (defer_count >= 0),
+        rework_count INTEGER NOT NULL DEFAULT 0 CHECK (rework_count >= 0),
+        max_rework INTEGER NOT NULL DEFAULT 2 CHECK (max_rework >= 0),
+        lease_owner TEXT,
+        lease_expires_at INTEGER,
+        fencing_token INTEGER NOT NULL DEFAULT 0 CHECK (fencing_token BETWEEN 0 AND 9007199254740991),
+        verdict TEXT CHECK (verdict IN ('verified', 'falsified', 'unverified')),
+        verdict_evidence_json TEXT CHECK (json_valid(verdict_evidence_json)),
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        CHECK (
+          (status IN (${leasedStatuses}) AND lease_owner IS NOT NULL AND lease_expires_at IS NOT NULL)
+          OR (status NOT IN (${leasedStatuses}) AND lease_owner IS NULL AND lease_expires_at IS NULL)
+        )
+      ) STRICT;
+
+      CREATE TABLE executions (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(id),
+        fencing_token INTEGER NOT NULL CHECK (fencing_token > 0),
+        provider TEXT NOT NULL,
+        model TEXT,
+        dispatch_id TEXT,
+        orca_run_id TEXT,
+        worktree_path TEXT,
+        base_commit TEXT,
+        wip_commit TEXT,
+        status TEXT NOT NULL,
+        failure_class TEXT,
+        started_at INTEGER NOT NULL,
+        finished_at INTEGER,
+        summary_json TEXT CHECK (json_valid(summary_json))
+      ) STRICT;
+
+      CREATE TABLE decision_cards (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        task_id TEXT REFERENCES tasks(id),
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        context_md TEXT NOT NULL,
+        question TEXT NOT NULL,
+        options_json TEXT NOT NULL CHECK (json_valid(options_json)),
+        recommended_option TEXT,
+        status TEXT NOT NULL DEFAULT 'open',
+        answer_text TEXT,
+        answered_at INTEGER,
+        created_at INTEGER NOT NULL
+      ) STRICT;
+
+      CREATE TABLE events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT CHECK (seq > 0),
+        event_id TEXT NOT NULL UNIQUE,
+        ts INTEGER NOT NULL,
+        entity_type TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        task_id TEXT REFERENCES tasks(id),
+        fencing_token INTEGER,
+        event_type TEXT NOT NULL,
+        payload_json TEXT NOT NULL CHECK (json_valid(payload_json))
+      ) STRICT;
+
+      CREATE TABLE resource_allocations (
+        id TEXT PRIMARY KEY,
+        worktree_path TEXT NOT NULL UNIQUE,
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        task_id TEXT REFERENCES tasks(id),
+        port_start INTEGER NOT NULL CHECK (port_start BETWEEN 1 AND 65535),
+        port_end INTEGER NOT NULL CHECK (port_end BETWEEN port_start AND 65535),
+        db_name TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'allocated',
+        allocated_at INTEGER NOT NULL,
+        released_at INTEGER
+      ) STRICT;
+
+      CREATE INDEX tasks_queue ON tasks(project_id, status, priority DESC, queue_order);
+      CREATE INDEX tasks_lease_expiry ON tasks(lease_expires_at, id) WHERE lease_expires_at IS NOT NULL;
+      CREATE INDEX executions_task ON executions(task_id, fencing_token);
+      CREATE INDEX decision_cards_project ON decision_cards(project_id, status);
+      CREATE INDEX decision_cards_task ON decision_cards(task_id);
+      CREATE INDEX events_task ON events(task_id, seq);
+      CREATE INDEX events_entity ON events(entity_type, entity_id, seq);
+      CREATE INDEX resource_allocations_project ON resource_allocations(project_id, status);
+      CREATE INDEX resource_allocations_task ON resource_allocations(task_id);
+
+      CREATE TRIGGER events_no_update BEFORE UPDATE ON events
+      BEGIN
+        SELECT RAISE(ABORT, 'events are append-only');
+      END;
+
+      CREATE TRIGGER events_no_delete BEFORE DELETE ON events
+      BEGIN
+        SELECT RAISE(ABORT, 'events are append-only');
+      END;
+
+      -- REPLACE can otherwise skip the delete trigger on a connection with recursive triggers off.
+      CREATE TRIGGER events_no_replace BEFORE INSERT ON events
+      WHEN EXISTS (SELECT 1 FROM events WHERE seq = NEW.seq OR event_id = NEW.event_id)
+      BEGIN
+        SELECT RAISE(ABORT, 'events are append-only');
+      END;
+    `,
+  },
+] as const;
+
+export function migrate(database: DatabaseSync): void {
+  writeTransaction(database, () => {
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        applied_at INTEGER NOT NULL
+      ) STRICT;
+    `);
+    const checkVersion = database.prepare('SELECT 1 FROM schema_migrations WHERE version = ?');
+    const recordVersion = database.prepare('INSERT INTO schema_migrations VALUES (?, ?)');
+    for (const migration of migrations) {
+      if (checkVersion.get(migration.version)) continue;
+      database.exec(migration.sql);
+      recordVersion.run(migration.version, Date.now());
+    }
+  });
+}

@@ -1,0 +1,299 @@
+import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import {
+  ExecFileOrcaCommandRunner, OrcaCommandError, OrcaUnavailableError, OrcaVersionMismatchError,
+  record, string, type OrcaCommandRunner, type OrcaRecord,
+} from './runner.js';
+import { startWithRecovery, terminalHandle, type OrcaWorkerHandle, type StartRequestMode, type WorkerStartRequest } from './start.js';
+
+export interface OrcaAdapterOptions {
+  runner?: OrcaCommandRunner;
+  executable?: string;
+  environment?: string;
+  expectedVersion?: string;
+  mailboxWorktree?: string;
+  mailboxTitle?: string;
+  startRequestMode?: StartRequestMode;
+  maxStartAttempts?: number;
+  retryDelayMs?: number;
+  pollIntervalMs?: number;
+}
+
+export interface OrcaCapabilities {
+  appVersion: string | null;
+  runtimeId: string | null;
+  connectionState: string | null;
+  automaticUpdates: boolean | null;
+  remoteUpdateSupport: OrcaRecord | null;
+  capabilities: string[];
+  replayOnlyRetry: boolean;
+}
+
+export interface OrcaWorkerEvent {
+  id: string;
+  dispatchId: string;
+  type: 'worker_done' | 'escalation' | 'question';
+  stopReason: string | undefined;
+  subject: string | undefined;
+  body: string | undefined;
+  payload: OrcaRecord;
+}
+
+export interface OrcaWorkerReadOptions {
+  terminalHandle?: string;
+  cursor?: string;
+  limit?: number;
+  source?: 'auto' | 'transcript' | 'terminal';
+}
+
+export interface OrcaWorkerOutput {
+  dispatchId: string;
+  source: string;
+  text: string | undefined;
+  transcript: unknown;
+  nextCursor: string | undefined;
+  raw: OrcaRecord;
+}
+
+const replayOnlyCapability = 'orchestration.replay-only-retry.v1';
+const watchedTypes = 'worker_done,escalation,question';
+
+function validInteger(value: number, name: string, min = 1): number {
+  if (!Number.isSafeInteger(value) || value < min) throw new RangeError(`${name} must be an integer >= ${min}`);
+  return value;
+}
+
+function startArgs(request: WorkerStartRequest): string[] {
+  const args = ['orchestration', 'worker-start', '--agent', request.agent];
+  if (request.orcaTaskId !== undefined) args.push('--task', request.orcaTaskId);
+  else args.push('--spec', request.spec);
+  const options = {
+    '--run': request.runId, '--worktree': request.worktree, '--repo': request.repo, '--name': request.name,
+    '--task-title': request.taskTitle, '--model': request.model, '--effort': request.effort, '--setup': request.setup,
+  };
+  for (const [flag, value] of Object.entries(options)) if (value !== undefined) args.push(flag, value);
+  if (request.keepOpen) args.push('--keep-open');
+  return args;
+}
+
+function parseEvent(value: unknown, dispatchId: string): OrcaWorkerEvent | undefined {
+  const message = record(value);
+  const payload = record(message?.payload);
+  if (!message || !payload || payload.dispatchId !== dispatchId) return undefined;
+  const { type } = message;
+  const id = string(message.id);
+  if (!id || (type !== 'worker_done' && type !== 'escalation' && type !== 'question')) return undefined;
+  return {
+    id, dispatchId, type, payload, stopReason: string(payload.stopReason),
+    subject: string(message.subject), body: string(message.body),
+  };
+}
+
+function outputText(result: OrcaRecord): string | undefined {
+  if (typeof result.text === 'string') return result.text;
+  if (Array.isArray(result.tail) && result.tail.every((line: unknown) => typeof line === 'string')) {
+    return result.tail.join('\n');
+  }
+  return undefined;
+}
+
+export class OrcaAdapter {
+  private readonly runner: OrcaCommandRunner;
+  private readonly maxStartAttempts: number;
+  private readonly retryDelayMs: number;
+  private readonly pollIntervalMs: number;
+  private startMode: StartRequestMode;
+  private mailbox: { worktree: string; handle: Promise<string> } | undefined;
+  private closingMailbox: Promise<void> | undefined;
+  private readonly starts = new Map<string, { fingerprint: string; promise: Promise<OrcaWorkerHandle> }>();
+  private readonly workerTerminals = new Map<string, string>();
+
+  constructor(private readonly options: OrcaAdapterOptions = {}) {
+    this.runner = options.runner ?? new ExecFileOrcaCommandRunner(options.executable);
+    this.startMode = options.startRequestMode ?? 'replay-only';
+    this.maxStartAttempts = validInteger(options.maxStartAttempts ?? 3, 'maxStartAttempts');
+    this.retryDelayMs = validInteger(options.retryDelayMs ?? 100, 'retryDelayMs', 0);
+    this.pollIntervalMs = validInteger(options.pollIntervalMs ?? 100, 'pollIntervalMs');
+  }
+
+  async probeCapabilities(): Promise<OrcaCapabilities> {
+    let result: OrcaRecord;
+    try {
+      result = await this.command(['status']);
+    } catch (error) {
+      if (error instanceof OrcaUnavailableError) throw error;
+      throw new OrcaUnavailableError('Orca status could not be read', { cause: error });
+    }
+    const runtime = record(result.runtime);
+    if (runtime?.state !== 'ready' || runtime.reachable !== true) {
+      throw new OrcaUnavailableError('Orca runtime is not ready or reachable');
+    }
+    const appVersion = string(runtime.appVersion) ?? null;
+    if (this.options.expectedVersion !== undefined && appVersion !== this.options.expectedVersion) {
+      throw new OrcaVersionMismatchError(this.options.expectedVersion, appVersion);
+    }
+    const capabilities = Array.isArray(runtime.capabilities)
+      ? runtime.capabilities.filter((item): item is string => typeof item === 'string') : [];
+    if (capabilities.includes(replayOnlyCapability) || appVersion === '1.4.304') this.startMode = 'replay-only';
+    const automatic = record(runtime.automaticUpdates)?.enabled ?? runtime.automaticUpdates;
+    return {
+      appVersion, runtimeId: string(runtime.runtimeId) ?? null, connectionState: string(runtime.connectionState) ?? null,
+      automaticUpdates: typeof automatic === 'boolean' ? automatic : null,
+      remoteUpdateSupport: record(runtime.remoteUpdateSupport) ?? null,
+      capabilities, replayOnlyRetry: this.startMode === 'replay-only',
+    };
+  }
+
+  ensureMailboxTerminal(worktreeSelector: string): Promise<string> {
+    if (this.closingMailbox) return this.closingMailbox.then(() => this.ensureMailboxTerminal(worktreeSelector));
+    if (this.mailbox) {
+      if (this.mailbox.worktree !== worktreeSelector) {
+        return Promise.reject(new OrcaCommandError('mailbox_worktree_changed', 'Close the existing Orca mailbox before changing worktrees'));
+      }
+      return this.mailbox.handle;
+    }
+    const handle = this.command(['terminal', 'create', '--worktree', worktreeSelector, '--title', this.options.mailboxTitle ?? 'kernel-mailbox'])
+      .then((result) => {
+        const value = string(record(result.terminal)?.handle);
+        if (!value) throw new OrcaCommandError('invalid_response', 'Orca terminal create did not return a terminal handle');
+        return value;
+      }).catch((error: unknown) => {
+        if (this.mailbox?.handle === handle) this.mailbox = undefined;
+        throw error;
+      });
+    this.mailbox = { worktree: worktreeSelector, handle };
+    return handle;
+  }
+
+  closeMailboxTerminal(): Promise<void> {
+    if (this.closingMailbox) return this.closingMailbox;
+    if (!this.mailbox) return Promise.resolve();
+    const mailbox = this.mailbox;
+    this.closingMailbox = mailbox.handle.then(async (handle) => {
+      await this.command(['terminal', 'close', '--terminal', handle]);
+      if (this.mailbox === mailbox) this.mailbox = undefined;
+    }).finally(() => {
+      this.closingMailbox = undefined;
+    });
+    return this.closingMailbox;
+  }
+
+  startWorker(request: WorkerStartRequest): Promise<OrcaWorkerHandle> {
+    validInteger(request.fencingToken, 'fencingToken');
+    const leaseKey = JSON.stringify([request.taskId, request.fencingToken]);
+    const requestKey = request.requestId ?? `kernel-${createHash('sha256').update(leaseKey).digest('hex')}`;
+    if (!requestKey.trim()) throw new TypeError('requestId must be non-empty');
+    const args = startArgs(request);
+    const fingerprint = JSON.stringify([requestKey, ...args]);
+    const previous = this.starts.get(leaseKey);
+    if (previous) {
+      if (previous.fingerprint !== fingerprint) {
+        return Promise.reject(new OrcaCommandError('start_request_changed', 'The same task lease already has a different start request'));
+      }
+      return previous.promise;
+    }
+
+    const capturedRequest = { ...request };
+    return this.mailboxHandle().then((handle) => {
+      const startedWhileOpening = this.starts.get(leaseKey);
+      if (startedWhileOpening) {
+        if (startedWhileOpening.fingerprint !== fingerprint) {
+          throw new OrcaCommandError('start_request_changed', 'The same task lease already has a different start request');
+        }
+        return startedWhileOpening.promise;
+      }
+      const promise = startWithRecovery((command) => this.command(command), [...args, '--from', handle], capturedRequest, {
+        mode: this.startMode, requestKey, maxAttempts: this.maxStartAttempts, retryDelayMs: this.retryDelayMs,
+      }).then((worker) => {
+        if (worker.terminalHandle) this.workerTerminals.set(worker.dispatchId, worker.terminalHandle);
+        return worker;
+      });
+      this.starts.set(leaseKey, { fingerprint, promise });
+      return promise;
+    });
+  }
+
+  async pollEvents(runId: string, dispatchId: string, timeoutMs = 30_000): Promise<OrcaWorkerEvent[]> {
+    validInteger(timeoutMs, 'timeoutMs');
+    const mailbox = await this.mailboxHandle();
+    const result = await this.command([
+      'orchestration', 'check', '--terminal', mailbox, '--run', runId, '--peek', '--wait',
+      '--types', watchedTypes, '--timeout-ms', String(timeoutMs),
+    ], timeoutMs + 5000);
+    if (!Array.isArray(result.messages)) throw new OrcaCommandError('invalid_response', 'Orca check did not return a message list');
+    return result.messages.flatMap((row) => {
+      const event = parseEvent(row, dispatchId);
+      return event ? [event] : [];
+    });
+  }
+
+  async waitForWorkerSettlement(runId: string, dispatchId: string, timeoutMs = 30_000): Promise<OrcaWorkerEvent | null> {
+    validInteger(timeoutMs, 'timeoutMs');
+    const deadline = performance.now() + timeoutMs;
+    while (performance.now() < deadline) {
+      const remaining = Math.max(1, Math.ceil(deadline - performance.now()));
+      const events = await this.pollEvents(runId, dispatchId, Math.min(remaining, 30_000));
+      const settlement = events.find(({ type }) => type === 'worker_done' || type === 'escalation');
+      if (settlement) return settlement;
+      // Unread items from another dispatch can make --peek --wait return immediately.
+      const waitMs = Math.min(this.pollIntervalMs, deadline - performance.now());
+      if (waitMs > 0) await delay(waitMs);
+    }
+    return null;
+  }
+
+  async readWorkerOutput(dispatchId: string, options: OrcaWorkerReadOptions = {}): Promise<OrcaWorkerOutput> {
+    const handle = options.terminalHandle ?? this.workerTerminals.get(dispatchId);
+    const limit = options.limit === undefined ? [] : ['--limit', String(validInteger(options.limit, 'limit'))];
+    try {
+      const result = await this.command([
+        'orchestration', 'worker-read', '--dispatch', dispatchId, ...limit,
+        ...(options.source ? ['--source', options.source] : []), ...(options.cursor ? ['--cursor', options.cursor] : []),
+      ]);
+      return {
+        dispatchId, source: string(result.source) ?? 'worker_read', text: outputText(record(result.terminal) ?? result),
+        transcript: result.transcript, nextCursor: string(result.nextCursor), raw: result,
+      };
+    } catch (error) {
+      if (!(error instanceof OrcaCommandError && error.code === 'worker_identity_changed' && handle)) throw error;
+      const result = await this.command(['terminal', 'read', '--terminal', handle, ...limit]);
+      return {
+        dispatchId, source: 'terminal_fallback', text: outputText(record(result.terminal) ?? result),
+        transcript: undefined, nextCursor: undefined, raw: result,
+      };
+    }
+  }
+
+  async showWorker(dispatchId: string): Promise<OrcaRecord> {
+    const result = await this.command(['orchestration', 'worker-show', '--dispatch', dispatchId]);
+    const handle = terminalHandle(result);
+    if (handle) this.workerTerminals.set(dispatchId, handle);
+    return result;
+  }
+
+  stopWorker(dispatchId: string): Promise<OrcaRecord> {
+    return this.command(['orchestration', 'worker-stop', '--dispatch', dispatchId]);
+  }
+
+  releaseWorker(dispatchId: string): Promise<OrcaRecord> {
+    return this.command(['orchestration', 'worker-release', '--dispatch', dispatchId]);
+  }
+
+  removeWorktree(worktreeSelector: string, options: { force?: boolean; deleteBranch?: boolean } = {}): Promise<OrcaRecord> {
+    return this.command(['worktree', 'rm', '--worktree', worktreeSelector,
+      ...(options.force ? ['--force'] : []), ...(options.deleteBranch ? ['--delete-branch'] : [])]);
+  }
+
+  private mailboxHandle(): Promise<string> {
+    if (this.closingMailbox) return Promise.reject(new OrcaCommandError('mailbox_closing', 'Orca mailbox is closing'));
+    if (this.mailbox) return this.mailbox.handle;
+    if (this.options.mailboxWorktree) return this.ensureMailboxTerminal(this.options.mailboxWorktree);
+    return Promise.reject(new OrcaCommandError('mailbox_required', 'Create an Orca mailbox terminal before dispatch or polling'));
+  }
+
+  private command(args: readonly string[], timeoutMs?: number): Promise<OrcaRecord> {
+    const environment = this.options.environment;
+    return this.runner.run([...args, ...(environment ? ['--environment', environment] : []), '--json'],
+      timeoutMs === undefined ? undefined : { timeoutMs });
+  }
+}

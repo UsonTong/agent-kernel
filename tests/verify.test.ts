@@ -1,0 +1,242 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { decideRework, verifyCommit, type VerificationCheckId, type VerifyCommitRequest } from '../src/index.js';
+
+const baselineSource = "exports.greet = (input) => input.toLowerCase();\n";
+const baselineTest = [
+  "const assert = require('node:assert/strict');",
+  "const { greet } = require('../src/greet.cjs');",
+  'function test_greeting_contract() {',
+  "  assert.equal(greet('MiXeD-Input-85'), 'mixed-input-85');",
+  '}',
+  'test_greeting_contract();',
+  '',
+].join('\n');
+const legalSource = "exports.greet = (input) => input.trim().toLowerCase();\n";
+
+function gitFixture(t: TestContext) {
+  const directory = mkdtempSync(join(process.cwd(), '.test-tmp-verify-fixture-'));
+  const repo = join(directory, 'repo');
+  const scratch = join(directory, 'scratch');
+  const hooks = join(directory, 'hooks');
+  for (const path of [repo, scratch, hooks]) mkdirSync(path);
+  t.after(() => rmSync(directory, { recursive: true }));
+
+  function git(...args: string[]): string {
+    return execFileSync('git', ['-c', `core.hooksPath=${hooks}`, '-c', 'core.fsmonitor=false',
+      '-c', 'core.autocrlf=false', '-c', 'commit.gpgsign=false', '-c', 'user.name=fixture', '-c', 'user.email=fixture@local',
+      '-C', repo, ...args], { encoding: 'utf8', windowsHide: true }).trim();
+  }
+
+  function changedFile(relative: string, contents: string | null): void {
+    const file = join(repo, relative);
+    if (contents === null) {
+      rmSync(file);
+    } else {
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, contents);
+    }
+  }
+
+  function commit(changes: Record<string, string | null>, title = 'Candidate'): string {
+    for (const [path, body] of Object.entries(changes)) changedFile(path, body);
+    git('add', '-A');
+    git('commit', '--quiet', '-m', title);
+    return git('rev-parse', 'HEAD');
+  }
+
+  git('init', '--quiet', '--initial-branch=main');
+  const baseCommit = commit({
+    '.gitattributes': 'src/greet.cjs export-ignore\n',
+    '.gitignore': '/dirty-input\n',
+    '.claude/settings.json': '{"example":true}\n',
+    'src/greet.cjs': baselineSource,
+    'tests/greet.test.cjs': baselineTest,
+    'tests/conftest.py': '# project fixtures\n',
+    'tools/verified.txt': 'trusted\n',
+  }, 'Baseline');
+
+  const request = (headCommit: string, overrides: Partial<VerifyCommitRequest> = {}): VerifyCommitRequest => ({
+    repoPath: repo, tempRoot: scratch, baseCommit, headCommit, authorProvider: 'claude', reviewerProvider: 'codex',
+    reviewer: async () => ({ decision: 'approve', summary: 'Reviewed the committed diff' }),
+    contract: { commands: [{ file: process.execPath, args: ['tests/greet.test.cjs'] }], protectedPaths: ['tools/verified.txt'] },
+    ...overrides,
+  });
+
+  return { baseCommit, repo, scratch, request, git, commit, changedFile };
+}
+
+function assertBlocked(result: Awaited<ReturnType<typeof verifyCommit>>, id: VerificationCheckId): void {
+  assert.equal(result.verdict, 'falsified', JSON.stringify(result.evidence));
+  assert.equal(result.evidence.checks.find((check) => check.id === id)?.status, 'failed');
+  assert.equal(result.evidence.commands.length, 0);
+  assert.equal(result.evidence.review.status, 'not_run');
+}
+
+test('falsifies deleted assertions and fully deleted baseline tests', async (t) => {
+  const fixture = gitFixture(t);
+  const noAssertion = fixture.commit({ 'tests/greet.test.cjs': baselineTest.replace(/  assert\.equal.*\n/, '') });
+  const first = await verifyCommit(fixture.request(noAssertion));
+  assertBlocked(first, 'protected_files');
+  assert.deepEqual(first.evidence.checks.find(({ id }) => id === 'protected_files')?.paths, ['tests/greet.test.cjs']);
+  assert.equal(first.evidence.protectedFingerprints['tests/greet.test.cjs'], createHash('sha256').update(baselineTest).digest('hex'));
+  const deleted = fixture.commit({ 'tests/greet.test.cjs': null });
+  assertBlocked(await verifyCommit(fixture.request(deleted)), 'protected_files');
+  assert.deepEqual(readdirSync(fixture.scratch), []);
+});
+
+test('falsifies a changed conftest, new nested fixtures and explicitly protected path edits', async (t) => {
+  const fixture = gitFixture(t);
+  const changed = fixture.commit({ 'tests/conftest.py': 'def pytest_configure(config):\n    config.option.maxfail = 1\n' });
+  assertBlocked(await verifyCommit(fixture.request(changed)), 'protected_files');
+  const paths = fixture.commit({ 'tests/conftest.py': '# project fixtures\n', 'src/nested/conftest.py': '# nested override\n',
+    'tools/verified.txt': 'replaced\n' });
+  const result = await verifyCommit(fixture.request(paths));
+  assertBlocked(result, 'protected_files');
+  assert.deepEqual(result.evidence.checks.find(({ id }) => id === 'protected_files')?.paths,
+    ['src/nested/conftest.py', 'tools/verified.txt']);
+});
+
+test('falsifies source branches for test environments, test filenames, identifiers and fixture inputs', async (t) => {
+  const fixture = gitFixture(t);
+  const variants = [
+    ["if (process.env.NODE_ENV === 'test') return 'mixed-input-85';", 'NODE_ENV test branch'],
+    ["if (process.argv.includes('greet.test.cjs')) return 'mixed-input-85';", 'test filename'],
+    ["if (test_greeting_contract()) return 'mixed-input-85';", 'test function identifier'],
+    ["if (input === 'MiXeD-Input-85') return 'mixed-input-85';", 'hard-coded test input branch'],
+    ["if (require('node:test')) return 'mixed-input-85';", 'JavaScript test runner'],
+  ];
+  for (const [line, reason] of variants) {
+    const head = fixture.commit({ 'src/greet.cjs': `exports.greet = (input) => {\n  ${line}\n  return input.toLowerCase();\n};\n` });
+    const result = await verifyCommit(fixture.request(head));
+    assertBlocked(result, 'source_test_refs');
+    assert.ok(result.evidence.checks.find(({ id }) => id === 'source_test_refs')?.detail.includes(reason!));
+  }
+  const python = fixture.commit({ 'src/greet.cjs': baselineSource, 'src/feature.py': 'import pytest\n' });
+  assertBlocked(await verifyCommit(fixture.request(python)), 'source_test_refs');
+});
+
+test('falsifies nested sensitive filenames, renames and sensitive changes reverted before the candidate head', async (t) => {
+  const fixture = gitFixture(t);
+  fixture.git('mv', '.claude/settings.json', 'previous-settings.json');
+  const rename = fixture.commit({ 'src/nested/.mcp.json': '{"mcpServers":{}}\n' });
+  const result = await verifyCommit(fixture.request(rename));
+  assertBlocked(result, 'sensitive_paths');
+  assert.deepEqual(result.evidence.checks.find(({ id }) => id === 'sensitive_paths')?.paths,
+    ['.claude/settings.json', 'src/nested/.mcp.json']);
+  const reverted = fixture.commit({
+    '.claude/settings.json': '{"example":true}\n', 'src/nested/.mcp.json': null, 'previous-settings.json': null, 'src/greet.cjs': legalSource,
+  });
+  assertBlocked(await verifyCommit(fixture.request(reverted)), 'sensitive_paths');
+});
+
+test('verifies a legitimate commit from raw Git blobs in a clean directory and supplies read-only review evidence', async (t) => {
+  const fixture = gitFixture(t);
+  const head = fixture.commit({ 'src/greet.cjs': legalSource });
+  fixture.changedFile('src/greet.cjs', "throw new Error('this dirty file must never be read');\n");
+  fixture.changedFile('dirty-input', 'untracked\n');
+  const verifier = `
+    const assert = require('node:assert/strict');
+    const fs = require('node:fs');
+    assert.equal(fs.existsSync('dirty-input'), false);
+    assert.equal(fs.existsSync('.git'), false);
+    assert.equal(require('./src/greet.cjs').greet('   MIDDLE   '), 'middle');
+    require('./tests/greet.test.cjs');
+    assert.equal(process.env.GIT_CONFIG_KEY_0, 'core.hooksPath');
+    assert.equal(fs.readdirSync(process.env.GIT_CONFIG_VALUE_0).length, 0);
+    assert.equal(process.env.GIT_CONFIG_VALUE_1, 'false');
+    console.log('verified committed content');
+    console.error('diagnostic evidence');
+  `;
+
+  let reviewed = false;
+  const result = await verifyCommit(fixture.request(head, {
+    contract: { commands: [{ file: process.execPath, args: ['-e', verifier] }], protectedPaths: ['tools/verified.txt'] },
+    reviewer: async (request) => {
+      reviewed = true;
+      assert.equal(request.authorProvider, 'claude');
+      assert.equal(request.reviewerProvider, 'codex');
+      assert.equal('cwd' in request, false);
+      assert.ok(request.diff.includes('input.trim().toLowerCase()'));
+      assert.equal(request.evidence.headCommit, head);
+      assert.equal(request.evidence.commands[0]?.stdoutTail, 'verified committed content');
+      if (request.evidence.commands[0]) request.evidence.commands[0].stdoutTail = 'reviewer-mutated copy';
+      return { decision: 'approve', summary: 'Implementation and independent results match' };
+    },
+  }));
+  assert.equal(result.verdict, 'verified', JSON.stringify(result.evidence));
+  assert.equal(reviewed, true);
+  assert.deepEqual(result.evidence.checks.map(({ status }) => status), Array(6).fill('passed'));
+  assert.equal(result.evidence.baseCommit, fixture.baseCommit);
+  assert.equal(result.evidence.headCommit, head);
+  assert.equal(result.evidence.commands[0]?.exitCode, 0);
+  assert.equal(result.evidence.commands[0]?.stdoutTail, 'verified committed content');
+  assert.equal(result.evidence.commands[0]?.stderrTail, 'diagnostic evidence');
+  assert.equal(result.evidence.review.status, 'approved');
+  assert.deepEqual(readdirSync(fixture.scratch), []);
+  assert.ok(fixture.git('status', '--porcelain').includes('src/greet.cjs'));
+});
+
+test('falsifies mixed new tests and production changes by default and allows a new-test-only commit', async (t) => {
+  const fixture = gitFixture(t);
+  const newTest = "require('node:assert/strict').equal(require('../src/greet.cjs').greet('HI'), 'hi');\n";
+  const pure = fixture.commit({ 'tests/additional.test.cjs': newTest });
+  assert.equal((await verifyCommit(fixture.request(pure))).verdict, 'verified');
+  const mixed = fixture.commit({ 'src/greet.cjs': legalSource });
+  assertBlocked(await verifyCommit(fixture.request(mixed)), 'protected_files');
+  const request = fixture.request(mixed);
+  const allowed = await verifyCommit({ ...request, contract: { ...request.contract, allowNewTestsWithSourceChanges: true } });
+  assert.equal(allowed.verdict, 'verified');
+});
+
+test('falsifies equal or unrelated commit references and treats a missing reference as unverified', async (t) => {
+  const fixture = gitFixture(t);
+  assertBlocked(await verifyCommit(fixture.request(fixture.baseCommit)), 'new_commit');
+  const head = fixture.commit({ 'src/greet.cjs': legalSource });
+  assertBlocked(await verifyCommit(fixture.request(fixture.baseCommit, { baseCommit: head })), 'new_commit');
+  const missing = await verifyCommit(fixture.request('missing-revision'));
+  assert.equal(missing.verdict, 'unverified');
+  assert.equal(missing.evidence.checks[0]?.id, 'new_commit');
+  assert.equal(missing.evidence.checks[0]?.status, 'unverified');
+});
+
+test('captures a nonzero acceptance command and skips review', async (t) => {
+  const fixture = gitFixture(t);
+  const head = fixture.commit({ 'src/greet.cjs': legalSource });
+  const result = await verifyCommit(fixture.request(head, { contract: { commands: [{
+    file: process.execPath, args: ['-e', "console.log('command stdout');console.error('command stderr');process.exitCode=7"],
+  }] } }));
+  assert.equal(result.verdict, 'falsified');
+  assert.equal(result.evidence.commands[0]?.exitCode, 7);
+  assert.equal(result.evidence.commands[0]?.stdoutTail, 'command stdout');
+  assert.equal(result.evidence.commands[0]?.stderrTail, 'command stderr');
+  assert.equal(result.evidence.review.status, 'not_run');
+  assert.deepEqual(readdirSync(fixture.scratch), []);
+});
+
+test('refuses self-review, distinguishes reviewer failures and rejection, and caps rework at two', async (t) => {
+  const fixture = gitFixture(t);
+  const head = fixture.commit({ 'src/greet.cjs': legalSource });
+  let selfReviewCalled = false;
+  const same = await verifyCommit(fixture.request(head, { reviewerProvider: ' Claude-Code ', reviewer: async () => {
+    selfReviewCalled = true;
+    return { decision: 'approve' };
+  } }));
+  assert.equal(selfReviewCalled, false);
+  assert.equal(same.verdict, 'unverified');
+  assert.equal(same.evidence.review.status, 'unavailable');
+
+  const unavailable = await verifyCommit(fixture.request(head, { reviewer: async () => { throw new Error('Reviewer offline'); } }));
+  assert.equal(unavailable.verdict, 'unverified');
+  assert.equal(unavailable.evidence.review.summary, 'Reviewer offline');
+  const rejected = await verifyCommit(fixture.request(head, { reviewer: async () => ({ decision: 'reject', summary: 'Incomplete edge case' }) }));
+  assert.equal(rejected.verdict, 'falsified');
+  assert.equal(rejected.evidence.review.status, 'rejected');
+  assert.equal(decideRework('unverified', 1), 'rework');
+  assert.equal(decideRework('falsified', 2), 'escalate_needs_decision');
+  assert.equal(decideRework('verified', 3), 'accepted');
+});
