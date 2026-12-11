@@ -1,0 +1,230 @@
+import type { JsonValue } from '../ledger/events.js';
+import type { Ledger } from '../ledger/ledger.js';
+import { writeTransaction } from '../ledger/transaction.js';
+import {
+  ExecutionLeaseConflictError, InvalidStateTransitionError, LeaseExpiredError,
+  StaleFencingTokenError, TaskNotClaimableError, TaskNotFoundError,
+} from './errors.js';
+import { holdsLease, TASK_TRANSITIONS, type TaskStatus } from './status.js';
+
+export interface TaskLeaseState {
+  id: string;
+  status: TaskStatus;
+  leaseOwner: string | null;
+  leaseExpiresAt: number | null;
+  fencingToken: number;
+  updatedAt: number;
+}
+
+export interface LeaseWriteOptions {
+  ownerId: string;
+  fencingToken: number;
+  nowMs?: number;
+}
+
+export interface TransitionOptions {
+  ownerId?: string;
+  fencingToken?: number;
+  leaseDurationMs?: number;
+  nowMs?: number;
+}
+
+export interface ExecutionInput {
+  id: string;
+  provider: string;
+  model?: string | null;
+  dispatchId?: string | null;
+  orcaRunId?: string | null;
+  worktreePath?: string | null;
+  baseCommit?: string | null;
+  wipCommit?: string | null;
+  status: string;
+  failureClass?: string | null;
+  startedAt: number;
+  finishedAt?: number | null;
+  summary?: JsonValue;
+}
+
+export type Verdict = 'verified' | 'falsified' | 'unverified';
+
+const taskFields = `id, status, lease_owner AS leaseOwner, lease_expires_at AS leaseExpiresAt,
+  fencing_token AS fencingToken, updated_at AS updatedAt`;
+
+function timestamp(nowMs = Date.now()): number {
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0) {
+    throw new RangeError('Timestamp must be a non-negative safe integer in milliseconds');
+  }
+  return nowMs;
+}
+
+function leaseDeadline(ownerId: string | undefined, leaseDurationMs: number | undefined, nowMs: number): number {
+  if (!ownerId?.trim()) throw new TypeError('A lease requires an owner ID');
+  if (leaseDurationMs === undefined || !Number.isSafeInteger(leaseDurationMs) || leaseDurationMs <= 0
+    || !Number.isSafeInteger(nowMs + leaseDurationMs)) {
+    throw new RangeError('Lease duration must be positive and its deadline a safe integer in milliseconds');
+  }
+  return nowMs + leaseDurationMs;
+}
+
+function assertLease(task: TaskLeaseState, opts: TransitionOptions, nowMs: number): number {
+  if (!holdsLease(task.status) || task.leaseOwner !== opts.ownerId || task.fencingToken !== opts.fencingToken
+    || task.leaseExpiresAt === null) {
+    throw new StaleFencingTokenError(task.id);
+  }
+  if (task.leaseExpiresAt <= nowMs) throw new LeaseExpiredError(task.id, task.leaseExpiresAt);
+  return task.leaseExpiresAt;
+}
+
+export class TaskStateMachine {
+  constructor(private readonly ledger: Ledger) {}
+
+  getTask(taskId: string): TaskLeaseState {
+    const task = this.ledger.db.prepare(`SELECT ${taskFields} FROM tasks WHERE id = ?`).get(taskId);
+    if (!task) throw new TaskNotFoundError(taskId);
+    return { ...task } as unknown as TaskLeaseState;
+  }
+
+  claimTask(taskId: string, ownerId: string, leaseDurationMs: number, nowMs: number): TaskLeaseState {
+    return writeTransaction(this.ledger.db, () => {
+      const expiresAt = leaseDeadline(ownerId, leaseDurationMs, timestamp(nowMs));
+      const task = this.getTask(taskId);
+      const hasExpiredLease = task.leaseExpiresAt !== null && task.leaseExpiresAt <= nowMs;
+      if (task.status !== 'queued' && task.status !== 'rework_queued' && !hasExpiredLease) {
+        throw new TaskNotClaimableError(taskId, task.status);
+      }
+      const updated = this.setTaskState(taskId, 'claimed', ownerId, expiresAt, true, nowMs);
+      this.appendTaskEvent(updated, 'task.claimed', {
+        fromStatus: task.status, ownerId, expiresAt, previousFencingToken: task.fencingToken,
+      });
+      return updated;
+    });
+  }
+
+  heartbeatLease(taskId: string, ownerId: string, fencingToken: number, leaseDurationMs: number, nowMs: number): TaskLeaseState {
+    return writeTransaction(this.ledger.db, () => {
+      const task = this.getTask(taskId);
+      const currentExpiresAt = assertLease(task, { ownerId, fencingToken }, timestamp(nowMs));
+      const expiresAt = Math.max(currentExpiresAt, leaseDeadline(ownerId, leaseDurationMs, nowMs));
+      const updated = this.setTaskState(taskId, task.status, ownerId, expiresAt, false, nowMs);
+      this.appendTaskEvent(updated, 'lease.heartbeat', { ownerId, expiresAt });
+      return updated;
+    });
+  }
+
+  transitionTask(taskId: string, nextStatus: TaskStatus, opts: TransitionOptions = {}): TaskLeaseState {
+    return writeTransaction(this.ledger.db, () => {
+      const nowMs = timestamp(opts.nowMs);
+      const task = this.getTask(taskId);
+      const leased = holdsLease(task.status);
+      const takeOverMerge = task.status === 'merging' && nextStatus === 'merging'
+        && task.leaseExpiresAt !== null && task.leaseExpiresAt <= nowMs;
+      const acquireMerge = nextStatus === 'merging' && (task.status === 'ready_to_merge' || takeOverMerge);
+
+      if (opts.fencingToken !== undefined || (leased && !takeOverMerge) || (!acquireMerge && opts.ownerId !== undefined)) {
+        assertLease(task, opts, nowMs);
+      }
+      if (!takeOverMerge && !TASK_TRANSITIONS[task.status].includes(nextStatus)) {
+        throw new InvalidStateTransitionError(taskId, task.status, nextStatus);
+      }
+
+      let ownerId: string | null = null;
+      let expiresAt: number | null = null;
+      if (acquireMerge) {
+        expiresAt = leaseDeadline(opts.ownerId, opts.leaseDurationMs, nowMs);
+        ownerId = opts.ownerId ?? null;
+      } else if (holdsLease(nextStatus)) {
+        ownerId = task.leaseOwner;
+        expiresAt = task.leaseExpiresAt;
+      }
+
+      const released = leased && !holdsLease(nextStatus);
+      const updated = this.setTaskState(taskId, nextStatus, ownerId, expiresAt, acquireMerge || released, nowMs);
+      this.appendTaskEvent(updated, 'task.transitioned', {
+        fromStatus: task.status, toStatus: nextStatus, ownerId, expiresAt,
+        previousFencingToken: task.fencingToken,
+      });
+      return updated;
+    });
+  }
+
+  reclaimExpiredLeases(nowMs: number): TaskLeaseState[] {
+    return writeTransaction(this.ledger.db, () => {
+      timestamp(nowMs);
+      // The schema requires a deadline exactly when the task is in a leased status.
+      const expired = this.ledger.db.prepare(`
+        SELECT ${taskFields} FROM tasks WHERE lease_expires_at <= ? ORDER BY lease_expires_at, id
+      `).all(nowMs) as unknown as TaskLeaseState[];
+
+      return expired.map((task) => {
+        const status = task.status === 'merging' ? 'ready_to_merge' : 'queued';
+        const updated = this.setTaskState(task.id, status, null, null, true, nowMs);
+        this.appendTaskEvent(updated, 'lease.reclaimed', {
+          fromStatus: task.status, toStatus: status, previousOwnerId: task.leaseOwner,
+          expiredAt: task.leaseExpiresAt, previousFencingToken: task.fencingToken,
+        });
+        return updated;
+      });
+    });
+  }
+
+  /** Writes a complete execution snapshot. Each execution ID belongs to one task lease. */
+  recordExecution(taskId: string, execution: ExecutionInput, opts: LeaseWriteOptions): void {
+    writeTransaction(this.ledger.db, () => {
+      const nowMs = timestamp(opts.nowMs);
+      assertLease(this.getTask(taskId), opts, nowMs);
+      const result = this.ledger.db.prepare(`
+        INSERT INTO executions (
+          id, task_id, fencing_token, provider, model, dispatch_id, orca_run_id, worktree_path,
+          base_commit, wip_commit, status, failure_class, started_at, finished_at, summary_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          provider = excluded.provider, model = excluded.model, dispatch_id = excluded.dispatch_id,
+          orca_run_id = excluded.orca_run_id, worktree_path = excluded.worktree_path,
+          base_commit = excluded.base_commit, wip_commit = excluded.wip_commit, status = excluded.status,
+          failure_class = excluded.failure_class, started_at = excluded.started_at,
+          finished_at = excluded.finished_at, summary_json = excluded.summary_json
+        WHERE executions.task_id = excluded.task_id AND executions.fencing_token = excluded.fencing_token
+      `).run(execution.id, taskId, opts.fencingToken, execution.provider, execution.model ?? null,
+        execution.dispatchId ?? null, execution.orcaRunId ?? null, execution.worktreePath ?? null,
+        execution.baseCommit ?? null, execution.wipCommit ?? null, execution.status, execution.failureClass ?? null,
+        execution.startedAt, execution.finishedAt ?? null, JSON.stringify(execution.summary ?? null));
+      if (result.changes === 0) throw new ExecutionLeaseConflictError(execution.id);
+
+      this.ledger.appendEvent({
+        entityType: 'execution', entityId: execution.id, taskId, ts: nowMs,
+        fencingToken: opts.fencingToken, eventType: 'execution.recorded',
+        payload: { status: execution.status, failureClass: execution.failureClass ?? null },
+      });
+    });
+  }
+
+  recordVerdict(taskId: string, verdict: Verdict, evidence: JsonValue, opts: LeaseWriteOptions): void {
+    writeTransaction(this.ledger.db, () => {
+      const nowMs = timestamp(opts.nowMs);
+      assertLease(this.getTask(taskId), opts, nowMs);
+      this.ledger.db.prepare(`
+        UPDATE tasks SET verdict = ?, verdict_evidence_json = ?, updated_at = ? WHERE id = ?
+      `).run(verdict, JSON.stringify(evidence), nowMs, taskId);
+      this.ledger.appendEvent({
+        entityType: 'task', entityId: taskId, taskId, ts: nowMs,
+        fencingToken: opts.fencingToken, eventType: 'task.verdict_recorded', payload: { verdict, evidence },
+      });
+    });
+  }
+
+  private setTaskState(taskId: string, status: TaskStatus, leaseOwner: string | null,
+    leaseExpiresAt: number | null, advanceToken: boolean, nowMs: number): TaskLeaseState {
+    const updated = this.ledger.db.prepare(`
+      UPDATE tasks SET status = ?, lease_owner = ?, lease_expires_at = ?,
+        fencing_token = fencing_token + ?, updated_at = ? WHERE id = ? RETURNING ${taskFields}
+    `).get(status, leaseOwner, leaseExpiresAt, Number(advanceToken), nowMs, taskId);
+    return { ...updated } as unknown as TaskLeaseState;
+  }
+
+  private appendTaskEvent(task: TaskLeaseState, eventType: string, payload: JsonValue): void {
+    this.ledger.appendEvent({
+      entityType: 'task', entityId: task.id, taskId: task.id, ts: task.updatedAt,
+      fencingToken: task.fencingToken, eventType, payload,
+    });
+  }
+}
