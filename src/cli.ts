@@ -1,7 +1,12 @@
 import { resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
 import { ObservableLedger } from './api/event-hub.js';
+import { loadKernelClientConfig, runMcpStdio } from './api/mcp-stdio.js';
 import { createKernelApiServer } from './api/server.js';
+import { runDailySmoke, type DailySmokeReport } from './ops/smoke.js';
+import { generateWeeklyReport } from './ops/weekly-report.js';
 import { OrcaReconcileClient } from './reconcile/orca.js';
 import { Reconciler } from './reconcile/reconciler.js';
 import { Scheduler } from './scheduler/scheduler.js';
@@ -48,7 +53,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   }
 }
 
-async function main(): Promise<void> {
+async function serve(): Promise<void> {
   const daemon = await startKernel();
   const stop = () => {
     process.removeListener('SIGINT', stop);
@@ -61,6 +66,71 @@ async function main(): Promise<void> {
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
   process.stdout.write(`Agent kernel listening on ${daemon.address.address}:${daemon.address.port}\n`);
+}
+
+async function smoke(args: string[]): Promise<void> {
+  const { values } = parseArgs({ args, options: {
+    db: { type: 'string' }, orca: { type: 'boolean' }, 'node-version': { type: 'string' },
+  } });
+  const env = process.env;
+  const dbPath = values.db ?? env.KERNEL_DB_PATH;
+  let report: DailySmokeReport;
+  try {
+    const client = env.AGENT_KERNEL_CLIENT_CONFIG !== undefined || env.AGENT_KERNEL_URL !== undefined
+      || env.AGENT_KERNEL_TOKEN !== undefined ? await loadKernelClientConfig(env) : undefined;
+    report = await runDailySmoke({
+      ...(dbPath !== undefined ? { dbPath } : {}),
+      ...(client ? { apiUrl: client.url, token: client.token } : {}),
+      probeOrca: values.orca ?? false,
+      ...(values['node-version'] ? { versions: [{ name: 'node', executable: process.execPath, expectedVersion: values['node-version'] }] } : {}),
+      orcaOptions: {
+        ...(env.KERNEL_ORCA_BIN ? { executable: env.KERNEL_ORCA_BIN } : {}),
+        ...(env.KERNEL_ORCA_ENVIRONMENT ? { environment: env.KERNEL_ORCA_ENVIRONMENT } : {}),
+        ...(env.KERNEL_ORCA_EXPECTED_VERSION ? { expectedVersion: env.KERNEL_ORCA_EXPECTED_VERSION } : {}),
+      },
+    });
+  } catch {
+    const time = new Date().toISOString();
+    report = { ok: false, startedAt: time, finishedAt: time,
+      checks: [{ name: 'configuration', ok: false, durationMs: 0, detail: 'Smoke could not use the configured ledger or kernel client' }] };
+  }
+  process.stdout.write(JSON.stringify(report, null, 2) + '\n');
+  process.exitCode = report.ok ? 0 : 1;
+}
+
+function timestamp(value: string): number {
+  return /^-?\d+$/.test(value) ? Number(value) : Date.parse(value);
+}
+
+function weeklyReport(args: string[]): void {
+  const { values } = parseArgs({ args, options: {
+    db: { type: 'string' }, from: { type: 'string' }, to: { type: 'string' }, json: { type: 'boolean' },
+  } });
+  const db = new DatabaseSync(resolve(values.db ?? required(process.env, 'KERNEL_DB_PATH')), { readOnly: true });
+  try {
+    db.exec('PRAGMA busy_timeout = 5000');
+    const report = generateWeeklyReport({ db }, {
+      ...(values.from !== undefined ? { fromMs: timestamp(values.from) } : {}),
+      ...(values.to !== undefined ? { toMs: timestamp(values.to) } : {}),
+    });
+    process.stdout.write(values.json ? JSON.stringify(report, null, 2) + '\n' : report.markdown);
+  } finally { db.close(); }
+}
+
+async function main(): Promise<void> {
+  const [command = 'serve', ...args] = process.argv.slice(2);
+  switch (command) {
+    case 'serve': await serve(); break;
+    case 'smoke': await smoke(args); break;
+    case 'weekly-report': weeklyReport(args); break;
+    case 'mcp-stdio':
+      try {
+        if (args.length) throw new Error('Unexpected MCP stdio arguments');
+        await runMcpStdio({ config: await loadKernelClientConfig() });
+      } catch { throw new Error('MCP stdio bridge failed. Use AGENT_KERNEL_CLIENT_CONFIG or AGENT_KERNEL_URL and AGENT_KERNEL_TOKEN.'); }
+      break;
+    default: throw new Error('Expected serve, smoke, weekly-report or mcp-stdio');
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

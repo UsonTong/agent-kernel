@@ -61,3 +61,11 @@ export { ObservableLedger, CompletionEventHub } from './api/event-hub.js';
 export type { CompletionEventHubOptions, CompletionReceiver } from './api/event-hub.js';
 export { createKernelApiServer } from './api/server.js';
 export type { KernelApiOptions } from './api/server.js';
+export { loadKernelClientConfig, runMcpStdio } from './api/mcp-stdio.js';
+export type { KernelClientConfig, McpStdioOptions } from './api/mcp-stdio.js';
+export { runDailySmoke } from './ops/smoke.js';
+export type { CliVersionCheck, DailySmokeOptions, DailySmokeReport, SmokeCheck } from './ops/smoke.js';
+export { generateWeeklyReport } from './ops/weekly-report.js';
+export type {
+  BlockedCompletion, ProviderUsageSummary, WeeklyReport, WeeklyReportSummary, WeeklyReportWindow,
+} from './ops/weekly-report.js';
