@@ -72,6 +72,7 @@ function startArgs(request: WorkerStartRequest): string[] {
     '--task-title': request.taskTitle, '--model': request.model, '--effort': request.effort, '--setup': request.setup,
   };
   for (const [flag, value] of Object.entries(options)) if (value !== undefined) args.push(flag, value);
+  if (request.startTimeoutMs !== undefined) args.push('--timeout-ms', String(validInteger(request.startTimeoutMs, 'startTimeoutMs')));
   if (request.keepOpen) args.push('--keep-open');
   return args;
 }
@@ -209,7 +210,10 @@ export class OrcaAdapter {
         }
         return startedWhileOpening.promise;
       }
-      const promise = startWithRecovery((command) => this.command(command), [...args, '--from', handle], capturedRequest, {
+      // Give Orca time to report its own readiness timeout and dispatch receipt before killing its client.
+      const runStartCommand = (command: readonly string[]) => this.command(command,
+        command[1] === 'worker-start' && request.startTimeoutMs !== undefined ? request.startTimeoutMs + 5000 : undefined);
+      const promise = startWithRecovery(runStartCommand, [...args, '--from', handle], capturedRequest, {
         mode: this.startMode, requestKey, maxAttempts: this.maxStartAttempts, retryDelayMs: this.retryDelayMs,
       }).then((worker) => {
         if (worker.terminalHandle) this.workerTerminals.set(worker.dispatchId, worker.terminalHandle);

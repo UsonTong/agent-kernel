@@ -19,6 +19,7 @@ export type WorkerStartRequest = {
   taskTitle?: string;
   model?: string;
   effort?: string;
+  startTimeoutMs?: number;
   setup?: 'run' | 'skip' | 'inherit';
   keepOpen?: boolean;
 } & ({ spec: string; orcaTaskId?: never } | { orcaTaskId: string; spec?: never });

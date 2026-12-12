@@ -90,7 +90,7 @@ export function createOrcaReviewer(orca: ReviewOrca, context: ReviewContext): Cr
       taskId: `${context.taskId}#review#${request.evidence.headCommit}#${request.reviewerProvider}`, fencingToken: context.fencingToken,
       agent: request.reviewerProvider, worktree: context.worktreeSelector,
       ...(context.model ? { model: context.model, ...(context.effort ? { effort: context.effort } : {}) } : {}),
-      taskTitle: `Review ${context.taskId}`, spec: reviewBrief(context, request),
+      startTimeoutMs: 90_000, taskTitle: `Review ${context.taskId}`, spec: reviewBrief(context, request),
     });
     context.onDispatched?.(worker);
     try {

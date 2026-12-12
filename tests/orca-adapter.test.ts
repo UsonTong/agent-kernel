@@ -249,6 +249,18 @@ test('derives a stable caller request ID from the task and fencing token', async
   assert.notEqual(keys[1], keys[2]);
 });
 
+test('lets Orca report a worker readiness timeout before the client deadline', async () => {
+  const { adapter, runner } = adapterFor([mailbox, {
+    command: 'orchestration worker-start', reply: worker,
+    inspect: (args, options) => {
+      assert.equal(argument(args, '--timeout-ms'), '90000');
+      assert.equal(options?.timeoutMs, 95000);
+    },
+  }]);
+  await adapter.startWorker({ ...requestedWorker, startTimeoutMs: 90_000 });
+  runner.assertFinished();
+});
+
 test('stops retrying at the configured start attempt limit', async () => {
   const { adapter, runner } = adapterFor([
     mailbox,
