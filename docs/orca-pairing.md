@@ -36,7 +36,9 @@ agent 用户服务加载 `~agent/.config/systemd/user/orca-serve.service.d/agent
 TemporaryFileSystem=/mnt/c:ro,nosuid,nodev,noexec
 ```
 
-服务和子进程看到空的只读 `/mnt/c`，WSL 主命名空间仍使用原来的 DrvFs 挂载。当前 Windows 主机没有配置 Claude Code 的 Windows 托管策略。Claude 查询这些路径时得到文件不存在的结果，可以继续加载 Linux 托管配置；此前受保护的 DrvFs 路径返回 `EACCES`，会打开 `SettingsError` 确认界面。内核通过自己的 `/var/lib/agent-kernel/origins` 元数据挂载交付 Git 分支。
+服务和在该命名空间内启动的终端守护进程看到空的只读 `/mnt/c`，WSL 主命名空间仍使用原来的 DrvFs 挂载。当前 Windows 主机没有配置 Claude Code 的 Windows 托管策略。Claude 查询这些路径时得到文件不存在的结果，可以继续加载 Linux 托管配置；此前受保护的 DrvFs 路径返回 `EACCES`，会打开 `SettingsError` 确认界面。内核通过自己的 `/var/lib/agent-kernel/origins` 元数据挂载交付 Git 分支。
+
+Orca 的 `orca-agents` 终端守护进程有独立的 systemd scope，服务重启可能沿用原有守护进程和工位。用 `nsenter -t <实际工位进程 PID> -m -- findmnt -k -n -M /mnt/c -o FSTYPE,OPTIONS` 检查工位命名空间。旧守护进程仍使用 DrvFs 时，等宿主上的既有工位结束或得到停机批准，再重建终端守护进程及服务。回退同样需要检查终端守护进程是否已经换到回退后的命名空间。
 
 在现有部署应用配置时，先用内核 API 暂停 sandbox 中等待派活的任务，再以 agent 用户执行 `systemctl --user daemon-reload` 和 `systemctl --user restart orca-serve.service`。回退时将上述独立的 drop-in 文件移出 `orca-serve.service.d`，按同一顺序重载和重启。原有 `agent-kernel.conf` 独立管理凭据和环境，重载后可分别验证 Codex、Claude、Grok 和 `smoke --orca`。
 
