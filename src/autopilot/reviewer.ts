@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { OrcaWorkerEvent } from '../orca/adapter.js';
+import { OrcaWorkerBlockedError } from '../orca/runner.js';
 import type { OrcaWorkerHandle, WorkerStartRequest } from '../orca/start.js';
 import type { CrossModelReviewer, CrossModelReviewResult } from '../verify/contract.js';
 import type { TaskSpec } from './spec.js';
@@ -62,6 +63,12 @@ export function reviewBrief(context: ReviewContext, request: Parameters<CrossMod
   ].join('\n\n');
 }
 
+/** An escalation saying the agent never got past a startup screen. */
+export function startBlocked(event: OrcaWorkerEvent): boolean {
+  return event.type === 'escalation' && (event.stopReason === 'start-blocked'
+    || /needs a person before it can start/i.test(`${event.subject ?? ''}\n${event.body ?? ''}`));
+}
+
 export function parseReviewReply(event: OrcaWorkerEvent | null): CrossModelReviewResult {
   if (!event) return { decision: 'unavailable', summary: 'The reviewer did not report before the timeout' };
   const text = [event.subject, event.body].filter(Boolean).join('\n');
@@ -84,7 +91,10 @@ export function createOrcaReviewer(orca: ReviewOrca, context: ReviewContext): Cr
     context.onDispatched?.(worker);
     try {
       if (!worker.runId) return { decision: 'unavailable', summary: 'Orca did not return the reviewer run ID' };
-      return parseReviewReply(await waitForDispatchSettlement(orca, worker.runId, worker.dispatchId, context.timeoutMs, context.pollIntervalMs));
+      const reply = await waitForDispatchSettlement(orca, worker.runId, worker.dispatchId, context.timeoutMs, context.pollIntervalMs);
+      // Orca can accept the start and then report that the agent waits at a startup screen.
+      if (reply && startBlocked(reply)) throw new OrcaWorkerBlockedError(worker.dispatchId, 'start-blocked', reply.body);
+      return parseReviewReply(reply);
     } finally {
       await orca.stopWorker(worker.dispatchId).catch(() => undefined);
       await orca.releaseWorker(worker.dispatchId).catch(() => undefined);

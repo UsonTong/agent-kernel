@@ -592,6 +592,24 @@ export class Autopilot {
       event: event.payload, nowMs: credentials.nowMs! });
     const effective = event.type === 'worker_done' && classification.category === 'unknown'
       ? { category: 'model_failure', action: 'fail_or_rework' } as const : classification;
+    const pending = this.ledger.db.prepare(`SELECT question FROM decision_cards WHERE task_id = ? AND status = 'open'
+      AND kind IN ('worker_question', 'worker_escalation') ORDER BY created_at`).all(task.taskId) as { question: string }[];
+    if (effective.category === 'model_failure' && pending.length) {
+      // The worker gave up on something it already asked the owner about; another attempt would hit the same question.
+      writeTransaction(this.ledger.db, () => {
+        this.receive(task, event);
+        this.state.escalateTask(task.taskId, this.card(task, 'verification_failed', `worker 无法完成，等待你的决定：${task.title}`,
+          [`worker（${execution.provider}，dispatch ${event.dispatchId}）提出问题后报告无法完成。`, '', '它的问题：',
+            ...pending.map(({ question }) => `> ${question.slice(0, 4000)}`), '', '它的完成报告：', text.slice(0, 4000)].join('\n'),
+          '修改任务或契约后再派一轮返工，还是结案为失败？'), credentials,
+        this.executionInput(execution, { status: 'failed', failureClass: effective.category, finishedAt: credentials.nowMs! }));
+      });
+      if (execution.dispatchId) {
+        await this.orca.stopWorker(execution.dispatchId).catch(() => undefined);
+        await this.orca.releaseWorker(execution.dispatchId).catch(() => undefined);
+      }
+      return;
+    }
     this.receive(task, event);
     await this.applyFailure(task, this.executionInput(execution, { status: 'failed', failureClass: effective.category, finishedAt: credentials.nowMs! }),
       execution.provider, effective, credentials, execution.dispatchId, text);

@@ -84,3 +84,5 @@ worker_done 后在任务分支的最新提交上跑 `verifyCommit` 全套：有�
 - worker 停在 CLI 的交互界面（首次引导、API key 确认、工作区信任）时，内核按认证类失败熔断该 provider（冷却 1 小时），停掉并释放 worker，开 `circuit_tripped` 卡，卡片和 `execution.summary.screen` 里有界面末尾的原文。处理办法是主人以 agent 用户完成该提示，内核不改任何 CLI 配置。Grok 的信任按目录记录在 `~/.grok/trusted_folders.toml`。
 - 手动解除冷却只能由本机运维以 kernel 账号执行（HTTP 和 MCP 都不提供）：先用该 provider 做一次真实的最小调用确认可用，再运行 `node dist/src/cli.js provider-cooldown clear --provider <id> --reason "<原因>" --evidence "<确认调用的结果>" [--operator <人>]`。命令写入 `routing.cooldown_cleared`（含被解除的冷却截止时间、原因、证据、操作人），在它之前记录的冷却不再生效，之后新记录的冷却照常生效；没有生效中的冷却时命令报错。
 - 审查员候选里某家启动时停在交互界面，内核停掉并释放那个审查 worker，给该家熔断冷却（`circuit.tripped` 里 `role: reviewer`），再试下一家；全部受阻才判未验证并开卡。
+- Orca 有时先接受启动，再发一条 `stopReason: start-blocked`（“needs a person before it can start”）的 escalation。审查员遇到这种情况和启动被拒同样处理：停掉、冷却、换下一家。2026-12-12 claude 审查员就是这样停在 “Bypass Permissions mode” 确认菜单上。
+- 一次尝试结束（返工重派、开卡、结案）时，这次尝试里还没答的 worker 提问卡改为 `superseded`（写 `decision.superseded`），不再占待审积压。worker 先提问、在答复前又报告 `--outcome failed` 时不自动返工，直接开卡交给主人，卡里附上它的问题和完成报告。

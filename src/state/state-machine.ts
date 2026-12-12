@@ -313,6 +313,7 @@ export class TaskStateMachine {
       }
       if (release.execution) this.recordExecution(taskId, release.execution, opts);
       if (release.countRework) this.ledger.db.prepare('UPDATE tasks SET rework_count = rework_count + 1 WHERE id = ?').run(taskId);
+      this.supersedeWorkerQuestions(taskId, task.fencingToken, nowMs, release.reason);
       const updated = this.setTaskState(taskId, 'rework_queued', null, null, true, nowMs);
       this.appendTaskEvent(updated, 'task.transitioned', { fromStatus: task.status, toStatus: 'rework_queued',
         previousFencingToken: task.fencingToken, reason: release.reason, countRework: release.countRework,
@@ -331,6 +332,7 @@ export class TaskStateMachine {
         throw new InvalidStateTransitionError(taskId, task.status, 'needs_decision');
       }
       if (execution) this.recordExecution(taskId, execution, opts);
+      this.supersedeWorkerQuestions(taskId, task.fencingToken, nowMs, card.kind);
       const updated = this.setTaskState(taskId, 'needs_decision', null, null, true, nowMs);
       this.appendTaskEvent(updated, 'task.transitioned', { fromStatus: task.status, toStatus: 'needs_decision',
         previousFencingToken: task.fencingToken, reason: card.kind, decisionId: card.id });
@@ -361,11 +363,22 @@ export class TaskStateMachine {
         throw new InvalidStateTransitionError(taskId, task.status, 'done');
       }
       this.recordExecution(taskId, execution, opts);
+      this.supersedeWorkerQuestions(taskId, task.fencingToken, nowMs, 'task_completed');
       const updated = this.setTaskState(taskId, 'done', null, null, true, nowMs);
       this.appendTaskEvent(updated, 'task.transitioned', { fromStatus: task.status, toStatus: 'done', previousFencingToken: task.fencingToken });
       this.appendTaskEvent(updated, 'task.completed', summary);
       return updated;
     });
+  }
+
+  /** Open worker questions belong to the attempt that is ending; nobody is left to receive their answers. */
+  private supersedeWorkerQuestions(taskId: string, fencingToken: number, nowMs: number, reason: string): void {
+    const cards = this.ledger.db.prepare(`UPDATE decision_cards SET status = 'superseded', answered_at = ?
+      WHERE task_id = ? AND status = 'open' AND kind IN ('worker_question', 'worker_escalation') RETURNING id`).all(nowMs, taskId) as { id: string }[];
+    for (const { id } of cards) {
+      this.ledger.appendEvent({ entityType: 'decision', entityId: id, taskId, ts: nowMs, fencingToken,
+        eventType: 'decision.superseded', payload: { reason } });
+    }
   }
 
   private insertDecisionCard(taskId: string, card: DecisionCardInput, nowMs: number, fencingToken: number): void {

@@ -45,6 +45,8 @@ class FakeOrca implements AutopilotOrca {
   readonly worktrees = new Map<string, string>();
   reviewDecision: 'APPROVE' | 'REJECT' = 'APPROVE';
   readonly blockedAgents = new Set<string>();
+  /** Agents whose start is accepted but then escalated as stuck at a startup menu. */
+  readonly startupMenuAgents = new Set<string>();
   private counter = 0;
 
   constructor(readonly repo: string, readonly root: string) {}
@@ -55,6 +57,11 @@ class FakeOrca implements AutopilotOrca {
     this.starts.push(request);
     const dispatchId = `ctx_${++this.counter}`;
     if (this.blockedAgents.has(request.agent)) throw new OrcaWorkerBlockedError(dispatchId, 'agent-interactive-prompt', 'Choose the text style');
+    if (request.taskId.includes('#review#') && this.startupMenuAgents.has(request.agent)) {
+      this.messages.push({ id: `msg_review_${dispatchId}`, dispatchId, type: 'escalation', stopReason: 'start-blocked',
+        subject: 'Worker needs a person before it can start', body: 'its agent is showing a startup menu', payload: { dispatchId, stopReason: 'start-blocked' } });
+      return { dispatchId, runId: 'run_1', requestId: undefined, terminalHandle: undefined, worktree: request.worktree, state: 'starting' };
+    }
     if (request.taskId.includes('#review#')) {
       this.messages.push({ id: `msg_review_${dispatchId}`, dispatchId, type: 'worker_done', stopReason: undefined, subject: 'Review',
         body: `${REVIEW_MARKER}${this.reviewDecision}\nChecked the diff.`, payload: { dispatchId, outcome: 'succeeded' } });
@@ -389,6 +396,49 @@ test('falls through to the next reviewer when one is stuck at an interactive pro
   assert.equal(tripped.entityId, 'claude');
   assert.equal((tripped.payload as { role: string }).role, 'reviewer');
   assert.notEqual(providerCooldownUntil(f.ledger, 'claude'), null);
+});
+
+test('treats a reviewer start escalated as stuck at a startup menu like a blocked start', async (t) => {
+  const f = fixture(t, { reviewerProviders: ['claude', 'grok'] });
+  f.orca.startupMenuAgents.add('claude');
+  f.enqueue('menu');
+  const autopilot = f.make();
+  await pass(autopilot);
+  f.orca.commit('ctx_1', { 'src/app.mjs': fixedSource });
+  f.orca.post('ctx_1', 'worker_done', 'done');
+  await pass(autopilot);
+  assert.deepEqual(f.status('menu'), { status: 'done', reworkCount: 0, verdict: 'verified' });
+  const completed = f.ledger.queryEvents({ taskId: 'menu' }).find((event) => event.eventType === 'task.completed')!.payload as Record<string, unknown>;
+  assert.equal(completed.reviewer, 'grok');
+  assert.ok(f.orca.stopped.includes('ctx_2'));
+  assert.notEqual(providerCooldownUntil(f.ledger, 'claude'), null);
+});
+
+test('sends a worker that gives up on its own unanswered question to the owner and supersedes stale questions', async (t) => {
+  const f = fixture(t);
+  f.enqueue('stuck');
+  f.enqueue('requeued', 'p2');
+  const autopilot = f.make();
+  await pass(autopilot);
+  const stuck = `ctx_${f.orca.authorStarts().findIndex((start) => start.taskId === 'stuck') + 1}`;
+  const requeued = `ctx_${f.orca.authorStarts().findIndex((start) => start.taskId === 'requeued') + 1}`;
+  f.orca.post(stuck, 'escalation', 'The required assertion is protected; the contract needs revision.');
+  f.orca.post(stuck, 'worker_done', 'Blocked by the protected test.', { outcome: 'failed' });
+  f.orca.post(requeued, 'question', 'Which greeting style?');
+  await pass(autopilot);
+  assert.deepEqual(f.status('stuck'), { status: 'needs_decision', reworkCount: 0, verdict: null });
+  assert.ok(f.orca.stopped.includes(stuck));
+  f.orca.post(requeued, 'escalation', "You've hit your usage limit. Try again in 1 hour.");
+  await pass(autopilot);
+  const cards = f.ledger.db.prepare('SELECT task_id AS taskId, kind, status FROM decision_cards ORDER BY created_at, id').all()
+    .map((row) => ({ ...row }));
+  assert.deepEqual(cards.filter((card) => card.taskId === 'stuck').map(({ kind, status }) => [kind, status]).sort(),
+    [['verification_failed', 'open'], ['worker_escalation', 'superseded']]);
+  assert.deepEqual(cards.filter((card) => card.taskId === 'requeued').map(({ kind, status }) => [kind, status]),
+    [['worker_question', 'superseded']]);
+  const [open] = f.service.listDecisions({}) as unknown as { contextMd: string }[];
+  assert.match(open!.contextMd, /contract needs revision/);
+  assert.ok(f.ledger.queryEvents().filter((event) => event.eventType === 'decision.superseded').length === 2);
 });
 
 test('clears a provider cooldown only with an audit record, through the library and the operator CLI', (t) => {
