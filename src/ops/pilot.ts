@@ -55,6 +55,26 @@ const ownerId = 'kernel-pilot';
 const leaseDurationMs = 600_000;
 type ProbeOrca = Pick<OrcaAdapter, 'startWorker' | 'waitForWorkerSettlement'>;
 
+export function rejectUnstartedProbe(ledger: Ledger, taskId: string, detail: string) {
+  return writeTransaction(ledger.db, () => {
+    const state = new TaskStateMachine(ledger);
+    const task = state.getTask(taskId);
+    const row = ledger.db.prepare(`
+      SELECT e.id,e.provider,e.model,e.worktree_path AS worktreePath,e.base_commit AS baseCommit,e.started_at AS startedAt
+      FROM executions e JOIN tasks t ON t.id=e.task_id WHERE t.id=? AND e.fencing_token=?
+      AND e.status='starting' AND e.dispatch_id IS NULL AND e.orca_run_id IS NULL
+      AND json_extract(t.spec_json, '$.kind')='read_only_probe'
+    `).get(taskId, task.fencingToken) as Omit<ExecutionInput, 'status'> | undefined;
+    if (!row || task.status !== 'claimed' || task.leaseOwner !== ownerId || !detail.trim() || detail.length > 1000) {
+      throw new Error('A claimed, undispatched probe and confirmed rejection evidence are required');
+    }
+    const nowMs = Date.now();
+    const credentials = { ownerId, fencingToken: task.fencingToken, nowMs };
+    state.recordExecution(taskId, { ...row, status: 'failed', finishedAt: nowMs, summary: { reason: 'start_rejected', detail } }, credentials);
+    return state.transitionTask(taskId, 'failed', credentials);
+  });
+}
+
 export async function runPilotProbe(ledger: Ledger, orca: ProbeOrca, taskId: string, worktree: string) {
   const project = ledger.db.prepare(`
     SELECT p.id AS projectId, p.repo_path AS repoPath, p.default_branch AS branch FROM projects p JOIN tasks t ON t.project_id=p.id
@@ -98,7 +118,7 @@ export async function runPilotProbe(ledger: Ledger, orca: ProbeOrca, taskId: str
         taskId, fencingToken: credentials.fencingToken, agent: plan.provider, worktree,
         ...(plan.model ? { model: plan.model } : {}), ...(plan.effort ? { effort: plan.effort } : {}),
         spec: 'Read-only smoke probe. Run git ls-files | wc -l and send worker_done with a sentence containing TRACKED_FILES=<integer>. Do not write, install, commit, or use external services.',
-        setup: 'skip', keepOpen: true,
+        keepOpen: true,
       });
       execution.dispatchId = worker.dispatchId;
       execution.orcaRunId = worker.runId ?? null;

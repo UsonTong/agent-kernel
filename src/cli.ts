@@ -10,7 +10,7 @@ import { acceptanceContract, object, stringField } from './api/service.js';
 import type { JsonValue } from './ledger/events.js';
 import { Ledger } from './ledger/ledger.js';
 import { OrcaAdapter } from './orca/adapter.js';
-import { recordPilotBaseline, runPilotProbe } from './ops/pilot.js';
+import { recordPilotBaseline, rejectUnstartedProbe, runPilotProbe } from './ops/pilot.js';
 import { runDailySmoke, type DailySmokeReport } from './ops/smoke.js';
 import { generateWeeklyReport } from './ops/weekly-report.js';
 import { OrcaReconcileClient } from './reconcile/orca.js';
@@ -159,6 +159,8 @@ async function pilot(command: string, args: string[]): Promise<void> {
         throw new Error('A registered pilot project and an incident description of up to 1000 characters are required');
       }
       print(ledger.appendEvent({ entityType: 'project', entityId: projectId, eventType: 'pilot.erroneous_deletion', payload: { detail } }));
+    } else if (command === 'pilot-reject-unstarted') {
+      print(rejectUnstartedProbe(ledger, need('task'), need('detail')));
     } else {
       const orca = new OrcaAdapter({ executable: process.env.KERNEL_ORCA_BIN ?? (process.platform === 'win32' ? 'orca' : 'orca-ide'),
         ...(process.env.KERNEL_ORCA_ENVIRONMENT ? { environment: process.env.KERNEL_ORCA_ENVIRONMENT } : {}),
@@ -180,6 +182,7 @@ async function main(): Promise<void> {
     case 'weekly-report': weeklyReport(args); break;
     case 'pilot-check':
     case 'pilot-record-baseline':
+    case 'pilot-reject-unstarted':
     case 'pilot-probe':
     case 'pilot-incident': await pilot(command, args); break;
     case 'mcp-stdio':
@@ -188,7 +191,7 @@ async function main(): Promise<void> {
         await runMcpStdio({ config: await loadKernelClientConfig() });
       } catch { throw new Error('MCP stdio bridge failed. Use AGENT_KERNEL_CLIENT_CONFIG or AGENT_KERNEL_URL and AGENT_KERNEL_TOKEN.'); }
       break;
-    default: throw new Error('Expected serve, smoke, weekly-report, mcp-stdio, pilot-check, pilot-record-baseline, pilot-probe or pilot-incident');
+    default: throw new Error('Expected serve, smoke, weekly-report, mcp-stdio or a pilot command');
   }
 }
 

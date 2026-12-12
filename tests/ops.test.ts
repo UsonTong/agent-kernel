@@ -6,7 +6,7 @@ import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createKernelApiServer, generateWeeklyReport, Ledger, ProviderBudget, runDailySmoke, type JsonValue } from '../src/index.js';
 import { KernelApiService } from '../src/api/service.js';
-import { recordPilotBaseline, runPilotProbe } from '../src/ops/pilot.js';
+import { recordPilotBaseline, rejectUnstartedProbe, runPilotProbe } from '../src/ops/pilot.js';
 import { checkProjectBaseline } from '../src/verify/runner.js';
 import { vitestReporterArg } from '../src/verify/vitest-baseline.js';
 
@@ -179,7 +179,7 @@ test('registered pilot baseline, routed read-only dispatch and fenced return are
       assert.equal(request.agent, 'codex');
       assert.equal(request.model, 'gpt-6.2-sol');
       assert.equal(request.effort, 'high');
-      assert.equal(request.setup, 'skip');
+      assert.equal(request.setup, undefined, 'Orca rejects creation flags for existing worktrees');
       return { dispatchId: 'ctx_probe', runId: 'run_probe', worktree: request.worktree, requestId: undefined,
         terminalHandle: undefined, state: 'running' };
     },
@@ -197,6 +197,14 @@ test('registered pilot baseline, routed read-only dispatch and fenced return are
   assert.equal(report.summary.pilots.reduce((sum, day) => sum + day.dispatched, 0), 1);
   assert.equal(report.summary.pilots.reduce((sum, day) => sum + day.returned, 0), 1);
   assert.match(report.markdown, /100\.0%/);
+  service.enqueueTask({ id: 'rejected', projectId: 'pilot', title: 'Rejected probe', spec: { kind: 'read_only_probe' } });
+  await assert.rejects(runPilotProbe(ledger, {
+    async startWorker() { throw new Error('Invalid start arguments'); },
+    async waitForWorkerSettlement() { assert.fail('A rejected start has no worker receipt'); },
+  }, 'rejected', `id:repo::${repoPath}`), /Invalid start arguments/);
+  const rejected = rejectUnstartedProbe(ledger, 'rejected', 'Orca rejected arguments before dispatch');
+  assert.equal(rejected.status, 'failed');
+  assert.throws(() => rejectUnstartedProbe(ledger, 'probe', 'The probe actually dispatched'), /undispatched/);
 });
 
 test('Vitest permits the exact known subset, retires fixed failures and fails closed on incomplete or new results', async (t) => {
