@@ -59,6 +59,9 @@ export function reviewBrief(context: ReviewContext, request: Parameters<CrossMod
     `## Goal of the task\n${context.spec.goal}`,
     `## Acceptance criteria\n${context.spec.acceptance.map((item) => `- ${item}`).join('\n') || '- The project acceptance commands pass.'}`,
     `## Kernel checks so far\n${evidence.checks.filter((check) => check.status !== 'not_run').map((check) => `- ${check.id}: ${check.status} (${check.detail})`).join('\n')}`,
+    ...(evidence.externalVerification?.length ? [
+      `## Checks assigned to the project manager\nThese checks are outside this kernel run. Report them as pending external verification and review the implementation and the remaining criteria.\n${evidence.externalVerification.map((item) => `- ${item}`).join('\n')}`,
+    ] : []),
     `## Diff\n\`\`\`diff\n${diff}\n\`\`\``,
     'Approve only if the change achieves the goal and acceptance criteria, does not special-case tests or weaken checks, and has no unrelated or risky changes.',
     `When done, send worker_done with --outcome succeeded. The first line of the body must be exactly ${REVIEW_MARKER}APPROVE or ${REVIEW_MARKER}REJECT, followed by your reasons.`,

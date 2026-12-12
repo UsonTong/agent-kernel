@@ -11,6 +11,36 @@
 | Halo `main` · `aa76d453dc517e00d4afc9b705f3c6f72ca1e23b` | `gradlew.bat testDebugUnitTest --rerun-tasks --offline`、`gradlew.bat assembleDebug --offline`、`node control-server/test_server.js` | Windows 独立检出，均退出 0。Android 9 个测试类、59 项测试，失败、错误和跳过均为 0。 |
 | 同上 | `gradlew.bat lintDebug --offline` | 排除在契约之外。补测退出 1，与仓库 `AGENTS.md` 已记录的环境问题一致，`:app:generateDebugAndroidTestLintModel` 所需 `androidx.arch.core:core-runtime:2.1.0` 缺少离线缓存。 |
 
+## Halo 的 WSL 验收与 Windows 补验
+
+WSL 内核的契约运行 Node 服务端源码和测试文件的语法检查、浏览器内联脚本的语法检查、Gradle 启动脚本的 Bash 语法检查，以及控制服务的本机回环测试。项目经理在 Windows 的独立检出上补跑 Android 调试构建、原有 59 个单测和任何新增单测，并安排真机验收。验收报告分别记录提交号、退出码、JUnit 用例统计、APK 产物和真机结果。
+
+原契约中的两条 Windows Gradle 命令均以 `powershell.exe -NoLogo -NoProfile -NonInteractive -Command` 从 `apps/android-client` 执行，超时均为 600 秒。原命令正文如下，两条命令各自设置同样的三个环境变量并传回 Gradle 退出码。
+
+```powershell
+$env:JAVA_HOME='C:/Program Files/Eclipse Adoptium/jdk-21.0.13.10002-hotspot'
+$env:ANDROID_HOME='C:/Users/SC990785/AppData/Local/Android/Sdk'
+$env:GRADLE_USER_HOME='C:/Users/SC990785/.gradle'
+& .\gradlew.bat testDebugUnitTest --rerun-tasks --offline --no-daemon '-Pkotlin.compiler.execution.strategy=in-process'
+exit $LASTEXITCODE
+```
+
+```powershell
+$env:JAVA_HOME='C:/Program Files/Eclipse Adoptium/jdk-21.0.13.10002-hotspot'
+$env:ANDROID_HOME='C:/Users/SC990785/AppData/Local/Android/Sdk'
+$env:GRADLE_USER_HOME='C:/Users/SC990785/.gradle'
+& .\gradlew.bat assembleDebug --offline --no-daemon '-Pkotlin.compiler.execution.strategy=in-process'
+exit $LASTEXITCODE
+```
+
+原 Node 回环测试也用 PowerShell 启动，超时 30 秒。
+
+```powershell
+powershell.exe -NoLogo -NoProfile -NonInteractive -Command '$env:HOST=''127.0.0.1''; node control-server/test_server.js; exit $LASTEXITCODE'
+```
+
+Halo 本机 Node 测试直接调用同一测试文件。测试使用随机本地端口，Node 服务默认只绑定 `127.0.0.1`。内核验收证据同时记录 WSL 自动检查的结果和 `externalVerification` 待补验清单。
+
 ## AIGC 一次性批准的基线
 
 2026-12-12 在同一提交上复核。Windows 使用独立 Git 副本、Node 22.23.5 和 pnpm 10.8.1。安装锁定依赖后执行 `pnpm --filter @tapcanvas/api prisma:generate`、`pnpm run build:agents`、`pnpm run test:agents` 和 `pnpm run test:api --pool=forks --minWorkers=1 --maxWorkers=2`。Windows 默认 Vitest 提前退出的问题见项目 `AGENTS.md`。WSL2 仍用默认的测试并发和超时设置。

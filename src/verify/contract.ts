@@ -23,6 +23,7 @@ export interface AcceptanceContract {
   commands: readonly VerificationCommand[];
   protectedPaths?: readonly string[];
   allowNewTestsWithSourceChanges?: boolean;
+  externalVerification?: readonly string[];
 }
 
 export type VerificationCheckId = 'new_commit' | 'sensitive_paths' | 'protected_files' | 'source_test_refs'
@@ -62,6 +63,7 @@ export type VerificationEvidence = {
   protectedFingerprints: Record<string, string>;
   commands: CommandEvidence[];
   review: ReviewEvidence;
+  externalVerification?: string[];
   cleanupError?: string;
 };
 

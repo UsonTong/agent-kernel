@@ -176,6 +176,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
 
   try {
     const contract = structuredClone(request.contract);
+    if (contract.externalVerification?.length) evidence.externalVerification = [...contract.externalVerification];
     directory = await mkdtemp(join(resolve(request.tempRoot ?? tmpdir()), 'agent-kernel-verify-'));
     const hooks = join(directory, 'empty-hooks');
     await mkdir(hooks);
@@ -211,6 +212,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     if (!contract.commands.length) return finish('unverified', 'No trusted acceptance commands were configured');
     await runCleanCommands(git, headTree, contract.commands, directory, hooks, evidence.commands, new Set(protectedFiles.addedTests));
     const failure = evidence.commands.find((command) => !passedCommand(command));
+    if (failure?.timedOut) return finish('unverified', 'Acceptance command timed out');
     if (failure?.exitCode === null) return finish('unverified', `Acceptance command could not complete (${failure.error ?? 'process error'})`);
     if (failure) return finish('falsified', failure.testRun?.reason ?? `Acceptance command exited ${failure.exitCode}`);
     const missingTests = missingTestFiles(protectedFiles.addedTests, evidence.commands);

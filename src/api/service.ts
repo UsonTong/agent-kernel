@@ -106,7 +106,13 @@ export function acceptanceContract(input: unknown): AcceptanceContract {
   const { protectedPaths = [], allowNewTestsWithSourceChanges = false } = data;
   if (!Array.isArray(protectedPaths) || protectedPaths.some((path) => typeof path !== 'string' || !isRepoPath(path))
     || typeof allowNewTestsWithSourceChanges !== 'boolean') throw new ApiError(400, 'Invalid protected file rules');
-  return { commands, protectedPaths: protectedPaths as string[], allowNewTestsWithSourceChanges };
+  const { externalVerification } = data;
+  if (externalVerification !== undefined && (!Array.isArray(externalVerification) || externalVerification.length > 20
+    || externalVerification.some((item) => typeof item !== 'string' || !item.trim() || item.length > 1000))) {
+    throw new ApiError(400, 'Invalid external verification checklist');
+  }
+  return { commands, protectedPaths: protectedPaths as string[], allowNewTestsWithSourceChanges,
+    ...(externalVerification === undefined ? {} : { externalVerification: externalVerification as string[] }) };
 }
 
 function projectRoutes(input: unknown) {
@@ -187,6 +193,7 @@ export class KernelApiService {
   updateProjectContract(id: string, data: Record<string, unknown>) {
     const contract = acceptanceContract(data.contract);
     const verifyCommand = stringField(data, 'verifyCommand');
+    const reason = data.reason === undefined ? undefined : stringField(data, 'reason', 4000).trim();
     const now = Date.now();
     const result = writeTransaction(this.ledger.db, () => {
       const previous = this.ledger.db.prepare('SELECT contract_json FROM projects WHERE id=?').get(id);
@@ -200,7 +207,7 @@ export class KernelApiService {
       const row = this.ledger.db.prepare(`UPDATE projects SET contract_json=?,verify_command=?,updated_at=? WHERE id=?
         RETURNING ${projectFields}`).get(JSON.stringify(contract), verifyCommand, now, id)!;
       this.ledger.appendEvent({ ts: now, entityType: 'project', entityId: id, eventType: 'project.contract_updated',
-        payload: { verifyCommand } });
+        payload: { verifyCommand, ...(reason ? { reason } : {}) } });
       return projectRow(row);
     });
     this.notify();

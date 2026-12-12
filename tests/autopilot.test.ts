@@ -659,6 +659,58 @@ test('sends a worker that gives up on its own unanswered question to the owner a
   assert.ok(f.ledger.queryEvents().filter((event) => event.eventType === 'decision.superseded').length === 2);
 });
 
+test('escalates unavailable and timed-out acceptance commands without sending work back to the author', async (t) => {
+  const f = fixture(t);
+  const passing = { commands: [{ file: process.execPath, args: ['--test', 'tests/app.test.mjs'] }], protectedPaths: ['tests'],
+    externalVerification: ['Project manager runs Android device acceptance on Windows.'] };
+  const cases = [
+    { id: 'missing', projectId: 'p1', command: { file: join(f.root, 'missing-verifier') }, timedOut: false },
+    { id: 'timeout', projectId: 'p2', command: { file: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'],
+      timeoutMs: 100 }, timedOut: true },
+  ];
+  const autopilot = f.make();
+  for (const { id, projectId, command } of cases) {
+    f.service.updateProjectContract(projectId, { verifyCommand: command.file, contract: { ...passing, commands: [command] } });
+    f.enqueue(id, projectId);
+  }
+  await pass(autopilot);
+  const commits = new Map<string, string>();
+  for (const { id } of cases) {
+    const dispatch = `ctx_${f.orca.authorStarts().findIndex((start) => start.taskId === id) + 1}`;
+    const commit = f.orca.commit(dispatch, { 'src/app.mjs': fixedSource });
+    commits.set(id, commit);
+    f.orca.post(dispatch, 'worker_done', `COMMIT=${commit}`);
+  }
+  await pass(autopilot);
+  for (const { id, timedOut } of cases) {
+    assert.deepEqual(f.status(id), { status: 'needs_decision', reworkCount: 0, verdict: 'unverified' });
+    assert.ok(!f.events(id).includes('task.rework_requested'));
+    const event = f.ledger.queryEvents({ taskId: id }).find(({ eventType }) => eventType === 'task.verification_environment_failed');
+    assert.equal((event?.payload as { timedOut?: boolean } | undefined)?.timedOut, timedOut);
+    assert.equal((event?.payload as { error?: string } | undefined)?.error === 'ENOENT', !timedOut);
+  }
+  assert.equal(f.orca.sent.length, 0);
+  assert.equal(f.orca.stopped.length, 2);
+  assert.equal(f.orca.starts.length, 2);
+  const cards = f.service.listDecisions({}) as { id: string; taskId: string; kind: string; options: string[] }[];
+  assert.equal(cards.length, 2);
+  for (const card of cards) {
+    assert.equal(card.kind, 'verification_environment_failed');
+    assert.deepEqual(card.options, ['重跑审查', '结案为失败']);
+  }
+  f.service.updateProjectContract('p1', { verifyCommand: 'node --test', contract: passing, reason: 'Restored acceptance runtime' });
+  const revision = f.ledger.queryEvents().filter(({ eventType }) => eventType === 'project.contract_updated').at(-1);
+  assert.equal((revision?.payload as { reason?: string } | undefined)?.reason, 'Restored acceptance runtime');
+  f.service.answerDecision(cards.find(({ taskId }) => taskId === 'missing')!.id, { answer: '重跑审查' });
+  await pass(autopilot);
+  assert.deepEqual(f.status('missing'), { status: 'done', reworkCount: 0, verdict: 'verified' });
+  const completion = f.ledger.queryEvents({ taskId: 'missing' }).find(({ eventType }) => eventType === 'task.completed');
+  assert.equal((completion?.payload as { commit?: string } | undefined)?.commit, commits.get('missing'));
+  assert.match(f.orca.starts.find(({ taskId }) => taskId.startsWith('missing#review#'))!.spec!,
+    /Checks assigned to the project manager[\s\S]*Android device acceptance on Windows/);
+  assert.equal(f.orca.authorStarts().length, 2);
+});
+
 test('reruns only the review on the same commit without spending a rework round', async (t) => {
   const f = fixture(t, { reviewerProviders: ['claude'] });
   f.orca.startupMenuAgents.add('claude');

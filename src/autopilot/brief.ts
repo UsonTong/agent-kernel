@@ -37,6 +37,9 @@ export function buildWorkerBrief(input: WorkerBriefInput): string {
     `## Constraints\n${bullets(spec.constraints, 'None beyond the fixed rules.')}`,
     `## Project acceptance contract\nThe kernel reruns these commands on a clean export of your commit; they must exit 0:\n${
       bullets(contract.commands.map((command) => `\`${commandLine(command)}\``), 'No commands configured.')}`,
+    ...(contract.externalVerification?.length ? [
+      `## Checks assigned to the project manager\n${bullets(contract.externalVerification, '')}`,
+    ] : []),
     `Protected paths: ${
       [...new Set([...(contract.protectedPaths ?? []), ...sensitive])].map((path) => `\`${path}\``).join(', ')}.`,
     'Baseline test files cannot be edited, deleted or renamed. Shared fixtures, test helpers and verification configuration remain protected.',

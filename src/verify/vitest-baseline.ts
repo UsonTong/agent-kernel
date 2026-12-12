@@ -79,6 +79,6 @@ export async function readVitestBaseline(report: string, exitCode: number | null
   }
 }
 
-export function passedCommand(command: Pick<CommandEvidence, 'testRun' | 'exitCode'>): boolean {
-  return command.testRun?.passed ?? command.exitCode === 0;
+export function passedCommand(command: Pick<CommandEvidence, 'testRun' | 'exitCode'> & { timedOut?: boolean }): boolean {
+  return !command.timedOut && (command.testRun?.passed ?? command.exitCode === 0);
 }
