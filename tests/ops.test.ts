@@ -167,6 +167,7 @@ test('registered pilot baseline, routed read-only dispatch and fenced return are
   assert.throws(() => service.registerProject({ ...project, pilotSince: '2026-02-31' }), /pilotSince/);
   assert.throws(() => service.registerProject({ ...project, contract: { ...contract, protectedPaths: ['../outside'] } }), /protected/);
   service.registerProject(project);
+  assert.notEqual(service.updateProjectContract('pilot', project).contract, null);
   const baseline = await checkProjectBaseline(repoPath, 'dev', contract, root);
   assert.equal(baseline.ok, true);
   assert.match(baseline.protectedFingerprints['example.test.js']!, /^[a-f0-9]{64}$/);
@@ -236,6 +237,7 @@ test('Vitest permits the exact known subset, retires fixed failures and fails cl
   await recordPilotBaseline(ledger, 'vitest', result as unknown as JsonValue);
   const persisted = JSON.parse(String(ledger.db.prepare("SELECT contract_json FROM projects WHERE id='vitest'").get()?.contract_json)) as typeof contract;
   assert.deepEqual(persisted.commands[0]?.knownVitestFailures, [known[1]]);
+  assert.throws(() => service.updateProjectContract('vitest', { contract, verifyCommand: 'vitest' }), /separate approval/);
   assert.equal(ledger.queryEvents().filter(({ eventType }) => eventType === 'project.test_baseline_shrunk').length, 1);
   fakeReport('fail', 'fail');
   const regressed = await checkProjectBaseline(repoPath, 'dev', contract, root);

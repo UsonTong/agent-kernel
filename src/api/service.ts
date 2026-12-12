@@ -138,6 +138,29 @@ export class KernelApiService {
     return result;
   }
 
+  updateProjectContract(id: string, data: Record<string, unknown>) {
+    const contract = acceptanceContract(data.contract);
+    const verifyCommand = stringField(data, 'verifyCommand');
+    const now = Date.now();
+    const result = writeTransaction(this.ledger.db, () => {
+      const previous = this.ledger.db.prepare('SELECT contract_json FROM projects WHERE id=?').get(id);
+      if (!previous) throw new ApiError(404, 'Project not found');
+      const old = typeof previous.contract_json === 'string' ? JSON.parse(previous.contract_json) as AcceptanceContract : undefined;
+      const hasKnownFailurePolicy = (value: AcceptanceContract | undefined) =>
+        value?.commands.some((command) => command.knownVitestFailures !== undefined);
+      if (hasKnownFailurePolicy(old) || hasKnownFailurePolicy(contract)) {
+        throw new ApiError(409, 'Project contract revisions with a test baseline require a separate approval');
+      }
+      const row = this.ledger.db.prepare(`UPDATE projects SET contract_json=?,verify_command=?,updated_at=? WHERE id=?
+        RETURNING ${projectFields}`).get(JSON.stringify(contract), verifyCommand, now, id)!;
+      this.ledger.appendEvent({ ts: now, entityType: 'project', entityId: id, eventType: 'project.contract_updated',
+        payload: { verifyCommand } });
+      return projectRow(row);
+    });
+    this.notify();
+    return result;
+  }
+
   listTasks(filter: Record<string, unknown>) {
     const status = filter.status === undefined ? null : stringField(filter, 'status');
     if (status !== null && !TASK_STATUSES.some((value) => value === status)) throw new ApiError(400, 'Invalid task status');
