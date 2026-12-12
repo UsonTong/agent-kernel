@@ -77,3 +77,9 @@ worker_done 后在任务分支的最新提交上跑 `verifyCommit` 全套：有�
 - **现有检出的限制**：`--name`、`--repo`、`--base-branch`、`--display-name`、`--comment`、`--setup` 都是“新建工作区”参数，对 `--worktree id:…`/`current` 这类现有检出一律被拒（试点探测时 `--setup` 被拒就是这个原因）。所以写代码任务一律用 `new-top-level` 新建工作区；只读审查员在现有任务工作区里启动，只传 `--worktree id:<repo>::<path> --agent --spec`，不带任何创建参数。
 - 返工用 `orchestration send --from <mailbox> --to dispatch:<id> --type handoff`；答复 worker 提问用 `orchestration reply --from <mailbox> --id <消息 ID>`。mailbox 终端句柄记在 `autopilot.mailbox_opened`，内核重启后先 `terminal show` 确认仍在再沿用，这样旧 Run 的消息还能读到；服务停止时不关闭 mailbox。
 - 内核执行 git 一律经 `KernelGit` / `VerificationGit`：`core.hooksPath` 指向空目录、`core.fsmonitor=false`、清掉 `GIT_*` 环境变量。
+
+### 运维注意事项
+
+- **改 autopilot 配置（`/srv/kernel/env` 里的 `KERNEL_AUTOPILOT_*`）或重启服务前，先 pause 不想被派出去的 queued 任务**（`POST /api/tasks/<id>/pause` 或 MCP `pause_task`），确认返回 200 后再重启。服务启动后的第一轮会立即按新配置派活。2026-12-12 的事例：给换家列表加上 grok 后先重启再 pause，队列里的 `e2e-auto-blocked-20261212` 在重启后几秒内就被派给 grok，pause 因任务已被领取返回 409。
+- worker 停在 CLI 的交互界面（首次引导、API key 确认、工作区信任）时，内核按认证类失败熔断该 provider（冷却 1 小时），停掉并释放 worker，开 `circuit_tripped` 卡，卡片和 `execution.summary.screen` 里有界面末尾的原文。处理办法是主人以 agent 用户完成该提示，内核不改任何 CLI 配置。Grok 的信任按目录记录在 `~/.grok/trusted_folders.toml`。
+- 内核目前不支持手动解除 provider 冷却，只能等冷却结束。
