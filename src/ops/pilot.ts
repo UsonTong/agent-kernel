@@ -1,0 +1,129 @@
+import { realpathSync } from 'node:fs';
+import { withKernelGit } from '../handoff/git.js';
+import type { JsonValue } from '../ledger/events.js';
+import type { Ledger } from '../ledger/ledger.js';
+import { writeTransaction } from '../ledger/transaction.js';
+import type { OrcaAdapter } from '../orca/adapter.js';
+import { OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError } from '../orca/runner.js';
+import { Scheduler } from '../scheduler/scheduler.js';
+import { TaskStateMachine, type ExecutionInput } from '../state/state-machine.js';
+import type { AcceptanceContract, CommandEvidence } from '../verify/contract.js';
+import { shrinkProjectBaseline } from '../verify/project-contract.js';
+import { passedCommand, testKey } from '../verify/vitest-baseline.js';
+
+export async function recordPilotBaseline(ledger: Ledger, projectId: string, input: JsonValue) {
+  const select = ledger.db.prepare('SELECT contract_json, pilot_since, repo_path, default_branch FROM projects WHERE id=?');
+  const project = select.get(projectId);
+  if (!project?.pilot_since || typeof project.contract_json !== 'string') throw new Error('The project has no pilot acceptance contract');
+  const report = input as { commit: string; commands: CommandEvidence[]; protectedFingerprints: Record<string, string> } | null;
+  if (!report || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(report.commit)
+    || !Array.isArray(report.commands) || !report.commands.length
+    || !report.protectedFingerprints || Array.isArray(report.protectedFingerprints) || typeof report.protectedFingerprints !== 'object'
+    || Object.values(report.protectedFingerprints).some((value) => !/^[a-f0-9]{64}$/.test(value))) {
+    throw new Error('Invalid pilot baseline report');
+  }
+  const actual = await withKernelGit(undefined, (git) =>
+    git.commitOid(String(project.repo_path), `refs/heads/${String(project.default_branch)}`));
+  if (report.commit !== actual) throw new Error('The baseline report commit must match the registered branch');
+  return writeTransaction(ledger.db, () => {
+    const current = select.get(projectId);
+    if (typeof current?.contract_json !== 'string') throw new Error('The project has no pilot acceptance contract');
+    const contract = JSON.parse(current.contract_json) as AcceptanceContract;
+    const commands = report.commands.map(({ file, args, cwd, exitCode, testRun }, index) => {
+      const expected = contract.commands[index];
+      if (!expected || file !== expected.file || JSON.stringify(args) !== JSON.stringify(expected.args ?? []) || cwd !== (expected.cwd ?? '.')
+        || (exitCode !== null && !Number.isSafeInteger(exitCode))) throw new Error('Baseline command does not match the registered contract');
+      if (expected.knownVitestFailures === undefined) {
+        if (testRun !== undefined) throw new Error('The registered command does not permit known failures');
+        return { file, args, cwd, exitCode };
+      }
+      const allowed = new Set(expected.knownVitestFailures.map(testKey));
+      const validReport = testRun && Number.isSafeInteger(testRun.executed) && testRun.executed > 0 && Array.isArray(testRun.failures)
+        && testRun.executed >= testRun.failures.length && testRun.failures.every((test) => allowed.has(testKey(test)))
+        && exitCode === (testRun.failures.length ? 1 : 0);
+      return { file, args, cwd, exitCode, testRun: { failures: testRun?.failures ?? [], executed: testRun?.executed ?? 0,
+        passed: Boolean(validReport && testRun.passed), ...(testRun?.reason ? { reason: testRun.reason } : {}) } };
+    });
+    const ok = commands.length === contract.commands.length && commands.every(passedCommand);
+    shrinkProjectBaseline(ledger, projectId, report.commit, contract, commands);
+    return ledger.appendEvent({ entityType: 'project', entityId: projectId, eventType: 'pilot.baseline_checked',
+      payload: { ok, commit: report.commit, commands, protectedFingerprints: report.protectedFingerprints } });
+  });
+}
+
+const ownerId = 'kernel-pilot';
+const leaseDurationMs = 600_000;
+type ProbeOrca = Pick<OrcaAdapter, 'startWorker' | 'waitForWorkerSettlement'>;
+
+export async function runPilotProbe(ledger: Ledger, orca: ProbeOrca, taskId: string, worktree: string) {
+  const project = ledger.db.prepare(`
+    SELECT p.id AS projectId, p.repo_path AS repoPath, p.default_branch AS branch FROM projects p JOIN tasks t ON t.project_id=p.id
+    WHERE t.id=? AND p.pilot_since IS NOT NULL AND json_extract(t.spec_json, '$.kind')='read_only_probe'
+  `).get(taskId) as { projectId: string; repoPath: string; branch: string } | undefined;
+  if (!project) throw new Error('An enqueued pilot read-only probe is required');
+  const repoPath = realpathSync(project.repoPath);
+  if (!worktree.startsWith('id:') || worktree.split('::').at(-1) !== repoPath) {
+    throw new Error('Select the registered pilot checkout by its exact Orca worktree ID');
+  }
+  return withKernelGit(undefined, async (git) => {
+    const baseCommit = await git.commitOid(repoPath, 'HEAD');
+    const branchHead = await git.commitOid(repoPath, `refs/heads/${project.branch}`);
+    const baseline = ledger.db.prepare(`
+      SELECT seq, json_extract(payload_json, '$.ok') AS ok FROM events WHERE entity_id=? AND entity_type='project'
+      AND event_type='pilot.baseline_checked' AND json_extract(payload_json, '$.commit')=? ORDER BY seq DESC LIMIT 1
+    `).get(project.projectId, baseCommit);
+    const clean = async () => !(await git.run(repoPath, ['--no-optional-locks', 'status', '--porcelain=v1', '-z',
+      '--untracked-files=all', '--ignored']));
+    if (branchHead !== baseCommit || !baseline || !(await clean())) {
+      throw new Error('The clean pilot checkout must match a recorded integration-branch baseline');
+    }
+    const files = (await git.run(repoPath, ['ls-files', '-z'])).split('\0').length - 1;
+    const state = new TaskStateMachine(ledger);
+    const startedAt = Date.now();
+    const { plan, execution, credentials } = writeTransaction(ledger.db, () => {
+      if (ledger.db.prepare('SELECT 1 FROM executions WHERE task_id=?').get(taskId)) {
+        throw new Error('This probe already has a dispatch attempt');
+      }
+      const tick = new Scheduler(ledger, { ownerId, leaseDurationMs }).tick(startedAt, taskId);
+      const plan = tick.dispatches[0];
+      if (!plan) throw new Error(`Probe was not admitted (${tick.blockedReason ?? tick.skipped[0]?.reason ?? 'task ineligible'})`);
+      const credentials = { ownerId, fencingToken: plan.task.fencingToken };
+      const execution: ExecutionInput = { id: `${taskId}/${plan.task.fencingToken}`, provider: plan.provider, model: plan.model ?? null,
+        status: 'starting', worktreePath: repoPath, baseCommit, startedAt };
+      state.recordExecution(taskId, execution, { ...credentials, nowMs: startedAt });
+      return { plan, execution, credentials };
+    });
+    try {
+      const worker = await orca.startWorker({
+        taskId, fencingToken: credentials.fencingToken, agent: plan.provider, worktree,
+        ...(plan.model ? { model: plan.model } : {}), ...(plan.effort ? { effort: plan.effort } : {}),
+        spec: 'Read-only smoke probe. Run git ls-files | wc -l and send worker_done with a sentence containing TRACKED_FILES=<integer>. Do not write, install, commit, or use external services.',
+        setup: 'skip', keepOpen: true,
+      });
+      execution.dispatchId = worker.dispatchId;
+      execution.orcaRunId = worker.runId ?? null;
+      writeTransaction(ledger.db, () => {
+        state.recordExecution(taskId, { ...execution, status: 'running' }, credentials);
+        state.transitionTask(taskId, 'running', credentials);
+      });
+    } catch (error) {
+      if (error instanceof OrcaStartOutcomeUnknownError || error instanceof OrcaWorkerBlockedError) {
+        state.recordExecution(taskId, { ...execution, dispatchId: error.dispatchId ?? null,
+          orcaRunId: error instanceof OrcaStartOutcomeUnknownError ? error.runId ?? null : null }, credentials);
+      }
+      throw error;
+    }
+    if (!execution.orcaRunId || !execution.dispatchId) throw new Error('Orca did not return the probe run and dispatch IDs');
+    const receipt = await orca.waitForWorkerSettlement(execution.orcaRunId, execution.dispatchId, 360_000);
+    if (!receipt || receipt.type !== 'worker_done') throw new Error(`No worker_done for ${execution.dispatchId}`);
+    const count = /\bTRACKED_FILES=(\d+)\b/.exec(receipt.body ?? '')?.[1];
+    const reported = count === undefined ? null : Number(count);
+    const passed = receipt.payload.outcome === 'succeeded' && reported === files
+      && await git.commitOid(repoPath, 'HEAD') === baseCommit && await clean();
+    const task = state.settleReadOnlyProbe(taskId, { ...execution, finishedAt: Date.now() }, { id: receipt.id, count: reported },
+      passed, credentials);
+    return { taskId, status: task.status, passed, baselinePassed: baseline.ok === 1,
+      baselineSeq: Number(baseline.seq), dispatchId: execution.dispatchId, runId: execution.orcaRunId, receiptId: receipt.id,
+      commit: baseCommit, trackedFiles: reported };
+  });
+}

@@ -8,7 +8,11 @@ export interface VerificationCommand {
   args?: readonly string[];
   cwd?: string;
   timeoutMs?: number;
+  knownVitestFailures?: readonly TestIdentity[];
+  continueAfterFailure?: boolean;
 }
+
+export type TestIdentity = { file: string; title: string };
 
 /** The kernel supplies this contract from trusted project configuration. */
 export interface AcceptanceContract {
@@ -36,6 +40,7 @@ export type CommandEvidence = {
   stdoutTail: string;
   stderrTail: string;
   error?: string;
+  testRun?: { failures: TestIdentity[]; executed: number; passed: boolean; reason?: string };
 };
 
 export type ReviewEvidence = {

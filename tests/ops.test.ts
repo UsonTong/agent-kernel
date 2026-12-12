@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { execFile, execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createKernelApiServer, generateWeeklyReport, Ledger, ProviderBudget, runDailySmoke, type JsonValue } from '../src/index.js';
+import { KernelApiService } from '../src/api/service.js';
+import { recordPilotBaseline, runPilotProbe } from '../src/ops/pilot.js';
+import { checkProjectBaseline } from '../src/verify/runner.js';
+import { vitestReporterArg } from '../src/verify/vitest-baseline.js';
 
 const token = 'kernel-smoke-fixture-bearer';
 const fromMs = Date.UTC(2026, 11, 1);
@@ -128,7 +132,7 @@ test('weekly report combines historical audit events with current ledger rows wi
       { taskId: 'legacy', title: '旧版记录', atMs: fromMs + 3, reason: '敏感路径' },
       { taskId: 'blocked', title: '受保护测试', atMs: fromMs + 5, reason: 'protected_files' },
     ],
-    handoffCount: 2, pendingReviewBacklog: 3,
+    handoffCount: 2, pendingReviewBacklog: 3, pilots: [],
     providerUsage: [
       { provider: 'claude', units: 6.25, executionCount: 2, failures: { quota_exhausted: 2 } },
       { provider: 'codex', units: 5, executionCount: 2, failures: { model_failure: 1 } },
@@ -142,4 +146,107 @@ test('weekly report combines historical audit events with current ledger rows wi
   assert.equal(output.code, 0, output.stderr);
   assert.deepEqual(JSON.parse(output.stdout), report);
   assert.throws(() => generateWeeklyReport(ledger, { fromMs: toMs, toMs }), /fromMs < toMs/);
+});
+
+test('registered pilot baseline, routed read-only dispatch and fenced return are visible in the daily report', async (t) => {
+  const { root, ledger } = fixture(t);
+  const repoPath = join(root, 'project');
+  mkdirSync(repoPath);
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
+    '-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-C', repoPath, ...args], { encoding: 'utf8' });
+  git('init', '-b', 'dev');
+  writeFileSync(join(repoPath, 'example.test.js'), 'export {};\n');
+  git('add', '.');
+  git('commit', '-m', 'Baseline');
+  const service = new KernelApiService(ledger);
+  const today = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const codex = { provider: 'codex', model: 'gpt-6.2-sol', effort: 'high' };
+  const contract = { commands: [{ file: process.execPath, args: ['--check', 'example.test.js'] }], protectedPaths: ['.github'] };
+  const project = { id: 'pilot', name: 'Pilot', repoPath, defaultBranch: 'dev', verifyCommand: 'node --check example.test.js',
+    contract, routes: { backend: codex, test: codex, frontend: { provider: 'claude' } }, pilotSince: today };
+  assert.throws(() => service.registerProject({ ...project, pilotSince: '2026-02-31' }), /pilotSince/);
+  assert.throws(() => service.registerProject({ ...project, contract: { ...contract, protectedPaths: ['../outside'] } }), /protected/);
+  service.registerProject(project);
+  const baseline = await checkProjectBaseline(repoPath, 'dev', contract, root);
+  assert.equal(baseline.ok, true);
+  assert.match(baseline.protectedFingerprints['example.test.js']!, /^[a-f0-9]{64}$/);
+  assert.equal((await recordPilotBaseline(ledger, 'pilot', baseline as unknown as JsonValue)).eventType, 'pilot.baseline_checked');
+  service.enqueueTask({ id: 'other', projectId: 'p', title: 'Unrelated' });
+  service.enqueueTask({ id: 'probe', projectId: 'pilot', title: 'Probe', spec: { kind: 'read_only_probe', category: 'test', provider: 'claude' } });
+  const outcome = await runPilotProbe(ledger, {
+    async startWorker(request) {
+      assert.equal(request.agent, 'codex');
+      assert.equal(request.model, 'gpt-6.2-sol');
+      assert.equal(request.effort, 'high');
+      assert.equal(request.setup, 'skip');
+      return { dispatchId: 'ctx_probe', runId: 'run_probe', worktree: request.worktree, requestId: undefined,
+        terminalHandle: undefined, state: 'running' };
+    },
+    async waitForWorkerSettlement(run, dispatch) {
+      assert.deepEqual([run, dispatch], ['run_probe', 'ctx_probe']);
+      return { type: 'worker_done', id: 'receipt', dispatchId: dispatch, payload: { outcome: 'succeeded' },
+        subject: undefined, stopReason: undefined, body: 'I inspected the Git index. TRACKED_FILES=1. The probe is complete.' };
+    },
+  }, 'probe', `id:repo::${repoPath}`);
+  assert.equal(outcome.status, 'done');
+  const selectTask = ledger.db.prepare('SELECT status, verdict FROM tasks WHERE id=?');
+  assert.equal(selectTask.get('other')?.status, 'queued');
+  assert.equal(selectTask.get('probe')?.verdict, null);
+  const report = generateWeeklyReport(ledger, { fromMs: Date.parse(`${today}T00:00:00+08:00`), toMs: Date.now() + 1 });
+  assert.equal(report.summary.pilots.reduce((sum, day) => sum + day.dispatched, 0), 1);
+  assert.equal(report.summary.pilots.reduce((sum, day) => sum + day.returned, 0), 1);
+  assert.match(report.markdown, /100\.0%/);
+});
+
+test('Vitest permits the exact known subset, retires fixed failures and fails closed on incomplete or new results', async (t) => {
+  const { root, ledger } = fixture(t);
+  const repoPath = join(root, 'vitest-project');
+  mkdirSync(repoPath);
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
+    '-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-C', repoPath, ...args], { encoding: 'utf8' });
+  git('init', '-b', 'dev');
+  const known = [{ file: 'project.test.js', title: 'suite old one' }, { file: 'project.test.js', title: 'suite old two' }];
+  const fakeReport = (one: string, two: string, unhandled = false, emit = true) => {
+    writeFileSync(join(repoPath, 'project.test.js'), `
+      import { pathToFileURL } from 'node:url';
+      import { resolve } from 'node:path';
+      const states = ${JSON.stringify([one, two])};
+      const tasks = states.map((state, i) => ({ name: 'old ' + ['one', 'two'][i], type: 'test', result: { state } }));
+      if (${unhandled}) tasks.push({ name: 'unrecognized', type: 'test', result: { state: 'fail' } });
+      void (async () => {
+        if (${emit}) {
+          const { default: Reporter } = await import(pathToFileURL(process.argv[2].split('=').at(-1)).href);
+          await new Reporter().onFinished([{ filepath: resolve('project.test.js'), tasks: [{ type: 'suite', name: 'suite', tasks }] }], []);
+        }
+        process.exitCode = tasks.some(t => t.result.state === 'fail') ? 1 : 0;
+      })();
+    `);
+    git('add', '.');
+    git('commit', '-m', 'Verification scenario');
+  };
+  const service = new KernelApiService(ledger);
+  const contract = { commands: [{ file: process.execPath, args: ['project.test.js', vitestReporterArg], knownVitestFailures: known }] };
+  service.registerProject({ id: 'vitest', name: 'Vitest pilot', repoPath, defaultBranch: 'dev', verifyCommand: 'vitest',
+    contract, pilotSince: '2026-12-12' });
+  fakeReport('pass', 'fail');
+  const result = await checkProjectBaseline(repoPath, 'dev', contract, root);
+  assert.equal(result.ok, true, JSON.stringify(result.commands));
+  assert.equal(result.commands[0]?.exitCode, 1);
+  assert.deepEqual(result.commands[0]?.testRun?.failures, [known[1]]);
+  await recordPilotBaseline(ledger, 'vitest', result as unknown as JsonValue);
+  const persisted = JSON.parse(String(ledger.db.prepare("SELECT contract_json FROM projects WHERE id='vitest'").get()?.contract_json)) as typeof contract;
+  assert.deepEqual(persisted.commands[0]?.knownVitestFailures, [known[1]]);
+  assert.equal(ledger.queryEvents().filter(({ eventType }) => eventType === 'project.test_baseline_shrunk').length, 1);
+  fakeReport('fail', 'fail');
+  const regressed = await checkProjectBaseline(repoPath, 'dev', contract, root);
+  const rejected = await recordPilotBaseline(ledger, 'vitest', regressed as unknown as JsonValue);
+  assert.equal((rejected.payload as { ok: boolean }).ok, false, 'a stale report cannot reauthorize a retired failure');
+  for (const scenario of [
+    { states: ['fail', 'fail'] as const, unexpected: true, emit: true },
+    { states: ['pass', 'skip'] as const, unexpected: false, emit: true },
+    { states: ['pass', 'pass'] as const, unexpected: false, emit: false },
+  ]) {
+    fakeReport(scenario.states[0], scenario.states[1], scenario.unexpected, scenario.emit);
+    assert.equal((await checkProjectBaseline(repoPath, 'dev', persisted, root)).ok, false);
+  }
 });

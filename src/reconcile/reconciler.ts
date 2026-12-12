@@ -129,10 +129,11 @@ export class Reconciler {
     const known = this.ledger.db.prepare(`
       SELECT e.id AS executionId,e.dispatch_id AS dispatchId,e.fencing_token AS executionToken,e.worktree_path AS worktreePath,
         e.base_commit AS baseCommit,e.wip_commit AS wipCommit,t.id AS taskId,t.verdict,t.verdict_evidence_json AS verdictEvidence,
-        t.status,t.fencing_token AS fencingToken,p.repo_path AS repoPath,p.default_branch AS defaultBranch,e.status AS executionStatus
+        t.status,t.fencing_token AS fencingToken,p.repo_path AS repoPath,p.default_branch AS defaultBranch,e.status AS executionStatus,
+        json_extract(t.spec_json,'$.kind') AS kind
       FROM executions e JOIN tasks t ON t.id=e.task_id JOIN projects p ON p.id=t.project_id
       WHERE e.dispatch_id IS NOT NULL ORDER BY e.started_at,e.id
-    `).all() as unknown as (ExecutionRow & { executionStatus: string })[];
+    `).all() as unknown as (ExecutionRow & { executionStatus: string; kind: string | null })[];
     const duplicates = new Set<string>();
     const ids = new Set<string>();
     for (const { dispatchId } of known) {
@@ -148,15 +149,17 @@ export class Reconciler {
         if (active && (!worker || worker.state === 'unknown')) worker = await this.orca.inspectWorker(dispatchId);
         if (!worker || worker.dispatchId !== dispatchId) continue;
         const current = this.state.getTask(taskId);
+        const probe = execution.kind === 'read_only_probe';
+        if (probe && current.fencingToken === executionToken && (current.leaseExpiresAt ?? 0) > now) continue;
         const orphan = terminal.has(current.status) || current.fencingToken > executionToken;
-        if (orphan && (worker.state === 'live' || (worker.state === 'exited' && finishedTerminals.has(worker.terminalState ?? '')))) {
+        if (!probe && orphan && (worker.state === 'live' || (worker.state === 'exited' && finishedTerminals.has(worker.terminalState ?? '')))) {
           if (await this.cleanOrphan(execution, worker)) {
             report.cleanedWorkers.push(dispatchId);
             worker = { ...worker, state: 'exited' };
           }
         }
         if (active && (worker.state === 'missing' || worker.state === 'exited')) {
-          const proof = await this.inspectLost(execution);
+          const proof = probe ? { completed: false, git: null } : await this.inspectLost(execution);
           if (this.state.reconcileLostExecution({ taskId, executionId, dispatchId, fencingToken: executionToken },
             proof.completed ? 'completed' : 'reconciled_lost', { ...proof, orcaState: worker.state }, this.clock())) report.settledExecutions.push(executionId);
         }

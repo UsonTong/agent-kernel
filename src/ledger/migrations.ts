@@ -132,6 +132,14 @@ const migrations = [
       END;
     `,
   },
+  {
+    version: 2,
+    sql: `
+      ALTER TABLE projects ADD COLUMN contract_json TEXT CHECK (contract_json IS NULL OR json_valid(contract_json));
+      ALTER TABLE projects ADD COLUMN routes_json TEXT CHECK (routes_json IS NULL OR json_valid(routes_json));
+      ALTER TABLE projects ADD COLUMN pilot_since TEXT;
+    `,
+  },
 ] as const;
 
 export function migrate(database: DatabaseSync): void {

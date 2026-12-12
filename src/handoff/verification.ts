@@ -1,11 +1,12 @@
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 import type { Verdict } from '../state/state-machine.js';
 import type { AcceptanceContract, CommandEvidence, VerificationCheck, VerificationCommand, VerificationResult } from '../verify/contract.js';
 import { isInside, VerificationGit } from '../verify/git.js';
 import { checkProtectedFiles, isTestPath, sensitivePaths } from '../verify/protected-tests.js';
-import { verifyCommit } from '../verify/runner.js';
+import { runCleanCommands, verifyCommit } from '../verify/runner.js';
+import { passedCommand } from '../verify/vitest-baseline.js';
 import { checkSourceTestRefs, isSourcePath } from '../verify/tamper.js';
 import type { KernelGit } from './git.js';
 
@@ -114,15 +115,10 @@ export async function verifyCheckpoint(git: KernelGit, repoPath: string, baseCom
 
     if (!contract.commands.length) return finish('unverified', 'No trusted acceptance commands were configured');
     exportPath = await mkdtemp(join(git.directory, 'clean-'));
-    await mkdir(join(exportPath, 'tree'));
-    const tree = join(exportPath, 'tree');
-    await reader.exportTree(headTree, tree);
-    for (const command of contract.commands) {
-      const evidence = await runTrustedCommand(git, tree, command);
-      result.evidence.commands.push(evidence);
-      if (evidence.exitCode === null) return finish('unverified', `Acceptance command did not complete (${evidence.error ?? 'process error'})`);
-      if (evidence.exitCode !== 0) return finish('falsified', `Acceptance command exited ${evidence.exitCode}`);
-    }
+    await runCleanCommands(reader, headTree, contract.commands, exportPath, git.hooksDir, result.evidence.commands);
+    const failure = result.evidence.commands.find((command) => !passedCommand(command));
+    if (failure?.exitCode === null) return finish('unverified', `Acceptance command did not complete (${failure.error ?? 'process error'})`);
+    if (failure) return finish('falsified', failure.testRun?.reason ?? `Acceptance command exited ${failure.exitCode}`);
     return finish('verified', 'All acceptance commands passed in the clean commit export');
   } catch (error) {
     return finish('unverified', error instanceof Error ? error.message : String(error));

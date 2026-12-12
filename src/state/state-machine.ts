@@ -254,6 +254,26 @@ export class TaskStateMachine {
     });
   }
 
+  settleReadOnlyProbe(taskId: string, execution: ExecutionInput, receipt: { id: string; count: number | null },
+    passed: boolean, opts: LeaseWriteOptions): TaskLeaseState {
+    return writeTransaction(this.ledger.db, () => {
+      const task = this.getTask(taskId);
+      assertLease(task, opts, timestamp(opts.nowMs));
+      const probe = this.ledger.db.prepare(`SELECT 1 FROM tasks WHERE id=? AND json_extract(spec_json, '$.kind')='read_only_probe'`).get(taskId);
+      if (task.status !== 'running' || !probe || !execution.dispatchId || !receipt.id) {
+        throw new Error('A running read-only probe and a dispatch receipt are required');
+      }
+      const evidence = { ...receipt, dispatchId: execution.dispatchId, passed };
+      this.recordExecution(taskId, { ...execution, status: passed ? 'completed' : 'failed', summary: evidence }, opts);
+      this.appendTaskEvent({ ...task, updatedAt: timestamp(opts.nowMs) }, 'pilot.probe_returned', evidence);
+      if (!passed) this.recordVerdict(taskId, 'falsified', { ...evidence, reason: 'read_only_probe_mismatch' }, opts);
+      const updated = this.setTaskState(taskId, passed ? 'done' : 'failed', null, null, true, timestamp(opts.nowMs));
+      this.appendTaskEvent(updated, passed ? 'task.completed' : 'task.transitioned',
+        { fromStatus: task.status, toStatus: updated.status, previousFencingToken: task.fencingToken, ...evidence });
+      return updated;
+    });
+  }
+
   private setTaskState(taskId: string, status: TaskStatus, leaseOwner: string | null,
     leaseExpiresAt: number | null, advanceToken: boolean, nowMs: number): TaskLeaseState {
     const updated = this.ledger.db.prepare(`

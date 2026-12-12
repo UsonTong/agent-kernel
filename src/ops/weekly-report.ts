@@ -26,6 +26,17 @@ export interface WeeklyReportSummary {
   handoffCount: number;
   pendingReviewBacklog: number;
   providerUsage: ProviderUsageSummary[];
+  pilots: PilotDay[];
+}
+
+interface PilotDay {
+  projectId: string;
+  date: string;
+  dispatched: number;
+  returned: number;
+  lost: number;
+  erroneousDeletions: number;
+  blockedCompletions: number;
 }
 
 export interface WeeklyReport { summary: WeeklyReportSummary; markdown: string }
@@ -78,7 +89,62 @@ function formatMarkdown(report: WeeklyReportSummary): string {
       lines.push(`| ${markdownText(usage.provider)} | ${usage.units} | ${usage.executionCount} | ${failures || '无'} |`);
     }
   }
+  if (report.pilots.length) {
+    lines.push('', '## 试点每日记录（北京时间）', '',
+      '| 日期 | 项目 | 丢单 | 回传率 | 已报告误删 | 拦下的假完成 |', '| --- | --- | ---: | ---: | ---: | ---: |');
+    for (const day of report.pilots) {
+      const rate = day.dispatched ? `${(100 * day.returned / day.dispatched).toFixed(1)}%（${day.returned}/${day.dispatched}）` : '—（0 次派发）';
+      lines.push(`| ${day.date} | ${markdownText(day.projectId)} | ${day.lost} | ${rate} | ${day.erroneousDeletions} | ${day.blockedCompletions} |`);
+    }
+  }
   return lines.join('\n') + '\n';
+}
+
+function pilotDays(db: Ledger['db'], from: number, to: number, blocked: BlockedCompletion[]): PilotDay[] {
+  const offset = 8 * 60 * 60 * 1000;
+  const dayMs = 24 * 60 * 60 * 1000;
+  const byDate = new Map<string, PilotDay>();
+  const dayOf = (at: number) => new Date(at + offset).toISOString().slice(0, 10);
+  const get = (project: unknown, at: unknown) => byDate.get(`${String(project)}/${dayOf(Number(at))}`);
+  for (const { id, pilot_since } of db.prepare('SELECT id, pilot_since FROM projects WHERE pilot_since IS NOT NULL ORDER BY id').all()) {
+    const start = Math.max(Math.floor((from + offset) / dayMs) * dayMs - offset, Date.parse(String(pilot_since)) - offset);
+    for (let at = start; at < to; at += dayMs) {
+      const projectId = String(id);
+      const date = dayOf(at);
+      byDate.set(`${projectId}/${date}`, { projectId, date, dispatched: 0, returned: 0, lost: 0,
+        erroneousDeletions: 0, blockedCompletions: 0 });
+    }
+  }
+  if (!byDate.size) return [];
+  for (const row of db.prepare(`
+    SELECT p.id, x.started_at, EXISTS (
+      SELECT 1 FROM events WHERE task_id=t.id AND fencing_token=x.fencing_token AND event_type='pilot.probe_returned' AND ts<?
+    ) AS returned FROM executions x JOIN tasks t ON t.id=x.task_id JOIN projects p ON p.id=t.project_id
+    WHERE p.pilot_since IS NOT NULL AND x.dispatch_id IS NOT NULL AND x.started_at>=? AND x.started_at<?
+  `).iterate(to, from, to)) {
+    const day = get(row.id, row.started_at);
+    if (day) { day.dispatched++; day.returned += Number(row.returned); }
+  }
+  for (const row of db.prepare(`
+    SELECT t.project_id, e.ts FROM events e JOIN tasks t ON t.id=e.task_id
+    WHERE e.event_type='reconcile.execution_reconciled' AND json_extract(e.payload_json, '$.outcome')='reconciled_lost'
+      AND e.ts>=? AND e.ts<?
+  `).iterate(from, to)) {
+    const day = get(row.project_id, row.ts);
+    if (day) day.lost++;
+  }
+  for (const row of db.prepare(`
+    SELECT entity_id, ts FROM events WHERE entity_type='project' AND event_type='pilot.erroneous_deletion' AND ts>=? AND ts<?
+  `).iterate(from, to)) {
+    const day = get(row.entity_id, row.ts);
+    if (day) day.erroneousDeletions++;
+  }
+  const projectFor = db.prepare('SELECT project_id FROM tasks WHERE id=?');
+  for (const item of blocked) {
+    const day = get(projectFor.get(item.taskId)?.project_id, item.atMs);
+    if (day) day.blockedCompletions++;
+  }
+  return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date) || a.projectId.localeCompare(b.projectId));
 }
 
 /** Counts historical completions and audit events in [fromMs, toMs) and reads the current review backlog. */
@@ -173,7 +239,7 @@ export function generateWeeklyReport(ledger: Pick<Ledger, 'db'>, options: Weekly
       fromMs, toMs, completedCount: completed.length, blockedFakeCompletions: blockedDetails.length,
       blockedReasons: Object.fromEntries(blockedReasons), blockedDetails,
       handoffCount: Number(handoffs?.total ?? 0), pendingReviewBacklog: Number(backlog?.total) + Number(independent?.total),
-      providerUsage,
+      providerUsage, pilots: pilotDays(db, fromMs, toMs, blockedDetails),
     };
     return { summary, markdown: formatMarkdown(summary) };
   } finally { db.exec('RELEASE weekly_report'); }

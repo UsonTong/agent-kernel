@@ -26,6 +26,8 @@ export type CandidateSkip = 'global_concurrency' | 'project_concurrency' | 'prov
 
 export interface DispatchPlan extends SchedulingCandidate {
   provider: string;
+  model?: string;
+  effort?: string;
   task: TaskLeaseState;
 }
 
@@ -48,6 +50,16 @@ interface CandidateRow {
   projectId: string;
   specJson: string;
   maxConcurrency: number;
+  routesJson: string | null;
+}
+
+interface ProjectRoute { provider: string; model?: string; effort?: string }
+
+function configuredRoute(routesJson: string | null, spec: JsonValue): ProjectRoute | undefined {
+  if (!routesJson) return undefined;
+  const routes = JSON.parse(routesJson) as Record<'backend' | 'frontend' | 'test', ProjectRoute>;
+  const category = spec && typeof spec === 'object' && !Array.isArray(spec) ? spec.category : undefined;
+  return routes[category === 'frontend' || category === 'test' ? category : 'backend'];
 }
 
 interface ProviderReservation {
@@ -145,7 +157,7 @@ export class Scheduler {
     });
   }
 
-  tick(nowMs: number): TickResult {
+  tick(nowMs: number, onlyTaskId?: string): TickResult {
     const outcome: TickResult = {
       reclaimed: this.state.reclaimExpiredLeases(nowMs), dispatches: [], skipped: [], blockedReason: null,
     };
@@ -161,21 +173,23 @@ export class Scheduler {
     for (const { projectId } of coding) projectCounts.set(projectId, (projectCounts.get(projectId) ?? 0) + 1);
     const providerCounts = this.providerCounts(new Map(coding.map(({ id, fencingToken }) => [id, fencingToken])));
     const candidates = this.ledger.db.prepare(`
-      SELECT t.id AS taskId, t.project_id AS projectId, t.spec_json AS specJson, p.max_concurrency AS maxConcurrency
+      SELECT t.id AS taskId, t.project_id AS projectId, t.spec_json AS specJson, p.max_concurrency AS maxConcurrency,
+        p.routes_json AS routesJson
       FROM tasks t JOIN projects p ON p.id = t.project_id
-      WHERE p.status = 'active' AND t.status IN (${queuedStatuses})
+      WHERE p.status = 'active' AND t.status IN (${queuedStatuses}) AND (? IS NULL OR t.id = ?)
       ORDER BY t.priority DESC, t.queue_order ASC, t.created_at ASC, t.id ASC
-    `).all() as unknown as CandidateRow[];
+    `).all(onlyTaskId ?? null, onlyTaskId ?? null) as unknown as CandidateRow[];
 
     let codingTotal = coding.length;
-    for (const { taskId, projectId, maxConcurrency, specJson } of candidates) {
+    for (const { taskId, projectId, maxConcurrency, specJson, routesJson } of candidates) {
       const projectCount = projectCounts.get(projectId) ?? 0;
       if (codingTotal >= this.maxGlobalCoding || projectCount >= maxConcurrency) {
         outcome.skipped.push({ taskId, reason: codingTotal >= this.maxGlobalCoding ? 'global_concurrency' : 'project_concurrency' });
         continue;
       }
       const candidate = { taskId, projectId, spec: JSON.parse(specJson) as JsonValue };
-      const provider = readProvider(candidate.spec) ?? this.routeProvider(candidate)?.trim();
+      const route = configuredRoute(routesJson, candidate.spec);
+      const provider = route?.provider ?? readProvider(candidate.spec) ?? this.routeProvider(candidate)?.trim();
       if (!provider) {
         outcome.skipped.push({ taskId, reason: 'no_provider' });
         continue;
@@ -189,7 +203,7 @@ export class Scheduler {
       try {
         const task = this.state.claimTask(taskId, this.ownerId, this.leaseDurationMs, nowMs);
         this.reservations.set(taskId, { provider, fencingToken: task.fencingToken });
-        outcome.dispatches.push({ ...candidate, provider, task });
+        outcome.dispatches.push({ ...candidate, ...route, provider, task });
         codingTotal += 1;
         projectCounts.set(projectId, projectCount + 1);
         providerCounts.set(provider, providerCount + 1);

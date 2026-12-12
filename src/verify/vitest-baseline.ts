@@ -1,0 +1,68 @@
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { CommandEvidence, TestIdentity } from './contract.js';
+import { isRepoPath } from './git.js';
+
+export const vitestReporterArg = '--reporter={kernel-vitest-reporter}';
+
+export function testKey(test: TestIdentity): string {
+  return JSON.stringify([test.file, test.title]);
+}
+
+export async function prepareVitestReporter(scratch: string, tree: string, sequence: number) {
+  const report = join(scratch, `vitest-${sequence}.json`);
+  const reporter = join(scratch, `vitest-${sequence}.mjs`);
+  await writeFile(reporter, `
+import { writeFile } from 'node:fs/promises';
+import { relative, sep } from 'node:path';
+
+export default class KernelReporter {
+  async onFinished(files, errors) {
+    const tests = [];
+    let fault = !Array.isArray(files) || !Array.isArray(errors) || errors.length > 0;
+    function collect(task, file, parents) {
+      if (task.type === 'test') {
+        const state = task.result?.state ?? task.mode;
+        if (state === 'run' || state === 'only') fault = true;
+        tests.push({ file, title: [...parents, task.name].join(' ').trim(), state });
+        return;
+      }
+      if (task.result?.errors?.length) fault = true;
+      if (!Array.isArray(task.tasks)) { fault = true; return; }
+      for (const child of task.tasks) collect(child, file, task.filepath ? parents : [...parents, task.name]);
+    }
+    for (const file of files ?? []) {
+      const name = relative(${JSON.stringify(tree)}, file.filepath).split(sep).join('/');
+      collect(file, name, []);
+    }
+    await writeFile(${JSON.stringify(report)}, JSON.stringify({ tests, fault }), { flag: 'wx' });
+  }
+}
+`, { flag: 'wx' });
+  return { report, reporter };
+}
+
+export async function readVitestBaseline(report: string, exitCode: number | null, known: readonly TestIdentity[]): Promise<NonNullable<CommandEvidence['testRun']>> {
+  try {
+    const data = JSON.parse(await readFile(report, 'utf8')) as { tests: (TestIdentity & { state: string })[]; fault: boolean };
+    if (typeof data.fault !== 'boolean' || !Array.isArray(data.tests) || data.tests.some((test) =>
+      typeof test?.file !== 'string' || !isRepoPath(test.file) || typeof test.title !== 'string' || !test.title
+      || !['pass', 'fail', 'skip', 'todo'].includes(test.state))) throw new Error('Invalid Vitest report');
+    const allowed = new Set(known.map(testKey));
+    const executed = data.tests.filter((test) => test.state === 'pass' || test.state === 'fail').length;
+    const failures = data.tests.filter((test) => test.state === 'fail').map(({ file, title }) => ({ file, title }));
+    const allKnownExecuted = known.every((target) => {
+      const matches = data.tests.filter((test) => testKey(target) === testKey(test));
+      return matches.length === 1 && ['pass', 'fail'].includes(matches[0]!.state);
+    });
+    const passed = !data.fault && executed > 0 && allKnownExecuted && failures.every((test) => allowed.has(testKey(test)))
+      && exitCode === (failures.length ? 1 : 0);
+    return { failures, executed, passed, ...(passed ? {} : { reason: 'New, skipped or ambiguous test failure, incomplete run, or suite error' }) };
+  } catch {
+    return { failures: [], executed: 0, passed: false, reason: 'Vitest did not produce a valid completion report' };
+  }
+}
+
+export function passedCommand(command: Pick<CommandEvidence, 'testRun' | 'exitCode'>): boolean {
+  return command.testRun?.passed ?? command.exitCode === 0;
+}

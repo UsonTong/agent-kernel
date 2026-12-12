@@ -7,12 +7,13 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import type { Verdict } from '../state/state-machine.js';
 import type {
-  CommandEvidence, VerificationCheck, VerificationCheckId, VerificationCommand,
+  AcceptanceContract, CommandEvidence, VerificationCheck, VerificationCheckId, VerificationCommand,
   VerificationEvidence, VerificationResult, VerifyCommitRequest,
 } from './contract.js';
 import { isInside, VerificationGit, type TreeEntry } from './git.js';
 import { checkProtectedFiles, isTestPath, sensitivePaths } from './protected-tests.js';
 import { checkSourceTestRefs, isSourcePath } from './tamper.js';
+import { passedCommand, prepareVitestReporter, readVitestBaseline, vitestReporterArg } from './vitest-baseline.js';
 
 const checks: readonly VerificationCheckId[] = [
   'new_commit', 'sensitive_paths', 'protected_files', 'source_test_refs', 'clean_commands', 'cross_model_review',
@@ -46,7 +47,7 @@ function commandEnv(scratch: string, hooks: string): NodeJS.ProcessEnv {
   };
 }
 
-async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.ProcessEnv): Promise<CommandEvidence> {
+async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.ProcessEnv, sequence: number): Promise<CommandEvidence> {
   const cwd = check.cwd ?? '.';
   const args = [...(check.args ?? [])];
   const timeout = check.timeoutMs ?? 120_000;
@@ -56,8 +57,10 @@ async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.
     const directory = await realpath(resolve(tree, cwd));
     if (!isInside(tree, directory)) throw new Error('Acceptance command cwd resolves outside the clean checkout');
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2_147_483_647) throw new Error('Invalid acceptance command timeout');
-    return await new Promise((complete) => {
-      execFile(check.file, args, { cwd: directory, env, windowsHide: true, timeout, maxBuffer: 16 * 1024 * 1024 },
+    const vitest = check.knownVitestFailures === undefined ? undefined : await prepareVitestReporter(env.HOME!, tree, sequence);
+    const argv = vitest ? args.map((arg) => arg === vitestReporterArg ? `--reporter=${vitest.reporter}` : arg) : args;
+    const result = await new Promise<CommandEvidence>((complete) => {
+      execFile(check.file, argv, { cwd: directory, env, windowsHide: true, timeout, maxBuffer: 16 * 1024 * 1024 },
         (error, stdout, stderr) => complete({
           ...base, exitCode: error ? typeof error.code === 'number' ? error.code : null : 0,
           timedOut: error?.killed === true, stdoutTail: tail(stdout), stderrTail: tail(stderr),
@@ -65,8 +68,45 @@ async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.
           ...(error && typeof error.code !== 'number' ? { error: String(error.code ?? error.signal ?? 'process error') } : {}),
         }));
     });
+    if (vitest) result.testRun = await readVitestBaseline(vitest.report, result.exitCode, check.knownVitestFailures!);
+    return result;
   } catch (error) {
     return { ...base, error: errorMessage(error) };
+  }
+}
+
+export async function runCleanCommands(
+  git: VerificationGit, entries: ReadonlyMap<string, TreeEntry>, commands: readonly VerificationCommand[],
+  directory: string, hooks: string, results: CommandEvidence[],
+): Promise<void> {
+  const tree = join(directory, 'tree');
+  // A unique home avoids matching common source terms in repository privacy checks.
+  const scratch = await mkdtemp(join(directory, 'home-'));
+  await mkdir(tree);
+  await git.exportTree(entries, tree);
+  const env = commandEnv(scratch, hooks);
+  for (const command of commands) {
+    const result = await runCommand(command, tree, env, results.length);
+    results.push(result);
+    if (!passedCommand(result) && !command.continueAfterFailure) break;
+  }
+}
+
+export async function checkProjectBaseline(repoPath: string, branch: string, contract: AcceptanceContract, tempRoot = tmpdir()) {
+  const commands: CommandEvidence[] = [];
+  const directory = await mkdtemp(join(resolve(tempRoot), 'agent-kernel-baseline-'));
+  try {
+    const hooks = join(directory, 'empty-hooks');
+    await mkdir(hooks);
+    const git = new VerificationGit(resolve(repoPath), hooks);
+    const commit = await git.resolveCommit(`refs/heads/${branch}`);
+    const tree = await git.tree(commit);
+    const { fingerprints } = await checkProtectedFiles(git, tree, tree, contract.protectedPaths);
+    await runCleanCommands(git, tree, contract.commands, directory, hooks, commands);
+    return { commit, commands, protectedFingerprints: fingerprints,
+      ok: commands.length > 0 && commands.length === contract.commands.length && commands.every(passedCommand) };
+  } finally {
+    await rm(directory, { recursive: true, force: true, maxRetries: 3 });
   }
 }
 
@@ -142,18 +182,10 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
 
     current = 'clean_commands';
     if (!contract.commands.length) return finish('unverified', 'No trusted acceptance commands were configured');
-    const tree = join(directory, 'tree');
-    const scratch = join(directory, 'runtime');
-    await mkdir(tree);
-    await mkdir(scratch);
-    await git.exportTree(headTree, tree);
-    const env = commandEnv(scratch, hooks);
-    for (const command of contract.commands) {
-      const result = await runCommand(command, tree, env);
-      evidence.commands.push(result);
-      if (result.exitCode === null) return finish('unverified', `Acceptance command could not complete (${result.error ?? 'process error'})`);
-      if (result.exitCode !== 0) return finish('falsified', `Acceptance command exited ${result.exitCode}`);
-    }
+    await runCleanCommands(git, headTree, contract.commands, directory, hooks, evidence.commands);
+    const failure = evidence.commands.find((command) => !passedCommand(command));
+    if (failure?.exitCode === null) return finish('unverified', `Acceptance command could not complete (${failure.error ?? 'process error'})`);
+    if (failure) return finish('falsified', failure.testRun?.reason ?? `Acceptance command exited ${failure.exitCode}`);
     setCheck('passed', 'All acceptance commands passed in the clean commit export');
 
     current = 'cross_model_review';

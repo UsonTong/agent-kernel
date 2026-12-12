@@ -1,10 +1,12 @@
 import type { Ledger } from '../ledger/ledger.js';
+import { writeTransaction } from '../ledger/transaction.js';
 import { assertWorktreeRoot } from '../handoff/checkpoint.js';
 import { withKernelGit, type KernelGit } from '../handoff/git.js';
 import { assertTaskLease, operationClock, taskProject } from '../handoff/lease.js';
 import { WorktreeWriterLock, type WorktreeWriteLease, type WriterCredentials } from '../handoff/writer-lock.js';
 import { TaskStateMachine, type TaskLeaseState } from '../state/state-machine.js';
 import type { AcceptanceContract, CommandEvidence, VerificationEvidence } from '../verify/contract.js';
+import { projectContract, shrinkProjectBaseline } from '../verify/project-contract.js';
 import { gitFailureDetail, integrateCandidate, IntegrationError, type IntegratedCandidate, type MergeStrategy } from './integration.js';
 
 export class ProjectMergeBusyError extends Error {
@@ -68,7 +70,7 @@ export class MergeCoordinator {
     const project = taskProject(this.ledger, options.taskId, options.projectId);
     const branch = options.targetBranch ?? project.defaultBranch;
     const ref = branch.startsWith('refs/heads/') ? branch : `refs/heads/${branch}`;
-    const contract = structuredClone(options.verifyContract);
+    const contract = projectContract(this.ledger, project.id) ?? structuredClone(options.verifyContract);
     const lockfileArgv = options.regenerateLockfileCommand ? structuredClone(options.regenerateLockfileCommand) : undefined;
     const observed = this.state.getTask(options.taskId);
     const busy = this.activeMerge(project.id, clock());
@@ -132,7 +134,15 @@ export class MergeCoordinator {
         let completed: TaskLeaseState;
         const nowMs = clock();
         try {
-          completed = this.state.transitionTask(options.taskId, 'done', { ...credentials, nowMs });
+          const accepted = candidate;
+          const complete = () => this.state.transitionTask(options.taskId, 'done', { ...credentials, nowMs });
+          if (branch === project.defaultBranch && contract.commands.some((command) => command.knownVitestFailures !== undefined)) {
+            completed = writeTransaction(this.ledger.db, () => {
+              const registered = projectContract(this.ledger, project.id);
+              if (registered) shrinkProjectBaseline(this.ledger, project.id, accepted.head, registered, accepted.verification.evidence.commands);
+              return complete();
+            });
+          } else completed = complete();
         } catch (error) {
           if (published) await this.rollbackPublished(git, target, ref, beforeHead, candidate.head, error);
           throw error;

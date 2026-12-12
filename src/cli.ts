@@ -1,15 +1,22 @@
 import { resolve } from 'node:path';
+import { readFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { ObservableLedger } from './api/event-hub.js';
 import { loadKernelClientConfig, runMcpStdio } from './api/mcp-stdio.js';
 import { createKernelApiServer } from './api/server.js';
+import { acceptanceContract, object, stringField } from './api/service.js';
+import type { JsonValue } from './ledger/events.js';
+import { Ledger } from './ledger/ledger.js';
+import { OrcaAdapter } from './orca/adapter.js';
+import { recordPilotBaseline, runPilotProbe } from './ops/pilot.js';
 import { runDailySmoke, type DailySmokeReport } from './ops/smoke.js';
 import { generateWeeklyReport } from './ops/weekly-report.js';
 import { OrcaReconcileClient } from './reconcile/orca.js';
 import { Reconciler } from './reconcile/reconciler.js';
 import { Scheduler } from './scheduler/scheduler.js';
+import { checkProjectBaseline } from './verify/runner.js';
 
 function required(env: NodeJS.ProcessEnv, key: string): string {
   const value = env[key];
@@ -117,19 +124,71 @@ function weeklyReport(args: string[]): void {
   } finally { db.close(); }
 }
 
+async function pilot(command: string, args: string[]): Promise<void> {
+  const { values } = parseArgs({ args, options: {
+    db: { type: 'string' }, config: { type: 'string' }, report: { type: 'string' }, project: { type: 'string' },
+    task: { type: 'string' }, worktree: { type: 'string' }, detail: { type: 'string' },
+  } });
+  const need = (key: keyof typeof values): string => {
+    const value = values[key];
+    if (!value) throw new Error(`--${key} is required`);
+    return value;
+  };
+  const print = (value: unknown) => { process.stdout.write(JSON.stringify(value, null, 2) + '\n'); };
+  if (command === 'pilot-check') {
+    const config = object(JSON.parse(await readFile(need('config'), 'utf8')));
+    const report = await checkProjectBaseline(stringField(config, 'repoPath'), stringField(config, 'defaultBranch'),
+      acceptanceContract(config.contract));
+    print({ ...report, commands: report.commands.map(({ file, args, cwd, exitCode, timedOut, error, testRun }) =>
+      ({ file, args, cwd, exitCode, timedOut, error, testRun })) });
+    process.exitCode = report.ok ? 0 : 1;
+    return;
+  }
+  const ledger = new Ledger(resolve(values.db ?? required(process.env, 'KERNEL_DB_PATH')));
+  try {
+    if (command === 'pilot-record-baseline') {
+      const input = JSON.parse(await readFile(need('report'), 'utf8')) as JsonValue;
+      const event = await recordPilotBaseline(ledger, need('project'), input);
+      const payload = event.payload as { ok: boolean; commit: string };
+      print({ seq: event.seq, ok: payload.ok, commit: payload.commit });
+      process.exitCode = payload.ok ? 0 : 1;
+    } else if (command === 'pilot-incident') {
+      const projectId = need('project');
+      const detail = need('detail').trim();
+      if (!detail || detail.length > 1000 || !ledger.db.prepare('SELECT 1 FROM projects WHERE id=? AND pilot_since IS NOT NULL').get(projectId)) {
+        throw new Error('A registered pilot project and an incident description of up to 1000 characters are required');
+      }
+      print(ledger.appendEvent({ entityType: 'project', entityId: projectId, eventType: 'pilot.erroneous_deletion', payload: { detail } }));
+    } else {
+      const orca = new OrcaAdapter({ executable: process.env.KERNEL_ORCA_BIN ?? (process.platform === 'win32' ? 'orca' : 'orca-ide'),
+        ...(process.env.KERNEL_ORCA_ENVIRONMENT ? { environment: process.env.KERNEL_ORCA_ENVIRONMENT } : {}),
+        mailboxWorktree: need('worktree') });
+      try {
+        const report = await runPilotProbe(ledger, orca, need('task'), need('worktree'));
+        print(report);
+        process.exitCode = report.passed ? 0 : 1;
+      } finally { await orca.closeMailboxTerminal(); }
+    }
+  } finally { ledger.close(); }
+}
+
 async function main(): Promise<void> {
   const [command = 'serve', ...args] = process.argv.slice(2);
   switch (command) {
     case 'serve': await serve(); break;
     case 'smoke': await smoke(args); break;
     case 'weekly-report': weeklyReport(args); break;
+    case 'pilot-check':
+    case 'pilot-record-baseline':
+    case 'pilot-probe':
+    case 'pilot-incident': await pilot(command, args); break;
     case 'mcp-stdio':
       try {
         if (args.length) throw new Error('Unexpected MCP stdio arguments');
         await runMcpStdio({ config: await loadKernelClientConfig() });
       } catch { throw new Error('MCP stdio bridge failed. Use AGENT_KERNEL_CLIENT_CONFIG or AGENT_KERNEL_URL and AGENT_KERNEL_TOKEN.'); }
       break;
-    default: throw new Error('Expected serve, smoke, weekly-report or mcp-stdio');
+    default: throw new Error('Expected serve, smoke, weekly-report, mcp-stdio, pilot-check, pilot-record-baseline, pilot-probe or pilot-incident');
   }
 }
 

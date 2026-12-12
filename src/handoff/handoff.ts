@@ -4,6 +4,7 @@ import type { DispatchBudgetOptions, ProviderBudget } from '../routing/budget.js
 import { StaleFencingTokenError, TaskNotClaimableError } from '../state/errors.js';
 import { TaskStateMachine, type TaskLeaseState } from '../state/state-machine.js';
 import type { AcceptanceContract, VerificationEvidence } from '../verify/contract.js';
+import { projectContract } from '../verify/project-contract.js';
 import { assertWorktreeRoot, writeWipCheckpoint } from './checkpoint.js';
 import { withKernelGit } from './git.js';
 import { assertTaskLease, operationClock, taskProject } from './lease.js';
@@ -105,11 +106,11 @@ export async function executeHandoff(context: HandoffContext, dependencies: Hand
   const plan = prepareHandoff(context, budget, clock());
   if (plan.outcome !== 'ready') return plan;
   const frozenSpec = structuredClone(context.frozenSpec);
-  const verifyContract = structuredClone(context.verifyContract);
+  const project = taskProject(ledger, context.taskId, context.projectId);
+  const verifyContract = projectContract(ledger, project.id) ?? structuredClone(context.verifyContract);
   const remainingSteps = [...context.remainingSteps];
   const forbiddenPaths = [...context.forbiddenPaths];
   const expectedFailingTests = [...context.expectedFailingTests];
-  taskProject(ledger, context.taskId, context.projectId);
   const locks = new WorktreeWriterLock();
   const writer = context.writer ?? locks.acquire(context.worktreePath, context);
   try {

@@ -5,6 +5,9 @@ import { writeTransaction } from '../ledger/transaction.js';
 import { Scheduler, TaskNotDeferrableError } from '../scheduler/scheduler.js';
 import { InvalidStateTransitionError, LeaseExpiredError, StaleFencingTokenError, TaskNotFoundError } from '../state/errors.js';
 import { TASK_STATUSES } from '../state/status.js';
+import type { AcceptanceContract } from '../verify/contract.js';
+import { isRepoPath } from '../verify/git.js';
+import { testKey, vitestReporterArg } from '../verify/vitest-baseline.js';
 
 export class ApiError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
@@ -41,9 +44,58 @@ function jsonColumn(value: unknown): JsonValue {
   return typeof value === 'string' ? JSON.parse(value) as JsonValue : null;
 }
 
-const projectFields = 'id,name,repo_path AS repoPath,default_branch AS defaultBranch,verify_command AS verifyCommand,max_concurrency AS maxConcurrency,status,created_at AS createdAt,updated_at AS updatedAt';
+const projectFields = 'id,name,repo_path AS repoPath,default_branch AS defaultBranch,verify_command AS verifyCommand,max_concurrency AS maxConcurrency,status,created_at AS createdAt,updated_at AS updatedAt,contract_json AS contract,routes_json AS routes,pilot_since AS pilotSince';
 const taskFields = 'id,project_id AS projectId,title,spec_json AS spec,status,priority,queue_order AS queueOrder,defer_count AS deferCount,rework_count AS reworkCount,max_rework AS maxRework,verdict,verdict_evidence_json AS verdictEvidence,created_at AS createdAt,updated_at AS updatedAt';
 const cardFields = 'id,project_id AS projectId,task_id AS taskId,kind,title,context_md AS contextMd,question,options_json AS options,recommended_option AS recommendedOption,status,answer_text AS answerText,answered_at AS answeredAt,created_at AS createdAt';
+
+export function acceptanceContract(input: unknown): AcceptanceContract {
+  const data = object(input);
+  if (!Array.isArray(data.commands) || !data.commands.length || data.commands.length > 30) throw new ApiError(400, 'Invalid acceptance commands');
+  const commands = data.commands.map((item) => {
+    const command = object(item);
+    const file = stringField(command, 'file');
+    const { args = [], cwd = '.', timeoutMs = 120_000, continueAfterFailure = false } = command;
+    if (!Array.isArray(args) || args.length > 100 || args.some((arg) => typeof arg !== 'string' || arg.includes('\0') || arg.length > 4000)) {
+      throw new ApiError(400, 'Invalid acceptance command arguments');
+    }
+    if (typeof cwd !== 'string' || (cwd !== '.' && !isRepoPath(cwd))) throw new ApiError(400, 'Invalid acceptance command cwd');
+    if (typeof continueAfterFailure !== 'boolean') throw new ApiError(400, 'Invalid continueAfterFailure');
+    const inputFailures = command.knownVitestFailures;
+    let knownVitestFailures;
+    if (inputFailures !== undefined) {
+      if (!Array.isArray(inputFailures) || inputFailures.length > 100
+        || args.filter((arg) => arg === vitestReporterArg).length !== 1) throw new ApiError(400, 'Invalid Vitest baseline');
+      knownVitestFailures = inputFailures.map((failure) => {
+        const entry = object(failure);
+        const file = stringField(entry, 'file');
+        const title = stringField(entry, 'title');
+        if (!isRepoPath(file) || title !== title.trim()) throw new ApiError(400, 'Invalid known failure identity');
+        return { file, title };
+      });
+      if (new Set(knownVitestFailures.map(testKey)).size !== knownVitestFailures.length) throw new ApiError(400, 'Duplicate known failure identity');
+    }
+    return { file, args: args as string[], cwd, timeoutMs: integer(timeoutMs, 'timeoutMs', 1, 2_147_483_647), continueAfterFailure,
+      ...(knownVitestFailures === undefined ? {} : { knownVitestFailures }) };
+  });
+  const { protectedPaths = [], allowNewTestsWithSourceChanges = false } = data;
+  if (!Array.isArray(protectedPaths) || protectedPaths.some((path) => typeof path !== 'string' || !isRepoPath(path))
+    || typeof allowNewTestsWithSourceChanges !== 'boolean') throw new ApiError(400, 'Invalid protected file rules');
+  return { commands, protectedPaths: protectedPaths as string[], allowNewTestsWithSourceChanges };
+}
+
+function projectRoutes(input: unknown) {
+  const data = object(input);
+  return Object.fromEntries(['backend', 'test', 'frontend'].map((category) => {
+    const route = object(data[category]);
+    return [category, { provider: stringField(route, 'provider', 100),
+      ...(route.model === undefined ? {} : { model: stringField(route, 'model', 100) }),
+      ...(route.effort === undefined ? {} : { effort: stringField(route, 'effort', 100) }) }];
+  }));
+}
+
+function projectRow(row: Record<string, unknown>) {
+  return { ...row, contract: jsonColumn(row.contract), routes: jsonColumn(row.routes) };
+}
 
 export class KernelApiService {
   constructor(private readonly ledger: Ledger, private readonly scheduler = new Scheduler(ledger),
@@ -57,7 +109,7 @@ export class KernelApiService {
   }
 
   listProjects() {
-    return this.ledger.db.prepare(`SELECT ${projectFields} FROM projects ORDER BY created_at,id`).all();
+    return this.ledger.db.prepare(`SELECT ${projectFields} FROM projects ORDER BY created_at,id`).all().map(projectRow);
   }
 
   registerProject(data: Record<string, unknown>) {
@@ -66,15 +118,21 @@ export class KernelApiService {
     const repoPath = stringField(data, 'repoPath');
     const defaultBranch = data.defaultBranch === undefined ? 'main' : stringField(data, 'defaultBranch', 500);
     const verifyCommand = stringField(data, 'verifyCommand');
+    const contract = data.contract === undefined ? null : JSON.stringify(acceptanceContract(data.contract));
+    const routes = data.routes === undefined ? null : JSON.stringify(projectRoutes(data.routes));
+    const pilotSince = data.pilotSince === undefined ? null : stringField(data, 'pilotSince', 10);
+    if (pilotSince !== null && (!/^\d{4}-\d{2}-\d{2}$/.test(pilotSince) || !Number.isFinite(Date.parse(pilotSince))
+      || new Date(pilotSince).toISOString().slice(0, 10) !== pilotSince)) throw new ApiError(400, 'Invalid pilotSince date');
     const maxConcurrency = integer(data.maxConcurrency ?? 1, 'maxConcurrency', 1);
     const now = Date.now();
     const result = writeTransaction(this.ledger.db, () => {
       if (this.ledger.db.prepare('SELECT 1 FROM projects WHERE id=?').get(id)) throw new ApiError(409, 'Project already exists');
       const project = this.ledger.db.prepare(`INSERT INTO projects
-        (id,name,repo_path,default_branch,verify_command,max_concurrency,created_at,updated_at)
-        VALUES (?,?,?,?,?,?,?,?) RETURNING ${projectFields}`).get(id, name, repoPath, defaultBranch, verifyCommand, maxConcurrency, now, now);
+        (id,name,repo_path,default_branch,verify_command,max_concurrency,created_at,updated_at,contract_json,routes_json,pilot_since)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING ${projectFields}`).get(id, name, repoPath, defaultBranch, verifyCommand, maxConcurrency,
+          now, now, contract, routes, pilotSince)!;
       this.ledger.appendEvent({ ts: now, entityType: 'project', entityId: id, eventType: 'project.registered', payload: { name } });
-      return project;
+      return projectRow(project);
     });
     this.notify();
     return result;
