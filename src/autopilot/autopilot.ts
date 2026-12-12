@@ -275,6 +275,7 @@ export class Autopilot {
   }
 
   private resolveRoute(taskId: string, projectId: string, title: string, rawSpec: JsonValue, routes: JsonValue | null): RouteChoice | undefined {
+    if (this.inflight.has(taskId)) return undefined;
     const spec = parseTaskSpec(rawSpec, title);
     if (!spec.dispatchable) return undefined;
     if (!projectContract(this.ledger, projectId)?.commands.length) {
@@ -306,7 +307,6 @@ export class Autopilot {
       this.noteBlocked(taskId, 'no_available_provider', { blocked: decision.blocked });
       return undefined;
     }
-    this.blockedNotes.delete(taskId);
     this.routeNotes.set(taskId, decision.route);
     return decision.route;
   }
@@ -385,7 +385,13 @@ export class Autopilot {
 
   private dispatch(): string[] {
     const tick = this.scheduler.tick(this.clock());
-    for (const plan of tick.dispatches) this.track(plan.taskId, () => this.launch(plan));
+    for (const { taskId, reason } of tick.skipped) {
+      if (reason === 'provider_concurrency') this.noteBlocked(taskId, reason, null);
+    }
+    for (const plan of tick.dispatches) {
+      this.blockedNotes.delete(plan.taskId);
+      this.track(plan.taskId, () => this.launch(plan));
+    }
     return tick.dispatches.map(({ taskId }) => taskId);
   }
 
@@ -837,7 +843,9 @@ export class Autopilot {
       return;
     }
     const reasons = verdictReasons(result.evidence);
-    if (decision === 'rework' && execution.dispatchId) {
+    const canResumeAuthor = decision === 'rework' && execution.dispatchId
+      && this.scheduler.reserveRework(taskId, current.fencingToken, execution.provider, this.clock());
+    if (canResumeAuthor && execution.dispatchId) {
       const attempt = current.reworkCount + 1;
       try {
         await this.orca.sendToDispatch(execution.dispatchId, `Rework ${attempt}/${current.maxRework}: acceptance ${result.verdict}`,
@@ -846,11 +854,18 @@ export class Autopilot {
         return;
       } catch (error) {
         reasons.push(`The rework request could not be delivered to the worker: ${message(error)}`);
+      } finally {
+        this.scheduler.releaseReworkReservation(taskId, current.fencingToken);
       }
     }
-    if (decision === 'rework' && !execution.dispatchId) {
-      // A rerun review has no live author worker; a new worker continues from the task branch.
-      this.state.releaseForRetry(taskId, { reason: `acceptance_${result.verdict}`, countRework: true, details: { reasons, headCommit },
+    if (decision === 'rework' && !canResumeAuthor) {
+      // Wait for a coding slot via the queue if the old author cannot resume now.
+      if (execution.dispatchId) {
+        await this.orca.stopWorker(execution.dispatchId).catch(() => undefined);
+        await this.orca.releaseWorker(execution.dispatchId).catch(() => undefined);
+      }
+      this.state.releaseForRetry(taskId, { reason: execution.dispatchId ? 'rework_capacity' : `acceptance_${result.verdict}`,
+        countRework: true, details: { reasons, headCommit },
         execution: this.executionInput(execution, { status: 'failed', failureClass: 'model_failure', finishedAt: this.clock(), wipCommit: headCommit }) },
       this.credentials(current));
       return;

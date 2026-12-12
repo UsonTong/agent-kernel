@@ -92,7 +92,7 @@ test('schedules ten tasks across three projects in multiple rounds within all co
   assert.deepEqual(scheduler.tick(1500).dispatches, []);
 });
 
-test('holds provider reservations across ticks, hands off to execution rows and counts historical active processes', (t) => {
+test('holds provider reservations across ticks, hands off to execution rows and ignores fenced executions', (t) => {
   const { ledger, state, addTask } = fixture(t);
   const scheduler = new Scheduler(ledger);
   addTask('one', 'p1', 'claude');
@@ -109,20 +109,24 @@ test('holds provider reservations across ticks, hands off to execution rows and 
   const running = begin(state, first, 4);
   assert.deepEqual(scheduler.tick(5).skipped, [{ taskId: 'three', reason: 'provider_concurrency' }]);
   state.transitionTask('one', 'paused', { ...running.credentials, nowMs: 6 });
-  assert.deepEqual(scheduler.tick(7).skipped, [{ taskId: 'three', reason: 'provider_concurrency' }]);
+  assert.deepEqual(scheduler.tick(7).dispatches.map(({ taskId }) => taskId), ['three']);
+  assert.equal(ledger.db.prepare("SELECT status FROM executions WHERE id = 'one-1'").get()?.status, 'running');
 
   const secondRun = begin(state, second, 8);
-  state.recordExecution('two', { ...secondRun.execution, status: 'finished', finishedAt: 9 }, { ...secondRun.credentials, nowMs: 9 });
-  assert.deepEqual(scheduler.tick(10).dispatches.map(({ taskId }) => taskId), ['three']);
+  addTask('four', 'p1', 'claude');
+  assert.deepEqual(scheduler.tick(9).skipped, [{ taskId: 'four', reason: 'provider_concurrency' }]);
+  state.recordExecution('two', { ...secondRun.execution, status: 'finished', finishedAt: 10 }, { ...secondRun.credentials, nowMs: 10 });
+  assert.deepEqual(scheduler.tick(11).dispatches.map(({ taskId }) => taskId), ['four']);
 });
 
-test('honors project capacity overrides and counts claimed, running and verifying tasks against global capacity', (t) => {
+test('keeps the project slot during verification and reserves coding capacity for a resumed author', (t) => {
   const { ledger, state, addTask } = fixture(t);
   ledger.db.exec("UPDATE projects SET max_concurrency = 2 WHERE id = 'p1'");
   addTask('claimed', 'p1', 'claude', 3);
   addTask('running', 'p1', 'codex', 2);
   addTask('verifying', 'p2', 'codex', 1);
   addTask('waiting', 'p3', 'grok');
+  addTask('same-project', 'p2', 'grok');
   const scheduler = new Scheduler(ledger);
   const expected = scheduler.tick(0);
   assert.deepEqual(expected.dispatches.map(({ taskId, projectId }) => [taskId, projectId]), [
@@ -133,7 +137,16 @@ test('honors project capacity overrides and counts claimed, running and verifyin
     const { credentials } = begin(state, plan, 1);
     if (plan.taskId === 'verifying') state.transitionTask('verifying', 'verifying', { ...credentials, nowMs: 2 });
   }
-  assert.deepEqual(scheduler.tick(3).skipped, [{ taskId: 'waiting', reason: 'global_concurrency' }]);
+  const verification = state.getTask('verifying');
+  assert.equal(scheduler.reserveRework(verification.id, verification.fencingToken, 'codex', 3), true);
+  assert.deepEqual(scheduler.tick(4).skipped, [
+    { taskId: 'same-project', reason: 'global_concurrency' },
+    { taskId: 'waiting', reason: 'global_concurrency' },
+  ]);
+  scheduler.releaseReworkReservation(verification.id, verification.fencingToken);
+  const concurrent = scheduler.tick(5);
+  assert.deepEqual(concurrent.skipped, [{ taskId: 'same-project', reason: 'project_concurrency' }]);
+  assert.deepEqual(concurrent.dispatches.map(({ taskId }) => taskId), ['waiting']);
 });
 
 test('defers a queued task to the global tail and preserves deterministic priority and tie ordering', (t) => {

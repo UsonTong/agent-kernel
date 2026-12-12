@@ -73,7 +73,7 @@ interface ProviderReservation {
   fencingToken: number;
 }
 
-const codingStatuses = "'claimed', 'running', 'verifying'";
+const codingStatuses = "'claimed', 'running'";
 const queuedStatuses = "'queued', 'rework_queued'";
 
 function nonnegativeInteger(value: number, name: string): number {
@@ -92,6 +92,7 @@ export class Scheduler {
   private paused = false;
   private readonly state: TaskStateMachine;
   private readonly reservations = new Map<string, ProviderReservation>();
+  private readonly reworkReservations = new Map<string, ProviderReservation>();
   private readonly ownerId: string;
   private readonly leaseDurationMs: number;
   private readonly maxGlobalCoding: number;
@@ -176,12 +177,7 @@ export class Scheduler {
       return { ...outcome, blockedReason: 'pending_review_backpressure' };
     }
 
-    const coding = this.ledger.db.prepare(`
-      SELECT id, project_id AS projectId, fencing_token AS fencingToken FROM tasks WHERE status IN (${codingStatuses})
-    `).all() as { id: string; projectId: string; fencingToken: number }[];
-    const projectCounts = new Map<string, number>();
-    for (const { projectId } of coding) projectCounts.set(projectId, (projectCounts.get(projectId) ?? 0) + 1);
-    const providerCounts = this.providerCounts(new Map(coding.map(({ id, fencingToken }) => [id, fencingToken])));
+    const { coding, projectCounts, providerCounts } = this.capacity(nowMs);
     const candidates = this.ledger.db.prepare(`
       SELECT t.id AS taskId, t.title, t.project_id AS projectId, t.spec_json AS specJson, p.max_concurrency AS maxConcurrency,
         p.routes_json AS routesJson
@@ -190,7 +186,7 @@ export class Scheduler {
       ORDER BY t.priority DESC, t.queue_order ASC, t.created_at ASC, t.id ASC
     `).all(onlyTaskId ?? null, onlyTaskId ?? null) as unknown as CandidateRow[];
 
-    let codingTotal = coding.length;
+    let codingTotal = coding;
     for (const { taskId, title, projectId, maxConcurrency, specJson, routesJson } of candidates) {
       if (this.projectIds && !this.projectIds.includes(projectId)) continue;
       const projectCount = projectCounts.get(projectId) ?? 0;
@@ -209,7 +205,7 @@ export class Scheduler {
         continue;
       }
       const providerCount = providerCounts.get(provider) ?? 0;
-      if (providerCount >= (this.providerLimits.get(provider) ?? this.defaultProviderLimit)) {
+      if (providerCount >= this.providerLimit(provider)) {
         outcome.skipped.push({ taskId, reason: 'provider_concurrency' });
         continue;
       }
@@ -229,6 +225,47 @@ export class Scheduler {
     return outcome;
   }
 
+  /** Reserves author capacity while a verifying attempt is asked to resume writing. */
+  reserveRework(taskId: string, fencingToken: number, provider: string, nowMs: number): boolean {
+    const task = this.state.getTask(taskId);
+    if (task.status !== 'verifying' || task.fencingToken !== fencingToken || (task.leaseExpiresAt ?? 0) <= nowMs) return false;
+    const { coding, providerCounts } = this.capacity(nowMs);
+    if (coding >= this.maxGlobalCoding || (providerCounts.get(provider) ?? 0) >= this.providerLimit(provider)) return false;
+    this.reworkReservations.set(taskId, { provider, fencingToken });
+    return true;
+  }
+
+  releaseReworkReservation(taskId: string, fencingToken: number): void {
+    if (this.reworkReservations.get(taskId)?.fencingToken === fencingToken) this.reworkReservations.delete(taskId);
+  }
+
+  private capacity(nowMs: number) {
+    const active = this.ledger.db.prepare(`
+      SELECT id, project_id AS projectId, fencing_token AS fencingToken, status FROM tasks
+      WHERE status IN (${codingStatuses}, 'verifying') AND lease_expires_at > ?
+    `).all(nowMs) as { id: string; projectId: string; fencingToken: number; status: TaskStatus }[];
+    const projectCounts = new Map<string, number>();
+    const authors = new Map<string, number>();
+    const verifying = new Map<string, number>();
+    for (const { id, projectId, fencingToken, status } of active) {
+      projectCounts.set(projectId, (projectCounts.get(projectId) ?? 0) + 1);
+      (status === 'verifying' ? verifying : authors).set(id, fencingToken);
+    }
+    const providerCounts = this.providerCounts(authors, nowMs);
+    for (const [taskId, { provider, fencingToken }] of this.reworkReservations) {
+      if (verifying.get(taskId) !== fencingToken) {
+        this.reworkReservations.delete(taskId);
+      } else {
+        providerCounts.set(provider, (providerCounts.get(provider) ?? 0) + 1);
+      }
+    }
+    return { coding: authors.size + this.reworkReservations.size, projectCounts, providerCounts };
+  }
+
+  private providerLimit(provider: string): number {
+    return this.providerLimits.get(provider) ?? this.defaultProviderLimit;
+  }
+
   private pendingReviewCount(): number {
     const result = this.ledger.db.prepare(`
       SELECT COUNT(*) AS total FROM (
@@ -240,10 +277,13 @@ export class Scheduler {
     return result.total;
   }
 
-  private providerCounts(codingTokens: ReadonlyMap<string, number>): Map<string, number> {
+  private providerCounts(codingTokens: ReadonlyMap<string, number>, nowMs: number): Map<string, number> {
     const active = this.ledger.db.prepare(`
-      SELECT provider, COUNT(*) AS total FROM executions WHERE status IN ('starting', 'running') GROUP BY provider
-    `).all() as { provider: string; total: number }[];
+      SELECT e.provider, COUNT(*) AS total FROM executions e JOIN tasks t ON t.id = e.task_id
+      WHERE e.status IN ('starting', 'running') AND t.status IN (${codingStatuses})
+        AND e.fencing_token = t.fencing_token AND t.lease_expires_at > ?
+      GROUP BY e.provider
+    `).all(nowMs) as { provider: string; total: number }[];
     const counts = new Map(active.map(({ provider, total }) => [provider, total]));
     const hasExecution = this.ledger.db.prepare('SELECT 1 FROM executions WHERE task_id = ? AND fencing_token = ? LIMIT 1');
     for (const [taskId, { provider, fencingToken }] of this.reservations) {

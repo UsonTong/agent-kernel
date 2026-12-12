@@ -17,7 +17,7 @@
    - `question`（worker 的 `orchestration ask`），以及分类不出失败类型的 `escalation` → 开决策卡（`worker_question` / `worker_escalation`），任务保持 running 和租约；
    - `escalation` 或 `worker_done --outcome failed` → 按 `routing/failures.ts` 分类处理（见下）。
 4. **答卡**：答过的 worker 提问卡用 `orchestration reply --id <原消息>` 把答复发回同一个 worker；答过的升级卡按答复转 rework_queued（新 worker 从上次任务分支继续，答复作为指导写进说明）或 failed（答复含「失败/放弃/fail」或选第二项）。
-5. **派活**：`Scheduler` 按固定规则领取：全局写代码 ≤3、每项目 ≤ `max_concurrency`（默认 1）、待审积压（needs_decision 任务加 open 决策卡）≥2 时暂停派新活、每家 provider 同时 ≤2（`KERNEL_AUTOPILOT_MAX_PER_PROVIDER`，1 或 2）。
+5. **派活**：`Scheduler` 按固定规则领取：全局写代码 ≤3、每项目 ≤ `max_concurrency`（默认 1）、待审积压（needs_decision 任务加 open 决策卡）≥2 时暂停派新活、每家 provider 同时 ≤2（`KERNEL_AUTOPILOT_MAX_PER_PROVIDER`，1 或 2）。验收和审查按任务在后台执行，继续占用所在项目的名额；全局和 provider 的写代码名额按当前有效租约的 claimed / running 任务计算。
 
 ### 任务 spec 字段约定
 
@@ -55,7 +55,7 @@ worker 收到的说明由 title、spec 和项目契约拼成：目标、验收�
 worker_done 后在任务分支的最新提交上跑 `verifyCommit` 全套：有新提交、敏感路径（`.claude/`、`.vscode/`、`.mcp.json`，含历史提交）、受保护文件 SHA-256 指纹、源码与测试不得同改、源码里不得特判测试、在干净导出上重跑契约验收命令（已知失败只能在基线内）、另一家模型只读审查。审查员按 `KERNEL_AUTOPILOT_REVIEWERS`（默认 `claude,codex`）选第一个与作者不同且不在冷却中的 provider，经 Orca 在同一个任务工作区里起一个只读 worker，正文首行必须是 `REVIEW_DECISION=APPROVE` 或 `REVIEW_DECISION=REJECT`；审查期间任务分支被改动则判未验证。结论（verified / falsified / unverified）和证据写进 `tasks.verdict_evidence_json` 和 `task.verdict_recorded`。
 
 - 通过 → 已接入原仓库的项目先交付验证通过的提交，再转 done 并写 `task.completed`。事件保留任务分支、提交、基线、审查和检查信息，并在 `delivery` 里提供原仓库 `repoPath`、交付分支 `branch` 和完整 `commit`。交付失败进 needs_decision，并写 `task.delivery_failed`、开 `delivery_failed` 卡。主人可重试同一提交的交付，或结案为失败。
-- 不通过且未到 `maxRework` → 把具体原因（失败检查、路径、命令输出尾部、审查意见）发回**同一个** worker（`orchestration send --to dispatch:<id> --type handoff`），任务回到 running，`rework_count+1`，写 `task.rework_requested`。
+- 不通过且未到 `maxRework` → 有写代码名额时，把具体原因（失败检查、路径、命令输出尾部、审查意见）发回**同一个** worker（`orchestration send --to dispatch:<id> --type handoff`），任务回到 running，`rework_count+1`，写 `task.rework_requested`。名额已满时，释放原 worker，计一次返工并排入 rework_queued，由新 worker 继续原任务分支。
 - 超过上限、提交改了敏感配置（直接拒收，不返工），或因为没有可用的跨模型审查员而未验证（worker 改不了，不占返工轮次）→ 任务转 needs_decision，开 `verification_failed` 决策卡，停掉并释放 worker。
 
 所有环节都写账本事件，`poll_events` / WebSocket 能拉到：`task.dispatched`、`autopilot.message_received`、`task.verification_started`、`verify.review_dispatched`、`task.verdict_recorded`、`task.rework_requested`、`decision.opened`、`decision.applied`、`task.completed`、`circuit.tripped`、`routing.cooldown_set`、`autopilot.dispatch_blocked`。

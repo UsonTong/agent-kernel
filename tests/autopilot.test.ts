@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -142,6 +142,80 @@ async function pass(autopilot: Autopilot) {
   await autopilot.idle();
   return report;
 }
+
+async function waitUntil(done: () => boolean, description: string): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (!done()) {
+    assert.ok(Date.now() < deadline, description);
+    await delay(10);
+  }
+}
+
+test('dispatches other projects in one pass during clean acceptance and cross-model review', async (t) => {
+  const f = fixture(t);
+  const started = join(f.root, 'acceptance-started');
+  const release = join(f.root, 'acceptance-release');
+  const acceptScript = [
+    "const fs = require('node:fs');",
+    'fs.writeFileSync(process.argv[1], "started");',
+    'const timer = setInterval(() => { if (fs.existsSync(process.argv[2])) clearInterval(timer); }, 10);',
+  ].join('\n');
+  const contract = { commands: [{ file: process.execPath, args: ['-e', acceptScript, started, release], timeoutMs: 20_000 }],
+    protectedPaths: ['tests'] };
+  f.ledger.db.prepare("UPDATE projects SET contract_json = ? WHERE id = 'p1'").run(JSON.stringify(contract));
+  let reviewStarted = false;
+  let releaseReview = () => {};
+  const reviewGate = new Promise<void>((resolve) => { releaseReview = resolve; });
+  const autopilot = f.make(f.orca, {
+    projectIds: ['p1', 'p2', 'p3'], maxGlobalCoding: 1, maxPerProvider: 1,
+    reviewerFactory: ({ taskId }) => async () => {
+      if (taskId !== 'checking') return { decision: 'approve' };
+      reviewStarted = true;
+      await reviewGate;
+      return { decision: 'reject' };
+    },
+  });
+  try {
+    f.enqueue('checking');
+    await pass(autopilot);
+    const commit = f.orca.commit('ctx_1', { 'src/app.mjs': fixedSource });
+    f.orca.post('ctx_1', 'worker_done', `COMMIT=${commit}`);
+    await autopilot.tick();
+    await waitUntil(() => existsSync(started), 'clean acceptance command did not start');
+    assert.equal(f.status('checking').status, 'verifying');
+
+    f.enqueue('other-project', 'p2');
+    assert.deepEqual((await autopilot.tick()).dispatched, ['other-project']);
+    await waitUntil(() => f.status('other-project').status === 'running', 'other project did not start');
+    assert.deepEqual(f.orca.authorStarts().map(({ taskId, agent }) => ({ taskId, agent })), [
+      { taskId: 'checking', agent: 'codex' }, { taskId: 'other-project', agent: 'codex' },
+    ]);
+    assert.equal(f.status('checking').status, 'verifying');
+    assert.equal(f.status('checking').verdict, null);
+    assert.ok(!existsSync(release));
+
+    writeFileSync(release, '');
+    await waitUntil(() => reviewStarted, 'cross-model review did not start');
+    const otherCommit = f.orca.commit('ctx_2', { 'src/app.mjs': fixedSource });
+    f.orca.post('ctx_2', 'worker_done', `COMMIT=${otherCommit}`);
+    await autopilot.tick();
+    await waitUntil(() => f.status('other-project').status === 'done', 'other project verification did not settle');
+
+    f.enqueue('during-review', 'p3');
+    assert.deepEqual((await autopilot.tick()).dispatched, ['during-review']);
+    await waitUntil(() => f.status('during-review').status === 'running', 'third project did not start');
+    assert.equal(f.status('checking').verdict, null);
+    releaseReview();
+    await autopilot.idle();
+    assert.deepEqual(f.status('checking'), { status: 'rework_queued', verdict: 'falsified', reworkCount: 1 });
+    assert.equal(f.status('during-review').status, 'running');
+    assert.ok(f.orca.stopped.includes('ctx_1'));
+  } finally {
+    writeFileSync(release, '');
+    releaseReview();
+    await autopilot.idle();
+  }
+});
 
 test('dispatches only enabled projects within project and backpressure limits', async (t) => {
   const f = fixture(t);
