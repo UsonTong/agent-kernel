@@ -84,7 +84,8 @@ export function parseReviewReply(event: OrcaWorkerEvent | null): CrossModelRevie
 export function createOrcaReviewer(orca: ReviewOrca, context: ReviewContext): CrossModelReviewer {
   return async (request) => {
     const worker = await orca.startWorker({
-      taskId: `${context.taskId}#review#${request.evidence.headCommit}`, fencingToken: context.fencingToken,
+      // One start key per reviewer: the adapter refuses a second, different start under the same key.
+      taskId: `${context.taskId}#review#${request.evidence.headCommit}#${request.reviewerProvider}`, fencingToken: context.fencingToken,
       agent: request.reviewerProvider, worktree: context.worktreeSelector,
       taskTitle: `Review ${context.taskId}`, spec: reviewBrief(context, request),
     });

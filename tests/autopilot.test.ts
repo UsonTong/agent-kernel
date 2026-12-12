@@ -45,6 +45,7 @@ class FakeOrca implements AutopilotOrca {
   readonly worktrees = new Map<string, string>();
   reviewDecision: 'APPROVE' | 'REJECT' = 'APPROVE';
   readonly blockedAgents = new Set<string>();
+  private readonly startKeys = new Map<string, string>();
   /** Agents whose start is accepted but then escalated as stuck at a startup menu. */
   readonly startupMenuAgents = new Set<string>();
   private counter = 0;
@@ -54,6 +55,11 @@ class FakeOrca implements AutopilotOrca {
   async findRepoId(): Promise<string> { return 'repo-1'; }
 
   async startWorker(request: WorkerStartRequest): Promise<OrcaWorkerHandle> {
+    // Mirrors OrcaAdapter: one start request per [taskId, fencingToken] key.
+    const key = JSON.stringify([request.taskId, request.fencingToken]);
+    const previous = this.startKeys.get(key);
+    if (previous !== undefined && previous !== request.agent) throw new Error('The same task lease already has a different start request');
+    this.startKeys.set(key, request.agent);
     this.starts.push(request);
     const dispatchId = `ctx_${++this.counter}`;
     if (this.blockedAgents.has(request.agent)) throw new OrcaWorkerBlockedError(dispatchId, 'agent-interactive-prompt', 'Choose the text style');
