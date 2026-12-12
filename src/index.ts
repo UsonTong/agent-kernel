@@ -81,5 +81,5 @@ export { parseTaskSpec, TASK_KINDS } from './autopilot/spec.js';
 export type { TaskKind, TaskSpec } from './autopilot/spec.js';
 export { baseRoute, chooseRoute } from './routing/router.js';
 export type { ProviderAvailability, Route, RouteChoice, RouteDecision, RouterOptions } from './routing/router.js';
-export { providerCooldownUntil, recordProviderCooldown } from './routing/budget.js';
+export { clearProviderCooldown, providerCooldownUntil, recordProviderCooldown } from './routing/budget.js';
 export type { DecisionCardInput } from './state/state-machine.js';

@@ -597,10 +597,44 @@ export class Autopilot {
       execution.provider, effective, credentials, execution.dispatchId, text);
   }
 
-  private reviewerFor(author: string): string | undefined {
+  private reviewerCandidates(author: string): string[] {
     const authorName = providerName(author);
-    return (this.options.reviewerProviders ?? ['claude', 'codex']).find((provider) =>
+    return (this.options.reviewerProviders ?? ['claude', 'codex']).filter((provider) =>
       providerName(provider) !== authorName && this.availability(provider).allowed);
+  }
+
+  /** Tries reviewer candidates in order; one stuck at an interactive prompt is stopped, cooled down and skipped. */
+  private reviewerChain(task: TaskRow, candidates: readonly string[], base: Omit<ReviewContext, 'onDispatched'>, headCommit: string,
+    used: { provider: string }): CrossModelReviewer {
+    const make = this.options.reviewerFactory ?? ((ctx: ReviewContext) => createOrcaReviewer(this.orca, ctx));
+    return async (request) => {
+      const blocked: string[] = [];
+      for (const candidate of candidates) {
+        const reviewer = make({ ...base, onDispatched: (worker) => this.ledger.appendEvent({ ts: this.clock(), entityType: 'task',
+          entityId: task.taskId, taskId: task.taskId, fencingToken: task.fencingToken, eventType: 'verify.review_dispatched',
+          payload: { reviewer: candidate, dispatchId: worker.dispatchId, runId: worker.runId ?? null, headCommit } }) });
+        try {
+          const result = await reviewer({ ...request, reviewerProvider: candidate });
+          used.provider = candidate;
+          return result;
+        } catch (error) {
+          if (!(error instanceof OrcaWorkerBlockedError)) throw error;
+          blocked.push(`${candidate}: ${error.blockedReason}`);
+          if (error.dispatchId) {
+            await this.orca.stopWorker(error.dispatchId).catch(() => undefined);
+            await this.orca.releaseWorker(error.dispatchId).catch(() => undefined);
+          }
+          const now = this.clock();
+          writeTransaction(this.ledger.db, () => {
+            recordProviderCooldown(this.ledger, candidate, now + (this.options.cooldownMs?.circuit ?? 3_600_000), now, { reason: 'auth_invalid' });
+            this.ledger.appendEvent({ ts: now, entityType: 'provider', entityId: providerName(candidate), taskId: task.taskId,
+              eventType: 'circuit.tripped', payload: { category: 'auth_invalid', action: 'trip_circuit', provider: candidate, role: 'reviewer',
+                detail: `Reviewer start blocked (${error.blockedReason})`, screen: error.screen?.slice(-1500) ?? null } });
+          });
+        }
+      }
+      return { decision: 'unavailable', summary: `Every reviewer candidate was blocked at start: ${blocked.join('; ')}` };
+    };
   }
 
   /** Runs the full acceptance gate on the task branch and acts on the verdict. */
@@ -618,22 +652,22 @@ export class Autopilot {
     const headCommit = branch ? await readHead().catch(() => null) : null;
     this.ledger.appendEvent({ ts: this.clock(), entityType: 'task', entityId: taskId, taskId, fencingToken: task.fencingToken,
       eventType: 'task.verification_started', payload: { branch, headCommit, baseCommit, dispatchId: execution.dispatchId } });
-    const reviewerProvider = this.reviewerFor(execution.provider) ?? '';
+    const candidates = this.reviewerCandidates(execution.provider);
+    const used = { provider: candidates[0] ?? '' };
+    const reviewerProvider = used.provider;
     let result: VerificationResult;
     if (!headCommit) {
       result = { verdict: 'unverified', evidence: { baseCommit, headCommit: '', protectedFingerprints: {}, commands: [],
         checks: [{ id: 'new_commit', status: 'unverified', detail: `The task branch ${branch || '(unknown)'} could not be read` }],
         review: { status: 'not_run', authorProvider: execution.provider, reviewerProvider } } };
     } else {
-      const context: ReviewContext = { taskId, fencingToken: task.fencingToken, title: task.title, spec, branch,
-        worktreeSelector: summary.worktreeSelector ?? `path:${worktreePath}`, timeoutMs: this.options.reviewTimeoutMs ?? 20 * 60_000,
-        onDispatched: (worker) => this.ledger.appendEvent({ ts: this.clock(), entityType: 'task', entityId: taskId, taskId,
-          fencingToken: task.fencingToken, eventType: 'verify.review_dispatched',
-          payload: { reviewer: reviewerProvider, dispatchId: worker.dispatchId, runId: worker.runId ?? null, headCommit } }) };
-      const reviewer = reviewerProvider ? (this.options.reviewerFactory ?? ((ctx) => createOrcaReviewer(this.orca, ctx)))(context) : undefined;
+      const context = { taskId, fencingToken: task.fencingToken, title: task.title, spec, branch,
+        worktreeSelector: summary.worktreeSelector ?? `path:${worktreePath}`, timeoutMs: this.options.reviewTimeoutMs ?? 20 * 60_000 };
+      const reviewer = candidates.length ? this.reviewerChain(task, candidates, context, headCommit, used) : undefined;
       result = await verifyCommit({ repoPath: worktreePath, baseCommit, headCommit, contract,
         authorProvider: execution.provider, reviewerProvider, ...(reviewer ? { reviewer } : {}),
         ...(this.options.tempRoot ? { tempRoot: this.options.tempRoot } : {}) });
+      result.evidence.review.reviewerProvider = used.provider;
     }
     const after = headCommit ? await readHead().catch(() => null) : null;
     if (after !== headCommit && result.verdict === 'verified') {
@@ -653,7 +687,7 @@ export class Autopilot {
     if (decision === 'accepted') {
       this.state.completeVerifiedTask(taskId, this.executionInput(execution, { status: 'completed', finishedAt: this.clock(), wipCommit: headCommit }), {
         branch, commit: headCommit, baseCommit: result.evidence.baseCommit, worktreePath, dispatchId: execution.dispatchId,
-        provider: execution.provider, reviewer: reviewerProvider, verdict: result.verdict, checks,
+        provider: execution.provider, reviewer: used.provider, verdict: result.verdict, checks,
         review: result.evidence.review.summary?.slice(0, 2000) ?? null, reworkCount: current.reworkCount, merged: false,
       }, credentials);
       if (execution.dispatchId) await this.orca.releaseWorker(execution.dispatchId).catch(() => undefined);

@@ -6,7 +6,7 @@ import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { KernelApiService } from '../src/api/service.js';
 import {
-  Autopilot, chooseRoute, createKernelApiServer, OrcaWorkerBlockedError, parseReviewReply, waitForDispatchSettlement, DEFAULT_AUTOPILOT_PROJECTS, Ledger, parseTaskSpec, readAutopilotConfig, recordProviderCooldown,
+  Autopilot, chooseRoute, clearProviderCooldown, createKernelApiServer, OrcaWorkerBlockedError, ProviderBudget, providerCooldownUntil, parseReviewReply, waitForDispatchSettlement, DEFAULT_AUTOPILOT_PROJECTS, Ledger, parseTaskSpec, readAutopilotConfig, recordProviderCooldown,
   REVIEW_MARKER, type AutopilotOptions, type JsonValue, type AutopilotOrca, type OrcaWorkerEvent, type OrcaWorkerHandle, type WorkerStartRequest,
 } from '../src/index.js';
 
@@ -368,6 +368,56 @@ test('escalates a delivery no other provider can review instead of spending rewo
   const [card] = f.service.listDecisions({}) as unknown as { title: string; contextMd: string }[];
   assert.match(card!.title, /跨模型审查/);
   assert.match(card!.contextMd, /cross_model_review/);
+});
+
+test('falls through to the next reviewer when one is stuck at an interactive prompt', async (t) => {
+  const f = fixture(t, { reviewerProviders: ['claude', 'grok'] });
+  f.orca.blockedAgents.add('claude');
+  f.enqueue('fallback-review');
+  const autopilot = f.make();
+  await pass(autopilot);
+  f.orca.commit('ctx_1', { 'src/app.mjs': fixedSource });
+  f.orca.post('ctx_1', 'worker_done', 'done');
+  await pass(autopilot);
+  assert.deepEqual(f.status('fallback-review'), { status: 'done', reworkCount: 0, verdict: 'verified' });
+  const reviews = f.orca.starts.filter((start) => start.taskId.includes('#review#')).map((start) => start.agent);
+  assert.deepEqual(reviews, ['claude', 'grok']);
+  assert.ok(f.orca.stopped.includes('ctx_2'));
+  const completed = f.ledger.queryEvents({ taskId: 'fallback-review' }).find((event) => event.eventType === 'task.completed')!.payload as Record<string, unknown>;
+  assert.equal(completed.reviewer, 'grok');
+  const tripped = f.ledger.queryEvents().find((event) => event.eventType === 'circuit.tripped')!;
+  assert.equal(tripped.entityId, 'claude');
+  assert.equal((tripped.payload as { role: string }).role, 'reviewer');
+  assert.notEqual(providerCooldownUntil(f.ledger, 'claude'), null);
+});
+
+test('clears a provider cooldown only with an audit record, through the library and the operator CLI', (t) => {
+  const f = fixture(t);
+  const now = Date.now();
+  assert.throws(() => clearProviderCooldown(f.ledger, 'codex', { reason: 'r', evidence: 'e', operator: 'o' }, now), /no active cooldown/);
+  recordProviderCooldown(f.ledger, 'codex', now + 3_600_000, now - 10);
+  assert.equal(providerCooldownUntil(f.ledger, 'codex', now), now + 3_600_000);
+  assert.throws(() => clearProviderCooldown(f.ledger, 'codex', { reason: ' ', evidence: 'e', operator: 'o' }, now), RangeError);
+  const budget = new ProviderBudget(f.ledger, { providers: { codex: { dailyLimit: 100, weeklyLimit: 100 } }, maxGlobalHandoffs: 1, maxTaskHandoffs: 1 });
+  assert.equal(budget.canDispatchProvider('codex', { nowMs: now }).reason, 'provider_cooldown');
+  const event = clearProviderCooldown(f.ledger, 'codex', { reason: 'Owner confirmed quota', evidence: 'codex exec replied OK', operator: 'ops' }, now);
+  assert.equal(event.eventType, 'routing.cooldown_cleared');
+  assert.deepEqual(event.payload, { clearedCooldownUntil: now + 3_600_000, reason: 'Owner confirmed quota', evidence: 'codex exec replied OK', operator: 'ops' });
+  assert.equal(providerCooldownUntil(f.ledger, 'codex', now + 1), null);
+  assert.equal(budget.canDispatchProvider('codex', { nowMs: now + 1 }).reason, 'live_quota_unavailable');
+  recordProviderCooldown(f.ledger, 'codex', now + 60_000, now + 2);
+  assert.equal(providerCooldownUntil(f.ledger, 'codex', now + 3), now + 60_000);
+
+  const output = execFileSync(process.execPath, [join(process.cwd(), 'dist', 'src', 'cli.js'), 'provider-cooldown', 'clear',
+    '--db', join(f.root, 'ledger.sqlite'), '--provider', 'codex', '--reason', 'Quota restored', '--evidence', 'reply OK', '--operator', 'tester'],
+  { encoding: 'utf8', windowsHide: true });
+  const printed = JSON.parse(output) as { event: string; payload: { operator: string; clearedCooldownUntil: number } };
+  assert.equal(printed.event, 'routing.cooldown_cleared');
+  assert.equal(printed.payload.operator, 'tester');
+  assert.equal(printed.payload.clearedCooldownUntil, now + 60_000);
+  assert.equal(providerCooldownUntil(f.ledger, 'codex'), null);
+  assert.throws(() => execFileSync(process.execPath, [join(process.cwd(), 'dist', 'src', 'cli.js'), 'provider-cooldown', 'clear',
+    '--db', join(f.root, 'ledger.sqlite'), '--provider', 'codex'], { stdio: 'pipe', windowsHide: true }));
 });
 
 test('resumes after a restart under the same lease and ignores a worker fenced off by an expired lease', async (t) => {

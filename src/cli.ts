@@ -17,6 +17,7 @@ import { runDailySmoke, type DailySmokeReport } from './ops/smoke.js';
 import { generateWeeklyReport } from './ops/weekly-report.js';
 import { OrcaReconcileClient } from './reconcile/orca.js';
 import { Reconciler } from './reconcile/reconciler.js';
+import { clearProviderCooldown } from './routing/budget.js';
 import { Scheduler } from './scheduler/scheduler.js';
 import { checkProjectBaseline } from './verify/runner.js';
 
@@ -200,12 +201,29 @@ async function pilot(command: string, args: string[]): Promise<void> {
   } finally { ledger.close(); }
 }
 
+/** Local operator only: needs the kernel account's ledger file and is not reachable through HTTP or MCP. */
+function providerCooldown(args: string[]): void {
+  const [action, ...rest] = args;
+  if (action !== 'clear') throw new Error('Expected provider-cooldown clear');
+  const { values } = parseArgs({ args: rest, options: {
+    db: { type: 'string' }, provider: { type: 'string' }, reason: { type: 'string' }, evidence: { type: 'string' }, operator: { type: 'string' },
+  } });
+  if (!values.provider || !values.reason || !values.evidence) throw new Error('--provider, --reason and --evidence are required');
+  const ledger = new Ledger(resolve(values.db ?? required(process.env, 'KERNEL_DB_PATH')));
+  try {
+    const event = clearProviderCooldown(ledger, values.provider, { reason: values.reason, evidence: values.evidence,
+      operator: values.operator ?? process.env.SUDO_USER ?? process.env.USER ?? 'local-operator' });
+    process.stdout.write(JSON.stringify({ seq: event.seq, provider: event.entityId, event: event.eventType, payload: event.payload }, null, 2) + '\n');
+  } finally { ledger.close(); }
+}
+
 async function main(): Promise<void> {
   const [command = 'serve', ...args] = process.argv.slice(2);
   switch (command) {
     case 'serve': await serve(); break;
     case 'smoke': await smoke(args); break;
     case 'weekly-report': weeklyReport(args); break;
+    case 'provider-cooldown': providerCooldown(args); break;
     case 'pilot-check':
     case 'pilot-initialize-suites':
     case 'pilot-record-baseline':
@@ -218,7 +236,7 @@ async function main(): Promise<void> {
         await runMcpStdio({ config: await loadKernelClientConfig() });
       } catch { throw new Error('MCP stdio bridge failed. Use AGENT_KERNEL_CLIENT_CONFIG or AGENT_KERNEL_URL and AGENT_KERNEL_TOKEN.'); }
       break;
-    default: throw new Error('Expected serve, smoke, weekly-report, mcp-stdio or a pilot command');
+    default: throw new Error('Expected serve, smoke, weekly-report, provider-cooldown, mcp-stdio or a pilot command');
   }
 }
 
