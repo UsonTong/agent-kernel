@@ -505,13 +505,62 @@ test('rejects sensitive configuration outright and redispatches on the owner rew
   const [card] = f.service.listDecisions({}) as unknown as { id: string; contextMd: string }[];
   assert.match(card!.contextMd, /sensitive_paths/);
 
-  f.service.answerDecision(card!.id, { answer: 'Revert .mcp.json and keep only the source fix' });
+  for (const answer of ['Do not fail the task', '再派一轮', '再派一轮返工 或 重跑审查', '结案为失败。先确认']) {
+    const response = f.service.answerDecision(card!.id, { answer }) as { status?: string; question?: string };
+    assert.equal(response.status, 'open');
+    assert.match(String(response.question), /请回复一个选项/);
+    await pass(autopilot);
+    assert.equal(f.status('sneaky').status, 'needs_decision');
+  }
+  assert.equal(f.events('sneaky').filter((event) => event === 'decision.unparsed').length, 4);
+  f.service.answerDecision(card!.id, { answer: '再派一轮返工。Revert .mcp.json and keep only the source fix. WSL 不算失败。' });
   await pass(autopilot);
   assert.equal(f.status('sneaky').status, 'running');
   const retry = f.orca.authorStarts()[1]!;
   assert.equal(retry.baseBranch, 'ak-sneaky-1');
   assert.ok(retry.spec?.includes('Owner guidance: Revert .mcp.json'));
   assert.ok(retry.spec?.includes('sensitive_paths'));
+});
+
+test('delivers the reviewed commit only after the owner accepts its Windows test checklist', async (t) => {
+  const f = fixture(t);
+  const { repoPath, projectOrigins } = makeOrigin(f.root, f.repo);
+  f.service.updateProjectContract('p1', { verifyCommand: 'node --test', contract: {
+    commands: [{ file: process.execPath, args: ['--test', 'tests/app.test.mjs'] }],
+    protectedPaths: ['tests'], externalVerification: ['Run Android JUnit on Windows.'],
+    externalTestDirectories: ['tests/windows'],
+  } });
+  const autopilot = f.make(f.orca, { projectOrigins });
+  f.enqueue('windows-check', 'p1', {}, 0);
+  await pass(autopilot);
+  const file = 'tests/windows/PolicyTest.kt';
+  const commit = f.orca.commit('ctx_1', { 'src/app.mjs': fixedSource,
+    [file]: 'import org.junit.Test\nclass PolicyTest { @Test fun verifiesPolicy() { assert(true) } }\n' });
+  f.orca.post('ctx_1', 'worker_done', `COMMIT=${commit}`);
+  await pass(autopilot);
+  assert.deepEqual(f.status('windows-check'), { status: 'needs_decision', verdict: 'unverified', reworkCount: 0 });
+  assert.equal(f.orca.sent.length, 0);
+  const review = f.orca.starts.find(({taskId}) => taskId.includes('#review#'))!;
+  assert.match(review.spec!, /New tests awaiting Windows execution[\s\S]*tests\/windows\/PolicyTest\.kt/);
+  assert.match(review.spec!, /\+class PolicyTest/);
+  assert.doesNotMatch(git(repoPath, 'show-ref'), /kernel\/windows-check/);
+  const [card] = f.service.listDecisions({}) as { id: string; kind: string; options: string[] }[];
+  assert.equal(card?.kind, 'verification_external_pending');
+  assert.deepEqual(card!.options, ['交付到原仓库，标注待项目经理在 Windows 补验', '结案为失败']);
+  f.service.answerDecision(card!.id, { answer: '1' });
+  // Restart the loop before applying the choice. The approval and original submission live in the ledger.
+  const restarted = f.make(f.orca, { projectOrigins });
+  await pass(restarted);
+  assert.deepEqual(f.status('windows-check'), { status: 'done', verdict: 'unverified', reworkCount: 0 });
+  const complete = f.service.pollEvents({ limit: 1000 }).find((event) => event.eventType === 'task.completed');
+  const result = complete?.payload as Record<string, unknown>;
+  assert.deepEqual(result.delivery, { repoPath, branch: 'kernel/windows-check', commit });
+  assert.deepEqual(result.pendingExternalTests, [file]);
+  assert.equal(result.deliveryStatus, 'pending_external_verification');
+  assert.equal(result.pendingDecisionId, card!.id);
+  assert.equal(git(repoPath, 'rev-parse', 'refs/heads/kernel/windows-check'), commit);
+  assert.equal(git(repoPath, 'rev-parse', 'HEAD'), f.baseCommit);
+  assert.equal(f.orca.authorStarts().length, 1);
 });
 
 test('turns a worker question into a decision card and relays the answer to that worker', async (t) => {

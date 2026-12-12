@@ -8,6 +8,7 @@ import { TaskStateMachine } from '../state/state-machine.js';
 import { TASK_STATUSES } from '../state/status.js';
 import type { AcceptanceContract, TestIdentity } from '../verify/contract.js';
 import { isRepoPath } from '../verify/git.js';
+import { choiceDecisionKinds, parseDecisionOption, recordUnparsedDecision } from '../state/decision-options.js';
 import { testKey, vitestReporterArg } from '../verify/vitest-baseline.js';
 
 export class ApiError extends Error {
@@ -111,8 +112,15 @@ export function acceptanceContract(input: unknown): AcceptanceContract {
     || externalVerification.some((item) => typeof item !== 'string' || !item.trim() || item.length > 1000))) {
     throw new ApiError(400, 'Invalid external verification checklist');
   }
+  const { externalTestDirectories } = data;
+  if (externalTestDirectories !== undefined && (!Array.isArray(externalTestDirectories) || externalTestDirectories.length > 20
+    || !Array.isArray(externalVerification) || !externalVerification.length
+    || externalTestDirectories.some((path) => typeof path !== 'string' || !isRepoPath(path)))) {
+    throw new ApiError(400, 'Invalid external test source directories');
+  }
   return { commands, protectedPaths: protectedPaths as string[], allowNewTestsWithSourceChanges,
-    ...(externalVerification === undefined ? {} : { externalVerification: externalVerification as string[] }) };
+    ...(externalVerification === undefined ? {} : { externalVerification: externalVerification as string[] }),
+    ...(externalTestDirectories === undefined ? {} : { externalTestDirectories: externalTestDirectories as string[] }) };
 }
 
 function projectRoutes(input: unknown) {
@@ -278,6 +286,12 @@ export class KernelApiService {
       if (!card) throw new ApiError(404, 'Decision not found');
       if (card.status === 'answered' && card.answerText === answer) return { ...card, options: jsonColumn(card.options) };
       if (card.status !== 'open') throw new ApiError(409, 'Decision is no longer open');
+      const options = jsonColumn(card.options);
+      if (choiceDecisionKinds.includes(String(card.kind)) && !parseDecisionOption(options as string[], answer)) {
+        recordUnparsedDecision(this.ledger, id, typeof card.taskId === 'string' ? card.taskId : null, answer, now);
+        const open = this.ledger.db.prepare(`SELECT ${cardFields} FROM decision_cards WHERE id=?`).get(id);
+        return { ...open, options };
+      }
       const updated = this.ledger.db.prepare(`UPDATE decision_cards SET status='answered',answer_text=?,answered_at=?
         WHERE id=? AND status='open' RETURNING ${cardFields}`).get(answer, now, id);
       this.ledger.appendEvent({ ts: now, entityType: 'decision', entityId: id, taskId: typeof card.taskId === 'string' ? card.taskId : null,

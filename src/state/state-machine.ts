@@ -383,7 +383,12 @@ export class TaskStateMachine {
       const task = this.getTask(taskId);
       assertLease(task, opts, nowMs);
       const verdict = this.ledger.db.prepare('SELECT verdict FROM tasks WHERE id = ?').get(taskId)?.verdict;
-      if (task.status !== 'verifying' || verdict !== 'verified') {
+      const pendingApproved = verdict === 'unverified' && publish && typeof summary.pendingDecisionId === 'string'
+        && this.ledger.db.prepare(`SELECT 1 FROM events WHERE task_id=? AND fencing_token=? AND event_type='decision.applied'
+          AND json_extract(payload_json,'$.pendingDecisionId')=?
+          AND json_extract(payload_json,'$.action') IN ('deliver_external_pending','redeliver')`)
+          .get(taskId, task.fencingToken, summary.pendingDecisionId);
+      if (task.status !== 'verifying' || (verdict !== 'verified' && !pendingApproved)) {
         throw new InvalidStateTransitionError(taskId, task.status, 'done');
       }
       const receipt = publish?.();

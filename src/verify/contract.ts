@@ -24,10 +24,14 @@ export interface AcceptanceContract {
   protectedPaths?: readonly string[];
   allowNewTestsWithSourceChanges?: boolean;
   externalVerification?: readonly string[];
+  /** Test sources covered only by the project manager's external acceptance run. */
+  externalTestDirectories?: readonly string[];
 }
 
-export type VerificationCheckId = 'new_commit' | 'sensitive_paths' | 'protected_files' | 'source_test_refs'
-  | 'clean_commands' | 'cross_model_review';
+export const verificationCheckIds = [
+  'new_commit', 'sensitive_paths', 'protected_files', 'source_test_refs', 'clean_commands', 'cross_model_review',
+] as const;
+export type VerificationCheckId = typeof verificationCheckIds[number];
 
 export type VerificationCheck = {
   id: VerificationCheckId;
@@ -64,12 +68,18 @@ export type VerificationEvidence = {
   commands: CommandEvidence[];
   review: ReviewEvidence;
   externalVerification?: string[];
+  pendingExternalTests?: string[];
   cleanupError?: string;
 };
 
 export interface VerificationResult {
   verdict: Verdict;
   evidence: VerificationEvidence;
+}
+
+export function canDeliverPendingExternalTests(evidence: VerificationEvidence): boolean {
+  return evidence.review.status === 'approved' && (evidence.pendingExternalTests?.length ?? 0) > 0
+    && verificationCheckIds.every((id) => evidence.checks.find((check) => check.id === id)?.status === 'passed');
 }
 
 export interface CrossModelReviewRequest {

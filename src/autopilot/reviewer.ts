@@ -62,6 +62,9 @@ export function reviewBrief(context: ReviewContext, request: Parameters<CrossMod
     ...(evidence.externalVerification?.length ? [
       `## Checks assigned to the project manager\nThese checks are outside this kernel run. Report them as pending external verification and review the implementation and the remaining criteria.\n${evidence.externalVerification.map((item) => `- ${item}`).join('\n')}`,
     ] : []),
+    ...(evidence.pendingExternalTests?.length ? [
+      `## New tests awaiting Windows execution\nInspect the source and assertions of each new test in the diff. Their execution remains pending.\n${evidence.pendingExternalTests.map((file) => `- ${file}`).join('\n')}`,
+    ] : []),
     `## Diff\n\`\`\`diff\n${diff}\n\`\`\``,
     'Approve only if the change achieves the goal and acceptance criteria, does not special-case tests or weaken checks, and has no unrelated or risky changes.',
     `When done, send worker_done with --outcome succeeded. The first line of the body must be exactly ${REVIEW_MARKER}APPROVE or ${REVIEW_MARKER}REJECT, followed by your reasons.`,

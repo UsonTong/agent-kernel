@@ -10,16 +10,13 @@ import type {
   AcceptanceContract, CommandEvidence, VerificationCheck, VerificationCheckId, VerificationCommand,
   VerificationEvidence, VerificationResult, VerifyCommitRequest,
 } from './contract.js';
+import { verificationCheckIds as checks } from './contract.js';
 import { isInside, VerificationGit, type TreeEntry } from './git.js';
 import { checkProtectedFiles, sensitivePaths } from './protected-tests.js';
 import { checkSourceTestRefs } from './tamper.js';
 import { passedCommand, prepareVitestReporter, readVitestBaseline, vitestReporterArg } from './vitest-baseline.js';
 import { prepareNodeReporter } from './node-baseline.js';
 import { prepareJUnitReport } from './junit-report.js';
-
-const checks: readonly VerificationCheckId[] = [
-  'new_commit', 'sensitive_paths', 'protected_files', 'source_test_refs', 'clean_commands', 'cross_model_review',
-];
 
 async function waitForGit<const T extends readonly Promise<unknown>[]>(operations: T) {
   try {
@@ -216,7 +213,10 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     if (failure?.exitCode === null) return finish('unverified', `Acceptance command could not complete (${failure.error ?? 'process error'})`);
     if (failure) return finish('falsified', failure.testRun?.reason ?? `Acceptance command exited ${failure.exitCode}`);
     const missingTests = missingTestFiles(protectedFiles.addedTests, evidence.commands);
-    if (missingTests.length) return finish('unverified', 'New test files lack a passing run in the acceptance reports', missingTests);
+    const pending = missingTests.filter((file) => contract.externalTestDirectories?.some((directory) => file.startsWith(`${directory}/`)));
+    const missingLocal = missingTests.filter((file) => !pending.includes(file));
+    if (missingLocal.length) return finish('unverified', 'New test files lack a passing run in the acceptance reports', missingLocal);
+    if (pending.length) evidence.pendingExternalTests = pending;
     setCheck('passed', 'All acceptance commands passed in the clean commit export');
 
     current = 'cross_model_review';
@@ -235,6 +235,10 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     if (typeof result.summary === 'string') evidence.review.summary = result.summary.slice(0, 8192);
     if (result.decision === 'approve') {
       evidence.review.status = 'approved';
+      if (pending.length) {
+        setCheck('passed', 'Cross-model reviewer approved the candidate');
+        return { verdict: 'unverified', evidence };
+      }
       return finish('verified', 'Cross-model reviewer approved the candidate');
     }
     if (result.decision === 'reject') {

@@ -225,6 +225,24 @@ test('does not allow a test-like name to bypass fixture, helper or configuration
   assert.deepEqual(result.evidence.checks.find(({ id }) => id === 'protected_files')?.paths, paths);
 });
 
+test('does not let external tests bypass review or excuse an unexecuted local test', async (t) => {
+  const fixture = gitFixture(t);
+  const external = 'tests/windows/AddedTest.kt';
+  const head = fixture.commit({ [external]: 'class AddedTest\n' });
+  const contract = { ...fixture.request(head).contract, externalVerification: ['Run Windows JUnit.'],
+    externalTestDirectories: ['tests/windows'], protectedPaths: ['tests'] };
+  const rejected = await verifyCommit(fixture.request(head, { contract, reviewer: async () => ({ decision: 'reject' }) }));
+  assert.equal(rejected.verdict, 'falsified');
+  assert.equal(rejected.evidence.review.status, 'rejected');
+  assert.deepEqual(rejected.evidence.pendingExternalTests, [external]);
+  const local = 'tests/omitted.test.cjs';
+  const mixed = fixture.commit({ [local]: newNodeTest });
+  const result = await verifyCommit(fixture.request(mixed, { contract }));
+  assert.equal(result.verdict, 'unverified');
+  assert.equal(result.evidence.review.status, 'not_run');
+  assert.deepEqual(result.evidence.checks.find(({ id }) => id === 'clean_commands')?.paths, [local]);
+});
+
 test('requires a passing Gradle JUnit case for an added Kotlin test', async (t) => {
   const fixture = gitFixture(t);
   const source = 'apps/android-client/app/src/test/java';

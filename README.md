@@ -39,6 +39,10 @@ worker 收到的说明由 title、spec 和项目契约拼成，包含目标、�
 
 验收命令无法启动或超时时，内核记录 `task.verification_environment_failed` 并开决策卡。修好环境后可选“重跑审查”，对原提交重跑验收和审查，返工次数保持原值。项目契约可用 `externalVerification` 列出由项目经理补验的项目，审查员能看到该清单。Halo 的分工和原 Windows 命令见 [试点记录](docs/phase3-pilot.md#halo-的-wsl-验收与-windows-补验)。
 
+契约可用 `externalTestDirectories` 指定只由项目经理补验的测试源码目录。WSL 检查、指纹校验和源码审查全部通过后，内核为新增但尚未执行的外部测试开卡。选择“交付到原仓库，标注待项目经理在 Windows 补验”后，`task.completed` 标注 `deliveryStatus=pending_external_verification` 并列出 `pendingExternalTests`。任务的验收判决仍为未验证。
+
+操作类卡片接受选项原文、从 1 开始的选项编号，或以选项原文开头并附有说明的答复。结案和取消只接受选项原文或编号。无法识别或含糊的答复写入 `decision.unparsed`，卡片保持开启。
+
 ### 路由规则
 
 生产内核设置了 `KERNEL_MODEL_SETTINGS_PATH` 时，每次派活和审查都读取插件「模型设置」的最新副本。后端、测试和研究使用 `roles.backend`，前端使用 `roles.frontend`。按项目 ID 查找 `projectOverrides`，覆盖相应角色。任务 spec 的显式字段优先。显式选择配置之外的 agent 时需同时指定 model。跨模型审查按 `roles.council`（或项目覆写的 council）顺序选用与作者不同且可用的 agent 和 model/effort。模型配置缺失或无效时暂停对应派活，并记录 `autopilot.dispatch_blocked`。

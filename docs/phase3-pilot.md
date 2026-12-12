@@ -40,6 +40,7 @@ powershell.exe -NoLogo -NoProfile -NonInteractive -Command '$env:HOST=''127.0.0.
 ```
 
 Halo 本机 Node 测试直接调用同一测试文件。测试使用随机本地端口，Node 服务默认只绑定 `127.0.0.1`。内核验收证据同时记录 WSL 自动检查的结果和 `externalVerification` 待补验清单。
+本机 JVM 测试源码根 `apps/android-client/app/src/test/java` 和 `apps/android-client/app/src/test/kotlin` 登记在 `externalTestDirectories`。这些目录下新增的测试由审查员先检查源码，由项目经理在 Windows 运行。经决策卡批准交付时，事件会列出待运行的测试文件。
 
 ## AIGC 一次性批准的基线
 

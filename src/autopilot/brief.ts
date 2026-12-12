@@ -43,7 +43,13 @@ export function buildWorkerBrief(input: WorkerBriefInput): string {
     `Protected paths: ${
       [...new Set([...(contract.protectedPaths ?? []), ...sensitive])].map((path) => `\`${path}\``).join(', ')}.`,
     'Baseline test files cannot be edited, deleted or renamed. Shared fixtures, test helpers and verification configuration remain protected.',
-    'You may add new test files in protected test directories alongside source changes. The acceptance commands must actually run and pass every new test; skipped or undiscovered tests leave the delivery unverified.',
+    'You may add new test files in protected test directories alongside source changes.',
+    contract.externalTestDirectories?.length
+      ? 'The acceptance commands must run and pass all new tests covered by the kernel contract. An owner must approve any delivery with tests pending external execution.'
+      : 'The acceptance commands must actually run and pass every new test; skipped or undiscovered tests leave the delivery unverified.',
+    ...(contract.externalTestDirectories?.length ? [
+      `Tests under ${contract.externalTestDirectories.map((directory) => `\`${directory}\``).join(', ')} are assigned to the project manager. Include their source in the commit for review and report execution as pending.`,
+    ] : []),
     known.length ? `Test baseline: ${known.length} known failing test(s) are tolerated; any other failing test blocks acceptance.`
       : 'Test baseline: no failing tests are tolerated.',
     ...(input.priorAttempt ? [`## Previous attempt\n${input.priorAttempt}`] : []),
