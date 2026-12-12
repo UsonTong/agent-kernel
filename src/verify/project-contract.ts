@@ -1,5 +1,5 @@
 import type { Ledger } from '../ledger/ledger.js';
-import type { AcceptanceContract, CommandEvidence, TestIdentity } from './contract.js';
+import type { AcceptanceContract, CommandEvidence } from './contract.js';
 import { testKey } from './vitest-baseline.js';
 
 export function projectContract(ledger: Ledger, projectId: string): AcceptanceContract | undefined {
@@ -10,11 +10,8 @@ export function projectContract(ledger: Ledger, projectId: string): AcceptanceCo
 /** The caller holds the transaction that accepts the verified branch head. */
 export function shrinkProjectBaseline(
   ledger: Ledger, projectId: string, commit: string, contract: AcceptanceContract, evidence: readonly Pick<CommandEvidence, 'testRun'>[],
-  retireOnly?: TestIdentity,
 ): void {
   const removed: { command: number; file: string; title: string }[] = [];
-  const retainedPassing: typeof removed = [];
-  const retireKey = retireOnly ? testKey(retireOnly) : undefined;
   const commands = contract.commands.map((command, index) => {
     const run = evidence[index]?.testRun;
     const known = command.knownVitestFailures ?? command.nodeTestBaseline?.failures;
@@ -25,10 +22,6 @@ export function shrinkProjectBaseline(
     }
     const failures = known.filter((failure) => {
       if (observed.has(testKey(failure))) return true;
-      if (retireKey !== undefined && testKey(failure) !== retireKey) {
-        retainedPassing.push({ command: index, ...failure });
-        return true;
-      }
       removed.push({ command: index, ...failure });
       return false;
     });
@@ -36,12 +29,9 @@ export function shrinkProjectBaseline(
       ? { ...command, nodeTestBaseline: { ...command.nodeTestBaseline, failures } }
       : { ...command, knownVitestFailures: failures };
   });
-  if (retireKey !== undefined && removed.length !== 1) {
-    throw new Error('The requested retirement must match exactly one known failure that passed');
-  }
   if (!removed.length) return;
   ledger.db.prepare('UPDATE projects SET contract_json=?, updated_at=? WHERE id=?')
     .run(JSON.stringify({ ...contract, commands }), Date.now(), projectId);
   ledger.appendEvent({ entityType: 'project', entityId: projectId, eventType: 'project.test_baseline_shrunk',
-    payload: { commit, removed, ...(retireOnly ? { retainedPassing } : {}) } });
+    payload: { commit, removed, reason: 'These known failures ran and passed in clean acceptance' } });
 }

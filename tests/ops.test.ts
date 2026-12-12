@@ -325,14 +325,12 @@ test('records a complete baseline on the current synced origin while leaving the
   assert.deepEqual(projectContract(ledger, 'synced')?.commands[0]?.nodeTestBaseline?.failures, failures);
   const reportPath = join(root, 'report.json');
   writeFileSync(reportPath, JSON.stringify(report));
-  const record = (title = failures[0]!.title) => cli(['pilot-record-baseline', '--project', 'synced', '--report', reportPath,
-    '--retire-file', file, '--retire-title', title], env);
-  assert.match((await record(failures[2]!.title)).stderr, /exactly one known failure that passed/);
+  const record = () => cli(['pilot-record-baseline', '--project', 'synced', '--report', reportPath], env);
   assert.equal((await record()).code, 0);
-  assert.deepEqual(projectContract(ledger, 'synced')?.commands[0]?.nodeTestBaseline?.failures, failures.slice(1));
+  assert.deepEqual(projectContract(ledger, 'synced')?.commands[0]?.nodeTestBaseline?.failures, [failures[2]]);
   const shrink = ledger.queryEvents().find(({ eventType }) => eventType === 'project.test_baseline_shrunk')?.payload;
-  assert.deepEqual(shrink, { commit: next, removed: [{ ...failures[0], command: 0 }],
-    retainedPassing: [{ ...failures[1], command: 0 }] });
+  assert.deepEqual(shrink, { commit: next, removed: failures.slice(0, 2).map((failure) => ({ ...failure, command: 0 })),
+    reason: 'These known failures ran and passed in clean acceptance' });
   assert.equal(git(mirror, 'rev-parse', 'refs/heads/dev'), initial);
   assert.equal(git(mirror, 'status', '--porcelain'), '');
   git(original, 'commit', '--allow-empty', '-m', 'integration advanced');

@@ -9,7 +9,7 @@ import type { OrcaAdapter } from '../orca/adapter.js';
 import { OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError } from '../orca/runner.js';
 import { Scheduler } from '../scheduler/scheduler.js';
 import { TaskStateMachine, type ExecutionInput } from '../state/state-machine.js';
-import type { AcceptanceContract, CommandEvidence, TestIdentity } from '../verify/contract.js';
+import type { AcceptanceContract, CommandEvidence } from '../verify/contract.js';
 import { projectContract, shrinkProjectBaseline } from '../verify/project-contract.js';
 import { passedCommand, testKey, vitestReporterArg } from '../verify/vitest-baseline.js';
 
@@ -44,8 +44,7 @@ export function initializePilotSuites(ledger: Ledger, projectId: string, request
 
 type BaselineCommand = Pick<CommandEvidence, 'file' | 'args' | 'cwd' | 'exitCode' | 'timedOut' | 'testRun'>;
 
-export async function recordPilotBaseline(ledger: Ledger, projectId: string, input: JsonValue, origin?: ProjectOrigin,
-  retireOnly?: TestIdentity) {
+export async function recordPilotBaseline(ledger: Ledger, projectId: string, input: JsonValue, origin?: ProjectOrigin) {
   const select = ledger.db.prepare('SELECT contract_json, pilot_since, repo_path, default_branch FROM projects WHERE id=?');
   const project = select.get(projectId);
   if (!project?.pilot_since || typeof project.contract_json !== 'string') throw new Error('The project has no pilot acceptance contract');
@@ -89,10 +88,10 @@ export async function recordPilotBaseline(ledger: Ledger, projectId: string, inp
         passed: Boolean(validReport && testRun.passed === true), ...(testRun?.reason ? { reason: testRun.reason } : {}) } };
     });
     const ok = commands.length === contract.commands.length && commands.every(passedCommand);
-    if (ok) shrinkProjectBaseline(ledger, projectId, report.commit, contract, commands, retireOnly);
+    if (ok) shrinkProjectBaseline(ledger, projectId, report.commit, contract, commands);
     return ledger.appendEvent({ entityType: 'project', entityId: projectId, eventType: 'pilot.baseline_checked',
       payload: { ok, commit: report.commit, ...(synced ? { sourceRef: synced.sourceRef, branch: synced.branch } : {}),
-        ...(retireOnly ? { retireOnly } : {}), commands, protectedFingerprints: report.protectedFingerprints } });
+        commands, protectedFingerprints: report.protectedFingerprints } });
   });
 }
 
