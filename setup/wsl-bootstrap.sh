@@ -250,6 +250,10 @@ if [ "$(ps -p 1 -o comm=)" = systemd ]; then
 EnvironmentFile=/etc/environment
 EnvironmentFile=-%h/.config/agent-env
 EOF
+  write_if_changed "$AH/.config/systemd/user/orca-serve.service.d/agent-kernel-windows-isolation.conf" 644 "$AGENT_USER:$AGENT_USER" <<'EOF'
+[Service]
+TemporaryFileSystem=/mnt/c:ro,nosuid,nodev,noexec
+EOF
   UNIT="$AH/.config/systemd/user/orca-serve.service"
   if ! grep -qs -- "--port ${ORCA_PORT} " "$UNIT" || ! grep -qs "$ORCA_ROOT/current/bin/orca-ide" "$UNIT"; then
     runuser -l "$AGENT_USER" -c "XDG_RUNTIME_DIR=/run/user/$AUID orca-ide serve service install --port $ORCA_PORT --bind 127.0.0.1 --pairing-address 127.0.0.1 --command $ORCA_ROOT/current/bin/orca-ide"

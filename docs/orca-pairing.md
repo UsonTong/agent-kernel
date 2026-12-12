@@ -27,6 +27,19 @@ orca-ide serve service install --port 6790 --bind 127.0.0.1 --pairing-address 12
 #   EnvironmentFile=-%h/.config/agent-env         （主人填写的 CLI 凭证）
 ```
 
+### Orca 工位的 Windows 盘隔离
+
+agent 用户服务加载 `~agent/.config/systemd/user/orca-serve.service.d/agent-kernel-windows-isolation.conf`。
+
+```ini
+[Service]
+TemporaryFileSystem=/mnt/c:ro,nosuid,nodev,noexec
+```
+
+服务和子进程看到空的只读 `/mnt/c`，WSL 主命名空间仍使用原来的 DrvFs 挂载。当前 Windows 主机没有配置 Claude Code 的 Windows 托管策略。Claude 查询这些路径时得到文件不存在的结果，可以继续加载 Linux 托管配置；此前受保护的 DrvFs 路径返回 `EACCES`，会打开 `SettingsError` 确认界面。内核通过自己的 `/var/lib/agent-kernel/origins` 元数据挂载交付 Git 分支。
+
+在现有部署应用配置时，先用内核 API 暂停 sandbox 中等待派活的任务，再以 agent 用户执行 `systemctl --user daemon-reload` 和 `systemctl --user restart orca-serve.service`。回退时将上述独立的 drop-in 文件移出 `orca-serve.service.d`，按同一顺序重载和重启。原有 `agent-kernel.conf` 独立管理凭据和环境，重载后可分别验证 Codex、Claude、Grok 和 `smoke --orca`。
+
 **为什么用 6790 端口**：Windows 端的 Orca 桌面占用了 `0.0.0.0:6768`（`Orca.exe`），WSL 的 localhost 转发（`wslrelay.exe`）也监听 `127.0.0.1:6768`。两者同时存在时，连到 127.0.0.1:6768 的请求会落到哪一边不确定。
 
 配对（在 Windows 端执行，配对码通过管道直接传递，没有落盘，也没有打印）：
