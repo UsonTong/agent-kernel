@@ -4,6 +4,7 @@ import type { Ledger } from '../ledger/ledger.js';
 import { writeTransaction } from '../ledger/transaction.js';
 import { Scheduler, TaskNotDeferrableError } from '../scheduler/scheduler.js';
 import { InvalidStateTransitionError, LeaseExpiredError, StaleFencingTokenError, TaskNotFoundError } from '../state/errors.js';
+import { TaskStateMachine } from '../state/state-machine.js';
 import { TASK_STATUSES } from '../state/status.js';
 import type { AcceptanceContract, TestIdentity } from '../verify/contract.js';
 import { isRepoPath } from '../verify/git.js';
@@ -118,8 +119,11 @@ export interface KernelApiHooks {
 }
 
 export class KernelApiService {
+  private readonly state: TaskStateMachine;
   constructor(private readonly ledger: Ledger, private readonly scheduler = new Scheduler(ledger),
-    private readonly notify: () => void = () => {}, private readonly hooks: KernelApiHooks = {}) {}
+    private readonly notify: () => void = () => {}, private readonly hooks: KernelApiHooks = {}) {
+    this.state = new TaskStateMachine(ledger);
+  }
 
   health() {
     const counts = this.ledger.db.prepare(`SELECT
@@ -214,8 +218,13 @@ export class KernelApiService {
     return result;
   }
 
-  taskAction(id: string, action: 'defer' | 'pause' | 'resume', data: Record<string, unknown> = {}) {
+  taskAction(id: string, action: 'defer' | 'pause' | 'resume' | 'cancel' | 'fail', data: Record<string, unknown> = {}) {
     const nowMs = Date.now();
+    if (action === 'cancel' || action === 'fail') {
+      const result = this.state.closeTask(id, action === 'cancel' ? 'cancelled' : 'failed', stringField(data, 'reason').trim(), nowMs);
+      this.notify();
+      return result;
+    }
     const opts = { nowMs,
       ...(data.ownerId === undefined ? {} : { ownerId: stringField(data, 'ownerId', 200) }),
       ...(data.fencingToken === undefined ? {} : { fencingToken: integer(data.fencingToken, 'fencingToken', 0) }) };

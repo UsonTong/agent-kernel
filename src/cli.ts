@@ -6,6 +6,7 @@ import { parseArgs } from 'node:util';
 import { ObservableLedger } from './api/event-hub.js';
 import { Autopilot } from './autopilot/autopilot.js';
 import { readAutopilotConfig } from './autopilot/config.js';
+import { readProjectOrigins, syncProjectBaseline } from './autopilot/origin.js';
 import { loadKernelClientConfig, runMcpStdio } from './api/mcp-stdio.js';
 import { createKernelApiServer } from './api/server.js';
 import { acceptanceContract, object, stringField } from './api/service.js';
@@ -35,6 +36,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   if (!/^\d+$/.test(env.KERNEL_PORT ?? '8787') || !Number.isInteger(port) || port < 0 || port > 65_535) throw new Error('Invalid KERNEL_PORT');
   const onError = (error: unknown): void => { process.stderr.write(`Agent kernel: ${error instanceof Error ? error.message : String(error)}\n`); };
   const config = readAutopilotConfig(env);
+  const projectOrigins = readProjectOrigins(env.KERNEL_PROJECT_ORIGINS);
   const ledger = new ObservableLedger(dbPath);
   const scheduler = new Scheduler(ledger);
   const orcaOptions = { executable: env.KERNEL_ORCA_BIN ?? (process.platform === 'win32' ? 'orca' : 'orca-ide'),
@@ -48,7 +50,8 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
     const mailboxWorktree = config.mailboxWorktree ?? (first ? `path:${first.repoPath}` : undefined);
     if (mailboxWorktree) {
       autopilot = new Autopilot(ledger, new OrcaAdapter({ ...orcaOptions, mailboxWorktree, mailboxTitle: 'kernel-autopilot-mailbox' }), {
-        projectIds: config.projectIds, intervalMs: config.intervalMs, leaseDurationMs: config.leaseDurationMs,
+        projectIds: config.projectIds, projectOrigins, intervalMs: config.intervalMs, leaseDurationMs: config.leaseDurationMs,
+        ...(env.KERNEL_MODEL_SETTINGS_PATH ? { modelSettingsPath: env.KERNEL_MODEL_SETTINGS_PATH } : {}),
         reviewTimeoutMs: config.reviewTimeoutMs, reviewerProviders: config.reviewerProviders, maxPerProvider: config.maxPerProvider,
         router: { defaultRoutes: config.defaultRoutes, fallbackProviders: config.fallbackProviders }, mailboxWorktree, onError,
       });
@@ -224,6 +227,21 @@ async function main(): Promise<void> {
     case 'smoke': await smoke(args); break;
     case 'weekly-report': weeklyReport(args); break;
     case 'provider-cooldown': providerCooldown(args); break;
+    case 'sync-baseline': {
+      const { values } = parseArgs({ args, options: { project: { type: 'string' } } });
+      if (!values.project) throw new Error('Expected sync-baseline --project <id>');
+      const origin = readProjectOrigins(process.env.KERNEL_PROJECT_ORIGINS).get(values.project);
+      if (!origin) throw new Error('The project has no configured original repository');
+      const ledger = new Ledger(required(process.env, 'KERNEL_DB_PATH'));
+      try {
+        const project = ledger.db.prepare('SELECT repo_path AS repoPath, default_branch AS branch FROM projects WHERE id = ?')
+          .get(values.project) as { repoPath: string; branch: string } | undefined;
+        if (!project) throw new Error('Project not found');
+        const baseline = await syncProjectBaseline(project.repoPath, project.branch, origin);
+        process.stdout.write(JSON.stringify(baseline) + '\n');
+      } finally { ledger.close(); }
+      break;
+    }
     case 'pilot-check':
     case 'pilot-initialize-suites':
     case 'pilot-record-baseline':
@@ -236,7 +254,7 @@ async function main(): Promise<void> {
         await runMcpStdio({ config: await loadKernelClientConfig() });
       } catch { throw new Error('MCP stdio bridge failed. Use AGENT_KERNEL_CLIENT_CONFIG or AGENT_KERNEL_URL and AGENT_KERNEL_TOKEN.'); }
       break;
-    default: throw new Error('Expected serve, smoke, weekly-report, provider-cooldown, mcp-stdio or a pilot command');
+    default: throw new Error('Expected serve, smoke, weekly-report, provider-cooldown, sync-baseline, mcp-stdio or a pilot command');
   }
 }
 

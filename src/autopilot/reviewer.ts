@@ -20,6 +20,8 @@ export interface ReviewContext {
   /** Exact Orca selector of the task worktree, id:<repo>::<path>. */
   worktreeSelector: string;
   branch: string;
+  model?: string;
+  effort?: string;
   timeoutMs: number;
   /** Interval between non-blocking mailbox peeks while waiting for the reviewer. */
   pollIntervalMs?: number;
@@ -87,6 +89,7 @@ export function createOrcaReviewer(orca: ReviewOrca, context: ReviewContext): Cr
       // One start key per reviewer: the adapter refuses a second, different start under the same key.
       taskId: `${context.taskId}#review#${request.evidence.headCommit}#${request.reviewerProvider}`, fencingToken: context.fencingToken,
       agent: request.reviewerProvider, worktree: context.worktreeSelector,
+      ...(context.model ? { model: context.model, ...(context.effort ? { effort: context.effort } : {}) } : {}),
       taskTitle: `Review ${context.taskId}`, spec: reviewBrief(context, request),
     });
     context.onDispatched?.(worker);

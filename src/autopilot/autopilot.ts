@@ -7,7 +7,7 @@ import { OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError } from '../orca/ru
 import type { OrcaWorkerHandle, WorkerStartRequest } from '../orca/start.js';
 import { ProviderBudget, providerCooldownUntil, recordProviderCooldown, type BudgetOptions } from '../routing/budget.js';
 import { classifyFailure, type FailureClassification } from '../routing/failures.js';
-import { chooseRoute, type RouteChoice, type RouterOptions } from '../routing/router.js';
+import { chooseRoute, type Route, type RouteChoice, type RouterOptions } from '../routing/router.js';
 import { Scheduler, type DispatchPlan } from '../scheduler/scheduler.js';
 import { TaskStateMachine, type DecisionCardInput, type ExecutionInput, type LeaseWriteOptions } from '../state/state-machine.js';
 import type { AcceptanceContract, CrossModelReviewer, VerificationEvidence, VerificationResult } from '../verify/contract.js';
@@ -15,6 +15,8 @@ import { decideRework } from '../verify/contract.js';
 import { projectContract } from '../verify/project-contract.js';
 import { verifyCommit } from '../verify/runner.js';
 import { buildReworkMessage, buildWorkerBrief } from './brief.js';
+import { projectModels, readModelSettings } from './model-settings.js';
+import { BranchDeliveryError, deliverVerifiedBranch, syncProjectBaseline, type ProjectOrigin } from './origin.js';
 import { createOrcaReviewer, type ReviewContext } from './reviewer.js';
 import { parseTaskSpec, type TaskSpec } from './spec.js';
 
@@ -33,6 +35,8 @@ export interface AutopilotOrca {
 export interface AutopilotOptions {
   /** Only these projects are dispatched automatically. */
   projectIds: readonly string[];
+  projectOrigins?: ReadonlyMap<string, ProjectOrigin>;
+  modelSettingsPath?: string;
   ownerId?: string;
   intervalMs?: number;
   leaseDurationMs?: number;
@@ -77,11 +81,12 @@ type ExecutionRow = {
 
 type ExecutionSummary = { branch: string; worktreeSelector: string; baseBranch: string; effort: string | null; attempt: number };
 
-const kinds = ['worker_question', 'worker_escalation', 'verification_failed', 'circuit_tripped', 'dispatch_failed'];
+const kinds = ['worker_question', 'worker_escalation', 'verification_failed', 'circuit_tripped', 'dispatch_failed', 'delivery_failed'];
 export const OPTION_REREVIEW = '重跑审查';
 export const OPTION_REWORK = '再派一轮返工';
 export const OPTION_FAIL = '结案为失败';
-const escalationKinds = new Set(['verification_failed', 'circuit_tripped', 'dispatch_failed']);
+const OPTION_REDELIVER = '重试交付';
+const escalationKinds = new Set(['verification_failed', 'circuit_tripped', 'dispatch_failed', 'delivery_failed']);
 
 function message(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).slice(0, 2000);
@@ -276,7 +281,27 @@ export class Autopilot {
       this.noteBlocked(taskId, 'project_contract_missing', { projectId });
       return undefined;
     }
-    const decision = chooseRoute(spec, routes, { ...this.options.router, availability: (provider) => this.availability(provider) });
+    const availability = (provider: string) => this.availability(provider);
+    let decision;
+    if (this.options.modelSettingsPath) {
+      try {
+        const models = projectModels(readModelSettings(this.options.modelSettingsPath), projectId);
+        const preferred = spec.kind === 'frontend' ? models.frontend : models.backend;
+        const selected = spec.provider === undefined ? preferred : [preferred, models.backend, models.frontend]
+          .find((route) => providerName(route.provider) === providerName(spec.provider!)) ?? preferred;
+        if (spec.provider && !spec.model && providerName(spec.provider) !== providerName(selected.provider)) {
+          this.noteBlocked(taskId, 'model_settings_provider_unmapped', { provider: spec.provider });
+          return undefined;
+        }
+        decision = chooseRoute(spec, null, { defaultRoutes: { [spec.kind]: selected }, availability });
+        if (decision.route?.source === 'default') decision.route.source = 'model_settings';
+      } catch (error) {
+        this.noteBlocked(taskId, 'model_settings_unavailable', { error: message(error) });
+        return undefined;
+      }
+    } else {
+      decision = chooseRoute(spec, routes, { ...this.options.router, availability });
+    }
     if (!decision.route) {
       this.noteBlocked(taskId, 'no_available_provider', { blocked: decision.blocked });
       return undefined;
@@ -405,12 +430,34 @@ export class Autopilot {
     const previous = this.previousDispatch(task.taskId);
     const attempt = (previous?.attempt ?? 0) + 1;
     const name = `ak-${slug(task.taskId)}-${plan.task.fencingToken}`;
-    const baseBranch = previous?.branch ?? task.defaultBranch;
+    let baseBranch = previous?.branch ?? task.defaultBranch;
     const startedAt = this.clock();
     const execution: ExecutionInput = { id: `${task.taskId}/${plan.task.fencingToken}`, provider: plan.provider, model: plan.model ?? null,
       status: 'starting', startedAt, summary: { route: route.source, ...(route.fallbackFrom ? { fallbackFrom: route.fallbackFrom } : {}) } };
+    const origin = this.options.projectOrigins?.get(task.projectId);
+    let baseline: Awaited<ReturnType<typeof syncProjectBaseline>> | undefined;
+    if (origin) {
+      try {
+        const synced = await syncProjectBaseline(task.repoPath, task.defaultBranch, origin, this.options.tempRoot);
+        baseline = synced;
+        if (previous) {
+          const containsBaseline = await withKernelGit(this.options.tempRoot, (git) =>
+            git.isAncestor(task.repoPath, synced.commit, `refs/heads/${previous.branch}`));
+          if (!containsBaseline) throw new Error(`Prior attempt ${previous.branch} does not contain integration commit ${baseline.commit}`);
+        } else {
+          baseBranch = baseline.branch;
+        }
+      } catch (error) {
+        const payload = { repoPath: origin.repoPath, integrationBranch: task.defaultBranch, error: message(error), baseline: baseline ?? null };
+        this.state.escalateTask(task.taskId, this.card(task, 'dispatch_failed', `基线同步受阻：${task.title}`,
+          `${origin.repoPath}: ${message(error)}`, '处理基线后重试派活，还是结案为失败？', payload),
+        this.credentials(task), { ...execution, status: 'failed', failureClass: 'baseline_sync_failed', finishedAt: this.clock() },
+        { type: 'task.baseline_sync_failed', payload });
+        return;
+      }
+    }
     try {
-      const baseCommit = previous?.baseCommit ?? await withKernelGit(this.options.tempRoot, (git) =>
+      const baseCommit = baseline?.commit ?? previous?.baseCommit ?? await withKernelGit(this.options.tempRoot, (git) =>
         git.commitOid(task.repoPath, `refs/heads/${task.defaultBranch}`));
       execution.baseCommit = baseCommit;
       this.state.recordExecution(task.taskId, execution, { ...credentials, nowMs: this.clock() });
@@ -439,7 +486,7 @@ export class Autopilot {
         this.ledger.appendEvent({ ts: nowMs, entityType: 'task', entityId: task.taskId, taskId: task.taskId, fencingToken: running.fencingToken,
           eventType: 'task.dispatched', payload: { dispatchId: worker.dispatchId, runId: worker.runId ?? null, provider: plan.provider,
             model: plan.model ?? null, effort: plan.effort ?? null, routeSource: route.source, fallbackFrom: route.fallbackFrom ?? null,
-            kind: spec.kind, branch, worktreePath, baseBranch, baseCommit, attempt } });
+            kind: spec.kind, branch, worktreePath, baseBranch, baseCommit, attempt, ...(baseline ? { baseline } : {}) } });
       });
     } catch (error) {
       await this.startFailed(task, plan, execution, error);
@@ -479,7 +526,7 @@ export class Autopilot {
   }
 
   /** Reruns acceptance, including review, on the recorded branch without counting a rework round. */
-  private rereview(taskId: string, decisionId: string, now: number): boolean {
+  private rereview(taskId: string, decisionId: string, now: number, deliveryOnly = false): boolean {
     const previous = this.ledger.db.prepare(`SELECT id AS executionId, task_id AS taskId, fencing_token AS executionToken, provider, model,
       dispatch_id AS dispatchId, orca_run_id AS runId, worktree_path AS worktreePath, base_commit AS baseCommit, status AS executionStatus,
       started_at AS startedAt, summary_json AS summaryJson, wip_commit AS wipCommit FROM executions WHERE task_id = ? AND worktree_path IS NOT NULL
@@ -487,18 +534,64 @@ export class Autopilot {
       .get(taskId) as unknown as (ExecutionRow & { wipCommit: string | null }) | undefined;
     if (!previous) return false;
     const summary = JSON.parse(previous.summaryJson!) as Record<string, JsonValue>;
+    const verified = deliveryOnly ? this.verifiedEvidence(taskId, previous.executionToken) : undefined;
+    if (deliveryOnly && verified?.headCommit !== previous.wipCommit) return false;
     writeTransaction(this.ledger.db, () => {
       const reopened = this.state.reopenForReverification(taskId, this.ownerId, this.leaseDurationMs, now,
         { decisionId, branch: summary.branch ?? null, previousExecution: previous.executionId, wipCommit: previous.wipCommit ?? null });
+      const credentials = { ownerId: this.ownerId, fencingToken: reopened.fencingToken, nowMs: now };
       // The author worker was released when the card opened, so this execution has no dispatch of its own.
       this.state.recordExecution(taskId, { id: `${taskId}/${reopened.fencingToken}`, provider: previous.provider, model: previous.model,
         worktreePath: previous.worktreePath, baseCommit: previous.baseCommit, status: 'reverifying', startedAt: now,
-        summary: { ...summary, reverifyOf: previous.executionId } }, { ownerId: this.ownerId, fencingToken: reopened.fencingToken, nowMs: now });
+        summary: { ...summary, reverifyOf: previous.executionId } }, credentials);
+      if (verified) this.state.recordVerdict(taskId, 'verified', verified as unknown as JsonValue, credentials);
       this.ledger.appendEvent({ ts: now, entityType: 'decision', entityId: decisionId, taskId, fencingToken: reopened.fencingToken,
-        eventType: 'decision.applied', payload: { action: 'rereview', previousExecution: previous.executionId } });
+        eventType: 'decision.applied', payload: { action: deliveryOnly ? 'redeliver' : 'rereview', previousExecution: previous.executionId } });
     });
     this.track(taskId, () => this.verify(taskId));
     return true;
+  }
+
+  private verifiedEvidence(taskId: string, fencingToken: number): (VerificationEvidence & {
+    branch: string; dispatchId: string | null;
+  }) | undefined {
+    const row = this.ledger.db.prepare(`SELECT payload_json AS payload FROM events
+      WHERE task_id = ? AND fencing_token = ? AND event_type = 'task.verdict_recorded' ORDER BY seq DESC LIMIT 1`)
+      .get(taskId, fencingToken);
+    if (!row) return undefined;
+    const { verdict, evidence } = JSON.parse(String(row.payload));
+    return verdict === 'verified' ? evidence : undefined;
+  }
+
+  private async finishVerified(task: TaskRow, execution: ExecutionRow, evidence: VerificationEvidence & {
+    branch: string; dispatchId: string | null;
+  }): Promise<void> {
+    const { branch, headCommit, baseCommit, dispatchId } = evidence;
+    const executionResult = this.executionInput(execution, { status: 'completed', finishedAt: this.clock(), wipCommit: headCommit });
+    const summary = {
+      branch, commit: headCommit, baseCommit, worktreePath: execution.worktreePath, dispatchId,
+      provider: execution.provider, reviewer: evidence.review.reviewerProvider, verdict: 'verified', merged: false,
+      checks: evidence.checks.map(({ id, status }) => ({ id, status })),
+      review: evidence.review.summary?.slice(0, 2000) ?? null, reworkCount: task.reworkCount,
+    };
+    const origin = this.options.projectOrigins?.get(task.projectId);
+    try {
+      if (origin) {
+        await deliverVerifiedBranch(origin, task.repoPath, task.taskId, headCommit, (publish) =>
+          this.state.completeVerifiedTask(task.taskId, executionResult, summary, this.credentials(task), () => ({ ...publish() })),
+        this.options.tempRoot);
+      } else {
+        this.state.completeVerifiedTask(task.taskId, executionResult, summary, this.credentials(task));
+      }
+    } catch (error) {
+      if (!(error instanceof BranchDeliveryError)) throw error;
+      const payload = { ...error.delivery, error: message(error) };
+      this.state.escalateTask(task.taskId, this.card(task, 'delivery_failed', `验收通过，交付失败：${task.title}`,
+        `${payload.repoPath} 的 ${payload.branch}，提交 ${payload.commit}。\n\n${payload.error}`,
+        '处理原仓库访问或分支冲突后，重试交付同一提交，或结案为失败。', payload, [OPTION_REDELIVER, OPTION_FAIL]),
+      this.credentials(task), { ...executionResult, failureClass: 'delivery_failed' }, { type: 'task.delivery_failed', payload });
+    }
+    if (execution.dispatchId) await this.orca.releaseWorker(execution.dispatchId).catch(() => undefined);
   }
 
   private automaticRetries(taskId: string): number {
@@ -641,22 +734,25 @@ export class Autopilot {
       execution.provider, effective, credentials, execution.dispatchId, text);
   }
 
-  private reviewerCandidates(author: string): string[] {
+  private reviewerCandidates(task: TaskRow, author: string): Route[] {
     const authorName = providerName(author);
-    return (this.options.reviewerProviders ?? ['claude', 'codex']).filter((provider) =>
-      providerName(provider) !== authorName && this.availability(provider).allowed);
+    const legacy = (this.options.reviewerProviders ?? ['claude', 'codex']).map((provider) => ({ provider }));
+    const candidates = this.options.modelSettingsPath
+      ? projectModels(readModelSettings(this.options.modelSettingsPath), task.projectId).council : legacy;
+    return candidates.filter(({ provider }) => providerName(provider) !== authorName && this.availability(provider).allowed);
   }
 
   /** Tries reviewer candidates in order; one stuck at an interactive prompt is stopped, cooled down and skipped. */
-  private reviewerChain(task: TaskRow, candidates: readonly string[], base: Omit<ReviewContext, 'onDispatched'>, headCommit: string,
+  private reviewerChain(task: TaskRow, candidates: readonly Route[], base: Omit<ReviewContext, 'onDispatched'>, headCommit: string,
     used: { provider: string }): CrossModelReviewer {
     const make = this.options.reviewerFactory ?? ((ctx: ReviewContext) => createOrcaReviewer(this.orca, ctx));
     return async (request) => {
       const blocked: string[] = [];
-      for (const candidate of candidates) {
-        const reviewer = make({ ...base, onDispatched: (worker) => this.ledger.appendEvent({ ts: this.clock(), entityType: 'task',
+      for (const { provider: candidate, model, effort } of candidates) {
+        const reviewer = make({ ...base, ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+          onDispatched: (worker) => this.ledger.appendEvent({ ts: this.clock(), entityType: 'task',
           entityId: task.taskId, taskId: task.taskId, fencingToken: task.fencingToken, eventType: 'verify.review_dispatched',
-          payload: { reviewer: candidate, dispatchId: worker.dispatchId, runId: worker.runId ?? null, headCommit } }) });
+          payload: { reviewer: candidate, model: model ?? null, effort: effort ?? null, dispatchId: worker.dispatchId, runId: worker.runId ?? null, headCommit } }) });
         try {
           const result = await reviewer({ ...request, reviewerProvider: candidate });
           used.provider = candidate;
@@ -688,6 +784,11 @@ export class Autopilot {
     if (task.status !== 'verifying' || task.leaseOwner !== this.ownerId || !execution?.worktreePath || !execution.baseCommit) return;
     const summary = JSON.parse(execution.summaryJson ?? '{}') as Partial<ExecutionSummary>;
     const branch = summary.branch ?? '';
+    const saved = this.verifiedEvidence(taskId, task.fencingToken);
+    if (saved?.branch === branch && saved.baseCommit === execution.baseCommit) {
+      await this.finishVerified(task, execution, saved);
+      return;
+    }
     const contract: AcceptanceContract = projectContract(this.ledger, task.projectId) ?? { commands: [] };
     const spec = parseTaskSpec(JSON.parse(task.specJson) as JsonValue, task.title);
     const worktreePath = execution.worktreePath;
@@ -696,8 +797,11 @@ export class Autopilot {
     const headCommit = branch ? await readHead().catch(() => null) : null;
     this.ledger.appendEvent({ ts: this.clock(), entityType: 'task', entityId: taskId, taskId, fencingToken: task.fencingToken,
       eventType: 'task.verification_started', payload: { branch, headCommit, baseCommit, dispatchId: execution.dispatchId } });
-    const candidates = this.reviewerCandidates(execution.provider);
-    const used = { provider: candidates[0] ?? '' };
+    let candidates: Route[] = [];
+    let reviewerError: string | undefined;
+    try { candidates = this.reviewerCandidates(task, execution.provider); }
+    catch (error) { reviewerError = message(error); }
+    const used = { provider: candidates[0]?.provider ?? '' };
     const reviewerProvider = used.provider;
     let result: VerificationResult;
     if (!headCommit) {
@@ -712,16 +816,16 @@ export class Autopilot {
         authorProvider: execution.provider, reviewerProvider, ...(reviewer ? { reviewer } : {}),
         ...(this.options.tempRoot ? { tempRoot: this.options.tempRoot } : {}) });
       result.evidence.review.reviewerProvider = used.provider;
+      if (reviewerError) result.evidence.review.summary = `Model settings could not be read: ${reviewerError}`;
     }
     const after = headCommit ? await readHead().catch(() => null) : null;
     if (after !== headCommit && result.verdict === 'verified') {
       result = { verdict: 'unverified', evidence: { ...result.evidence, checks: result.evidence.checks.map((check) => check.id === 'cross_model_review'
         ? { ...check, status: 'unverified', detail: `The task branch moved to ${after ?? 'an unreadable ref'} during review` } : check) } };
     }
-    const evidence = { ...result.evidence, branch, dispatchId: execution.dispatchId } as unknown as JsonValue;
+    const evidence = { ...result.evidence, branch, dispatchId: execution.dispatchId };
     const current = this.task(taskId);
-    const credentials = this.credentials(current);
-    this.state.recordVerdict(taskId, result.verdict, evidence, credentials);
+    this.state.recordVerdict(taskId, result.verdict, evidence as unknown as JsonValue, this.credentials(task));
     const sensitive = result.evidence.checks.some((check) => check.id === 'sensitive_paths' && check.status === 'failed');
     // Without a reviewer the worker cannot fix anything, so the owner decides instead of spending rework rounds.
     const noReviewer = result.verdict === 'unverified'
@@ -729,12 +833,7 @@ export class Autopilot {
     const decision = sensitive || noReviewer ? 'escalate_needs_decision' : decideRework(result.verdict, current.reworkCount, current.maxRework);
     const checks = result.evidence.checks.map(({ id, status }) => ({ id, status }));
     if (decision === 'accepted') {
-      this.state.completeVerifiedTask(taskId, this.executionInput(execution, { status: 'completed', finishedAt: this.clock(), wipCommit: headCommit }), {
-        branch, commit: headCommit, baseCommit: result.evidence.baseCommit, worktreePath, dispatchId: execution.dispatchId,
-        provider: execution.provider, reviewer: used.provider, verdict: result.verdict, checks,
-        review: result.evidence.review.summary?.slice(0, 2000) ?? null, reworkCount: current.reworkCount, merged: false,
-      }, credentials);
-      if (execution.dispatchId) await this.orca.releaseWorker(execution.dispatchId).catch(() => undefined);
+      await this.finishVerified(current, execution, evidence);
       return;
     }
     const reasons = verdictReasons(result.evidence);
@@ -786,12 +885,18 @@ export class Autopilot {
         if (task.status !== 'needs_decision') { record({ action: 'skipped', reason: `task_${task.status}` }); continue; }
         const options = JSON.parse(card.options) as string[];
         const answer = card.answer.trim();
+        if (card.kind === 'delivery_failed' && answer !== OPTION_FAIL) {
+          if (answer === OPTION_REDELIVER && this.rereview(card.taskId, card.id, now, true)) applied.push(card.id);
+          else record({ action: 'skipped', reason: 'delivery_decision_unrecognized' });
+          continue;
+        }
         if (answer === OPTION_REREVIEW || /重跑审查|re-?run (?:the )?review|rereview/i.test(answer)) {
           if (this.rereview(card.taskId, card.id, now)) { applied.push(card.id); continue; }
         }
         const fail = answer === OPTION_FAIL || /失败|放弃|fail|abandon|cancel/i.test(answer);
         writeTransaction(this.ledger.db, () => {
-          this.state.transitionTask(card.taskId, fail ? 'failed' : 'rework_queued', { nowMs: now });
+          if (fail) this.state.closeTask(card.taskId, 'failed', answer.slice(0, 4000), now);
+          else this.state.transitionTask(card.taskId, 'rework_queued', { nowMs: now });
           record(fail ? { action: 'failed' } : { action: 'rework', guidance: options.includes(answer) ? null : answer.slice(0, 4000) });
         });
         applied.push(card.id);

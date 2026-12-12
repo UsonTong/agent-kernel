@@ -7,7 +7,7 @@ export interface Route {
   effort?: string;
 }
 
-export type RouteSource = 'spec' | 'project' | 'default';
+export type RouteSource = 'spec' | 'project' | 'default' | 'model_settings';
 
 export interface RouteChoice extends Route {
   source: RouteSource;

@@ -37,6 +37,10 @@ worker 收到的说明由 title、spec 和项目契约拼成：目标、验收�
 
 ### 路由规则
 
+生产内核设置了 `KERNEL_MODEL_SETTINGS_PATH` 时，每次派活和审查都读取插件「模型设置」的最新副本。后端、测试和研究使用 `roles.backend`，前端使用 `roles.frontend`。按项目 ID 查找 `projectOverrides`，覆盖相应角色。任务 spec 的显式字段优先。显式选择配置之外的 agent 时需同时指定 model。跨模型审查按 `roles.council`（或项目覆写的 council）顺序选用与作者不同且可用的 agent 和 model/effort。模型配置缺失或无效时暂停对应派活，并记录 `autopilot.dispatch_blocked`。
+
+以下路由规则适用于未接入模型设置的本地实例。
+
 1. 基础路由：项目 `routes[kind]`；没有时 `test`/`research`/`frontend` 退到项目 `routes.backend`；项目没有路由时用默认路由 `backend→codex`、`test→codex`、`frontend→claude`、`research→claude`（`KERNEL_AUTOPILOT_DEFAULT_ROUTES` 可改，JSON，如 `{"research":{"provider":"antigravity"}}`）。项目路由可登记 `research` 键。
 2. spec 显式覆写优先：给了 `provider` 时只沿用同一家的 model/effort；只给 `model`/`effort` 时套在基础路由的 provider 上。Orca 要求 `--effort` 必须配 `--model`，没有 model 时不传 effort。
 3. 派活前查额度：provider 处于冷却（账本 `routing.cooldown_set`）就不派。配置了预算（`ProviderBudget`）时同时查日/周预算。被挡时按 `KERNEL_AUTOPILOT_FALLBACK_PROVIDERS`（默认 `codex,claude`）换家，换家时不带原 model/effort，事件记 `fallbackFrom`；spec 显式指定 provider 的任务不换家，等冷却结束。
@@ -50,7 +54,7 @@ worker 收到的说明由 title、spec 和项目契约拼成：目标、验收�
 
 worker_done 后在任务分支的最新提交上跑 `verifyCommit` 全套：有新提交、敏感路径（`.claude/`、`.vscode/`、`.mcp.json`，含历史提交）、受保护文件 SHA-256 指纹、源码与测试不得同改、源码里不得特判测试、在干净导出上重跑契约验收命令（已知失败只能在基线内）、另一家模型只读审查。审查员按 `KERNEL_AUTOPILOT_REVIEWERS`（默认 `claude,codex`）选第一个与作者不同且不在冷却中的 provider，经 Orca 在同一个任务工作区里起一个只读 worker，正文首行必须是 `REVIEW_DECISION=APPROVE` 或 `REVIEW_DECISION=REJECT`；审查期间任务分支被改动则判未验证。结论（verified / falsified / unverified）和证据写进 `tasks.verdict_evidence_json` 和 `task.verdict_recorded`。
 
-- 通过 → verifying→done，写 `task.completed`（分支、提交号、基线提交、工作区、dispatch、审查员、各项检查结果、`merged:false`），释放 worker。分支和工作区保留给主人审阅，合并另行决定。
+- 通过 → 已接入原仓库的项目先交付验证通过的提交，再转 done 并写 `task.completed`。事件保留任务分支、提交、基线、审查和检查信息，并在 `delivery` 里提供原仓库 `repoPath`、交付分支 `branch` 和完整 `commit`。交付失败进 needs_decision，并写 `task.delivery_failed`、开 `delivery_failed` 卡。主人可重试同一提交的交付，或结案为失败。
 - 不通过且未到 `maxRework` → 把具体原因（失败检查、路径、命令输出尾部、审查意见）发回**同一个** worker（`orchestration send --to dispatch:<id> --type handoff`），任务回到 running，`rework_count+1`，写 `task.rework_requested`。
 - 超过上限、提交改了敏感配置（直接拒收，不返工），或因为没有可用的跨模型审查员而未验证（worker 改不了，不占返工轮次）→ 任务转 needs_decision，开 `verification_failed` 决策卡，停掉并释放 worker。
 
@@ -69,6 +73,30 @@ worker_done 后在任务分支的最新提交上跑 `verifyCommit` 全套：有�
 | `KERNEL_AUTOPILOT_DEFAULT_ROUTES` | 见上 | 项目没有路由时的默认路由。 |
 | `KERNEL_AUTOPILOT_MAX_PER_PROVIDER` | `2` | 每家同时运行的写代码 worker 上限（1 或 2）。 |
 | `KERNEL_ORCA_MAILBOX_WORKTREE` | 第一个启用项目的 `path:<repo_path>` | 内核 mailbox 终端所在的 Orca 工作区。 |
+| `KERNEL_PROJECT_ORIGINS` | 空 | 运维登记的原仓库 JSON 映射，按项目 ID 配置。 |
+| `KERNEL_MODEL_SETTINGS_PATH` | 未设置 | WSL 内核账号可读的插件模型设置 JSON 路径。 |
+
+### Windows 原仓库与试点开关
+
+Halo 和 AIGC 沿用账本登记的验收契约。生产 `KERNEL_AUTOPILOT_PROJECTS=proj-e2e-sandbox`，两个试点均关闭。正式启用某个试点时，先查该项目的 queued 和 rework_queued 队列、运行一次 `sync-baseline --project <项目 ID>`，再把获准的项目 ID 加到 `/srv/kernel/env` 的 `KERNEL_AUTOPILOT_PROJECTS` 并重启 `agent-kernel.service`。例如同时启用两个项目时为 `proj-e2e-sandbox,halo-sfc,aigc-canvas-studio`。
+
+`KERNEL_PROJECT_ORIGINS` 在服务环境中使用以下单行 JSON，整个值用单引号包住。
+
+```json
+{"halo-sfc":{"repoPath":"C:/Users/SC990785/orca/halo-sfc","gitDir":"/var/lib/agent-kernel/origins/halo-sfc"},"aigc-canvas-studio":{"repoPath":"C:/Users/SC990785/orca/aigc-canvas-studio","gitDir":"/var/lib/agent-kernel/origins/aigc-canvas-studio","fallbackRef":"refs/remotes/origin/dev"}}
+```
+
+1. Windows 使用普通 Git 检出。WSL root 创建 `/var/lib/agent-kernel/origins`（`root:kernel`、0750），通过 `agent-kernel-project-origins.service` 将每个 Windows 仓库的 `.git` 单独挂进去，例如 `mount -t drvfs C:/Users/SC990785/orca/halo-sfc/.git /var/lib/agent-kernel/origins/halo-sfc -o uid=1001,gid=1001,umask=077`。UID/GID 对应 WSL 的 kernel 账号。依赖顺序使挂载先于内核服务。Windows 账号须能访问对应 Git 目录，worker 的 agent 账号仍读不到挂载和 Windows 盘。给 WSL 镜像各自的 `.git` 配置 kernel/agent 的读写和目录默认 ACL，并设 `core.sharedRepository=0664`，用于同步对象和 Orca 工作区。
+2. 派活前读取 Windows 原仓库中登记的集成引用，Halo 为 `refs/heads/main`，AIGC 优先 `refs/heads/dev`，它缺失时读取原仓库已有的 `refs/remotes/origin/dev`。读取和传输走本机 Git。WSL 镜像创建按提交固定的 `kernel-baseline/<提交号>` 分支，Orca 从该分支切出任务工位。已有返工分支须包含该基线才能继续派活，基线读取失败或返工分支落后会开卡并记录 `task.baseline_sync_failed`。以 kernel 账号和服务环境运行 `node /srv/kernel/app/dist/src/cli.js sync-baseline --project halo-sfc` 可单独同步并输出来源引用、镜像分支和提交。
+3. 交付从 Windows Git 目录一侧抓取验收过的完整提交号，只导入 Git 对象，再以仅创建方式写 `refs/heads/kernel/<任务ID>`。同名同提交可重试，同名不同提交触发交付失败。工作树、索引和已有引用保持原样。主人在 Windows 原仓库里就能查看该本地分支。
+
+### 模型设置热更新
+
+生产用 root 的 systemd 定时器每 5 秒运行 `setup/wsl-sync-model-settings.sh`，将 `/mnt/c/Users/SC990785/.orca/bots/bot-3/model-config.json` 原子复制到 `/var/lib/agent-kernel/model-settings/model-config.json`（文件 `root:kernel`、0440，目录 0750）。服务的 `KERNEL_MODEL_SETTINGS_PATH` 指向副本。原文件由插件页面维护，内核在下次派活或审查时读取新选择，运行中的 worker 沿用已有选择。
+
+### 取消与失败结案
+
+通过 `POST /api/tasks/<id>/cancel`、`POST /api/tasks/<id>/fail`，或 MCP `cancel_task`、`fail_task`，可将 queued、paused 和 needs_decision 任务结案。REST 正文为 `{"reason":"原因"}`，MCP 参数为 `taskId` 和 `reason`。账本写 `task.cancelled` 或 `task.failed`，包含原状态、目标状态和原因，并关闭仍打开的决策卡。
 
 ### Orca 接入要点
 

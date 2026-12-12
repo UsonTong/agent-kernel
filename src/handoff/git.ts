@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -17,15 +17,22 @@ export class KernelGit {
     this.hooksDir = join(directory, 'empty-hooks');
   }
 
-  async run(worktree: string, args: readonly string[]): Promise<string> {
-    if ((await readdir(this.hooksDir)).length) throw new Error('Kernel Git hook directory is no longer empty');
+  private invocation(worktree: string, args: readonly string[], localOnly: boolean) {
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^git_/i.test(name)));
     env.GIT_TERMINAL_PROMPT = '0';
     env.GIT_NO_REPLACE_OBJECTS = '1';
+    if (localOnly) env.GIT_ALLOW_PROTOCOL = 'file';
+    const argv = ['-c', `core.hooksPath=${this.hooksDir}`, '-c', 'core.fsmonitor=false',
+      '-c', 'commit.gpgsign=false', '-c', 'merge.gpgsign=false', '-c', 'rerere.enabled=false',
+      '-c', 'user.name=agent-kernel', '-c', 'user.email=kernel@local', '-C', worktree, ...args];
+    return { env, argv };
+  }
+
+  async run(worktree: string, args: readonly string[], localOnly = false): Promise<string> {
+    if ((await readdir(this.hooksDir)).length) throw new Error('Kernel Git hook directory is no longer empty');
+    const { env, argv } = this.invocation(worktree, args, localOnly);
     return new Promise((finish, fail) => {
-      execFile('git', ['-c', `core.hooksPath=${this.hooksDir}`, '-c', 'core.fsmonitor=false',
-        '-c', 'commit.gpgsign=false', '-c', 'merge.gpgsign=false', '-c', 'rerere.enabled=false',
-        '-c', 'user.name=agent-kernel', '-c', 'user.email=kernel@local', '-C', worktree, ...args], {
+      execFile('git', argv, {
         env, timeout: 60_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true,
       }, (error, stdout, stderr) => {
         if (error) fail(new KernelGitError(args[0] ?? 'command', typeof error.code === 'number' ? error.code : null,
@@ -33,6 +40,13 @@ export class KernelGit {
         else finish(stdout);
       });
     });
+  }
+
+  runLocalSync(directory: string, args: readonly string[]): string {
+    const { env, argv } = this.invocation(directory, args, true);
+    const result = spawnSync('git', argv, { env, encoding: 'utf8', timeout: 5000, windowsHide: true });
+    if (result.status !== 0) throw new KernelGitError(args[0]!, result.status, result.stderr?.trimEnd() ?? '', result.error);
+    return result.stdout;
   }
 
   async commitOid(worktree: string, revision: string): Promise<string> {

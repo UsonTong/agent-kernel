@@ -147,8 +147,8 @@ export function createKernelApiServer(options: KernelApiOptions) {
     if (method === 'POST') {
       if (path === '/api/projects') { json(response, 201, service.registerProject(object(await readBody(request)))); return; }
       if (path === '/api/tasks') { json(response, 201, service.enqueueTask(object(await readBody(request)))); return; }
-      const action = /^\/api\/tasks\/([^/]+)\/(defer|pause|resume)$/.exec(path);
-      if (action) { json(response, 200, service.taskAction(idFromPath(action[1]!), action[2] as 'defer' | 'pause' | 'resume',
+      const action = /^\/api\/tasks\/([^/]+)\/(defer|pause|resume|cancel|fail)$/.exec(path);
+      if (action) { json(response, 200, service.taskAction(idFromPath(action[1]!), action[2] as 'defer' | 'pause' | 'resume' | 'cancel' | 'fail',
         object((await readBody(request)) ?? {}))); return; }
       const decision = /^\/api\/decisions\/([^/]+)\/answer$/.exec(path);
       if (decision) { json(response, 200, service.answerDecision(idFromPath(decision[1]!), object(await readBody(request)))); return; }

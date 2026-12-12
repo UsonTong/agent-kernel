@@ -159,6 +159,27 @@ export class TaskStateMachine {
     });
   }
 
+  closeTask(taskId: string, status: 'cancelled' | 'failed', reason: string, nowMs = Date.now()): TaskLeaseState {
+    if (!reason.trim() || reason.length > 4000 || reason.includes('\0')) throw new TypeError('Invalid reason');
+    return writeTransaction(this.ledger.db, () => {
+      const task = this.getTask(taskId);
+      if (task.status === status) {
+        const previous = this.ledger.db.prepare(`SELECT json_extract(payload_json, '$.reason') AS reason FROM events
+          WHERE task_id = ? AND event_type = ? ORDER BY seq DESC LIMIT 1`).get(taskId, `task.${status}`);
+        if (previous?.reason === reason) return task;
+      }
+      if (task.status !== 'queued' && task.status !== 'paused' && task.status !== 'needs_decision') {
+        throw new InvalidStateTransitionError(taskId, task.status, status);
+      }
+      const updated = this.setTaskState(taskId, status, null, null, true, timestamp(nowMs));
+      this.supersedeDecisions(taskId, updated.fencingToken, nowMs, `task_${status}`);
+      const payload = { fromStatus: task.status, toStatus: status, reason, previousFencingToken: task.fencingToken };
+      this.appendTaskEvent(updated, 'task.transitioned', payload);
+      this.appendTaskEvent(updated, `task.${status}`, payload);
+      return updated;
+    });
+  }
+
   reclaimExpiredLeases(nowMs: number): TaskLeaseState[] {
     return writeTransaction(this.ledger.db, () => {
       timestamp(nowMs);
@@ -323,7 +344,8 @@ export class TaskStateMachine {
   }
 
   /** Moves a leased task to needs_decision and opens the card that explains why. */
-  escalateTask(taskId: string, card: DecisionCardInput, opts: LeaseWriteOptions, execution?: ExecutionInput): TaskLeaseState {
+  escalateTask(taskId: string, card: DecisionCardInput, opts: LeaseWriteOptions, execution?: ExecutionInput,
+    event?: { type: string; payload: JsonValue }): TaskLeaseState {
     return writeTransaction(this.ledger.db, () => {
       const nowMs = timestamp(opts.nowMs);
       const task = this.getTask(taskId);
@@ -336,6 +358,7 @@ export class TaskStateMachine {
       const updated = this.setTaskState(taskId, 'needs_decision', null, null, true, nowMs);
       this.appendTaskEvent(updated, 'task.transitioned', { fromStatus: task.status, toStatus: 'needs_decision',
         previousFencingToken: task.fencingToken, reason: card.kind, decisionId: card.id });
+      if (event) this.appendTaskEvent(updated, event.type, event.payload);
       this.insertDecisionCard(taskId, card, nowMs, updated.fencingToken);
       return updated;
     });
@@ -353,7 +376,8 @@ export class TaskStateMachine {
   }
 
   /** Settles a verified delivery without merging it. The branch stays for the owner to review. */
-  completeVerifiedTask(taskId: string, execution: ExecutionInput, summary: JsonValue, opts: LeaseWriteOptions): TaskLeaseState {
+  completeVerifiedTask(taskId: string, execution: ExecutionInput, summary: { [key: string]: JsonValue }, opts: LeaseWriteOptions,
+    publish?: () => JsonValue): TaskLeaseState {
     return writeTransaction(this.ledger.db, () => {
       const nowMs = timestamp(opts.nowMs);
       const task = this.getTask(taskId);
@@ -362,11 +386,12 @@ export class TaskStateMachine {
       if (task.status !== 'verifying' || verdict !== 'verified') {
         throw new InvalidStateTransitionError(taskId, task.status, 'done');
       }
+      const receipt = publish?.();
       this.recordExecution(taskId, execution, opts);
       this.supersedeWorkerQuestions(taskId, task.fencingToken, nowMs, 'task_completed');
       const updated = this.setTaskState(taskId, 'done', null, null, true, nowMs);
       this.appendTaskEvent(updated, 'task.transitioned', { fromStatus: task.status, toStatus: 'done', previousFencingToken: task.fencingToken });
-      this.appendTaskEvent(updated, 'task.completed', summary);
+      this.appendTaskEvent(updated, 'task.completed', receipt === undefined ? summary : { ...summary, delivery: receipt });
       return updated;
     });
   }
@@ -386,8 +411,13 @@ export class TaskStateMachine {
 
   /** Open worker questions belong to the attempt that is ending; nobody is left to receive their answers. */
   private supersedeWorkerQuestions(taskId: string, fencingToken: number, nowMs: number, reason: string): void {
+    this.supersedeDecisions(taskId, fencingToken, nowMs, reason, true);
+  }
+
+  private supersedeDecisions(taskId: string, fencingToken: number, nowMs: number, reason: string, workerOnly = false): void {
     const cards = this.ledger.db.prepare(`UPDATE decision_cards SET status = 'superseded', answered_at = ?
-      WHERE task_id = ? AND status = 'open' AND kind IN ('worker_question', 'worker_escalation') RETURNING id`).all(nowMs, taskId) as { id: string }[];
+      WHERE task_id = ? AND status = 'open' AND (? = 0 OR kind IN ('worker_question', 'worker_escalation')) RETURNING id`)
+      .all(nowMs, taskId, Number(workerOnly)) as { id: string }[];
     for (const { id } of cards) {
       this.ledger.appendEvent({ entityType: 'decision', entityId: id, taskId, ts: nowMs, fencingToken,
         eventType: 'decision.superseded', payload: { reason } });

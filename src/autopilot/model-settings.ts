@@ -1,0 +1,51 @@
+import { readFileSync } from 'node:fs';
+import type { Route } from '../routing/router.js';
+
+type Role = 'backend' | 'frontend';
+type Roles = Record<Role, Route> & { council: Route[] };
+
+export interface ModelSettings {
+  roles: Roles;
+  projectOverrides: Map<string, Partial<Roles>>;
+}
+
+const token = /^[A-Za-z0-9][\w.:/@+-]{0,99}$/;
+
+function object(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid model settings object');
+  return value as Record<string, unknown>;
+}
+
+function route(value: unknown): Route {
+  const { agent, model, effort } = object(value);
+  if (typeof agent !== 'string' || !token.test(agent) || typeof model !== 'string' || !token.test(model)
+    || (effort !== undefined && effort !== null && (typeof effort !== 'string' || !token.test(effort)))) {
+    throw new Error('Invalid agent, model or effort in model settings');
+  }
+  return { provider: agent, model, ...(typeof effort === 'string' && effort !== 'default' ? { effort } : {}) };
+}
+
+function council(value: unknown): Route[] {
+  if (!Array.isArray(value)) throw new Error('Invalid council in model settings');
+  return value.map(route);
+}
+
+export function readModelSettings(path: string): ModelSettings {
+  const data = object(JSON.parse(readFileSync(path, 'utf8')));
+  const roles = object(data.roles);
+  const projectOverrides = new Map<string, Partial<Roles>>();
+  for (const [projectId, entry] of Object.entries(object(data.projectOverrides ?? {}))) {
+    const override = object(entry);
+    const selected = object(override.roles ?? override);
+    projectOverrides.set(projectId, {
+      ...(selected.backend === undefined ? {} : { backend: route(selected.backend) }),
+      ...(selected.frontend === undefined ? {} : { frontend: route(selected.frontend) }),
+      ...(selected.council === undefined ? {} : { council: council(selected.council) }),
+    });
+  }
+  return { roles: { backend: route(roles.backend), frontend: route(roles.frontend), council: council(roles.council ?? []) }, projectOverrides };
+}
+
+export function projectModels(settings: ModelSettings, projectId: string): Roles {
+  return { ...settings.roles, ...settings.projectOverrides.get(projectId) };
+}

@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { KernelApiService } from '../src/api/service.js';
+import { readProjectOrigins, syncProjectBaseline } from '../src/autopilot/origin.js';
 import {
   Autopilot, chooseRoute, clearProviderCooldown, createKernelApiServer, OrcaWorkerBlockedError, ProviderBudget, providerCooldownUntil, parseReviewReply, waitForDispatchSettlement, DEFAULT_AUTOPILOT_PROJECTS, Ledger, parseTaskSpec, readAutopilotConfig, recordProviderCooldown,
   REVIEW_MARKER, type AutopilotOptions, type JsonValue, type AutopilotOrca, type OrcaWorkerEvent, type OrcaWorkerHandle, type WorkerStartRequest,
@@ -123,9 +124,9 @@ function fixture(t: TestContext, options: Partial<AutopilotOptions> = {}) {
   const service = new KernelApiService(ledger);
   const orca = new FakeOrca(repo, root);
   let offset = 0;
-  const make = (fake: AutopilotOrca = orca) => new Autopilot(ledger, fake, {
+  const make = (fake: AutopilotOrca = orca, overrides: Partial<AutopilotOptions> = {}) => new Autopilot(ledger, fake, {
     projectIds: ['p1', 'p2'], intervalMs: 1000, tempRoot: root, clock: () => Date.now() + offset,
-    router: { fallbackProviders: ['codex', 'claude'] }, reviewerProviders: ['claude', 'codex'], ...options,
+    router: { fallbackProviders: ['codex', 'claude'] }, reviewerProviders: ['claude', 'codex'], ...options, ...overrides,
   });
   const enqueue = (id: string, projectId = 'p1', spec: Record<string, unknown> = {}, maxRework?: number) =>
     service.enqueueTask({ id, projectId, title: `Task ${id}`, spec: { goal: 'Make greet end with an exclamation mark',
@@ -215,6 +216,49 @@ test('routes by kind with explicit overrides first and falls back when a provide
   assert.deepEqual(pinned.blocked, [{ provider: 'codex', reason: 'provider_cooldown' }]);
 });
 
+test('reloads plugin role and project routes for each launch and uses council model settings for review', async (t) => {
+  const f = fixture(t);
+  const modelSettingsPath = join(f.root, 'model-config.json');
+  const writeSettings = (backendModel: string) => writeFileSync(modelSettingsPath, JSON.stringify({
+    version: 1,
+    roles: {
+      backend: { agent: 'codex', model: backendModel, effort: 'high' },
+      frontend: { agent: 'claude', model: 'frontend-model', effort: 'medium' },
+      council: [{ id: 'chair', agent: 'claude', model: 'review-model', effort: 'low' }],
+    },
+    projectOverrides: { p2: { roles: { backend: { agent: 'codex', model: 'project-model', effort: 'default' } } } },
+  }));
+  writeSettings('astra');
+  const autopilot = f.make(f.orca, { modelSettingsPath, reviewerProviders: ['legacy-reviewer'] });
+  f.enqueue('model-route');
+  f.enqueue('project-route', 'p2');
+  await pass(autopilot);
+  const byTask = (taskId: string) => f.orca.starts.find((start) => start.taskId === taskId)!;
+  assert.equal(byTask('model-route').model, 'astra');
+  assert.equal(byTask('model-route').effort, 'high');
+  assert.equal(byTask('project-route').model, 'project-model');
+  assert.equal(byTask('project-route').effort, undefined);
+  const commit = f.orca.commit('ctx_1', { 'src/app.mjs': fixedSource });
+  f.orca.post('ctx_1', 'worker_done', `COMMIT=${commit}`);
+  await pass(autopilot);
+  const review = f.orca.starts.find((start) => start.taskId.includes('#review#'))!;
+  assert.equal(review.agent, 'claude');
+  assert.equal(review.model, 'review-model');
+  assert.equal(review.effort, 'low');
+  writeSettings('astra-next');
+  f.enqueue('route-reloaded', 'p1', { provider: 'codex', effort: 'medium' });
+  await pass(autopilot);
+  assert.equal(byTask('route-reloaded').agent, 'codex');
+  assert.equal(byTask('route-reloaded').model, 'astra-next');
+  assert.equal(byTask('route-reloaded').effort, 'medium');
+  f.service.taskAction('route-reloaded', 'pause', { ownerId: autopilot.ownerId, fencingToken: 1 });
+  f.enqueue('route-explicit', 'p1', { kind: 'frontend', provider: 'grok', model: 'custom-model', effort: 'low' });
+  await pass(autopilot);
+  assert.equal(byTask('route-explicit').agent, 'grok');
+  assert.equal(byTask('route-explicit').model, 'custom-model');
+  assert.equal(byTask('route-explicit').effort, 'low');
+});
+
 test('verifies a worker_done delivery on its branch and completes the task without merging', async (t) => {
   const f = fixture(t);
   f.enqueue('ok');
@@ -244,6 +288,97 @@ test('verifies a worker_done delivery on its branch and completes the task witho
   for (const type of ['task.enqueued', 'task.claimed', 'task.dispatched', 'autopilot.message_received', 'task.verification_started',
     'verify.review_dispatched', 'task.verdict_recorded', 'task.completed']) assert.ok(types.includes(type), type);
   assert.ok(f.service.pollEvents({ afterSeq: 0, limit: 1000 }).some((event) => event.eventType === 'task.completed'));
+});
+
+function makeOrigin(root: string, mirror: string) {
+  const repoPath = join(root, 'original repo');
+  git(root, 'clone', '--quiet', '--no-local', mirror, repoPath);
+  const origin = { repoPath, gitDir: join(repoPath, '.git'), fallbackRef: 'refs/remotes/origin/dev' };
+  return { repoPath, origin, projectOrigins: new Map([['p1', origin]]) };
+}
+
+test('syncs the original integration ref without changing its checkout or refs and uses the local branch before its fallback', async (t) => {
+  const f = fixture(t);
+  const { origin, repoPath } = makeOrigin(f.root, f.repo);
+  const newest = commitFiles(repoPath, { 'feature.txt': 'new upstream work' }, 'upstream');
+  git(repoPath, 'update-ref', 'refs/remotes/origin/dev', newest);
+  writeFileSync(join(repoPath, 'feature.txt'), 'unstaged');
+  writeFileSync(join(repoPath, 'untracked.txt'), 'untracked');
+  const status = git(repoPath, 'status', '--porcelain');
+  const refs = git(repoPath, 'show-ref');
+  const parsed = readProjectOrigins(JSON.stringify({ p1: origin }));
+  assert.deepEqual(parsed.get('p1'), origin);
+  assert.throws(() => readProjectOrigins('{"p1":{"repoPath":"original","gitDir":"relative"}}'), /Invalid KERNEL_PROJECT_ORIGINS/);
+  const first = await syncProjectBaseline(f.repo, 'dev', origin, f.root);
+  assert.equal(first.sourceRef, 'refs/remotes/origin/dev');
+  assert.equal(first.commit, newest);
+  assert.equal(git(f.repo, 'rev-parse', first.branch), newest);
+  assert.deepEqual(await syncProjectBaseline(f.repo, 'dev', origin, f.root), first);
+  assert.equal(git(repoPath, 'show-ref'), refs);
+  assert.equal(git(repoPath, 'status', '--porcelain'), status);
+  git(repoPath, 'branch', 'dev', f.baseCommit);
+  const second = await syncProjectBaseline(f.repo, 'dev', origin, f.root);
+  assert.equal(second.sourceRef, 'refs/heads/dev');
+  assert.equal(second.commit, f.baseCommit);
+  assert.equal(git(f.repo, 'rev-parse', 'HEAD'), f.baseCommit);
+});
+
+test('dispatches on the synced commit and delivers only the verified branch, preserving the original checkout', async (t) => {
+  const f = fixture(t);
+  const { repoPath, projectOrigins } = makeOrigin(f.root, f.repo);
+  const latest = commitFiles(repoPath, { 'README.md': 'new upstream change' }, 'original main advanced');
+  writeFileSync(join(repoPath, 'README.md'), 'staged edit');
+  git(repoPath, 'add', 'README.md');
+  writeFileSync(join(repoPath, 'README.md'), 'unstaged edit');
+  writeFileSync(join(repoPath, 'untracked.txt'), 'untracked file');
+  const refs = git(repoPath, 'show-ref').split('\n');
+  const status = git(repoPath, 'status', '--porcelain');
+  const autopilot = f.make(f.orca, { projectOrigins });
+  f.enqueue('deliver');
+  await pass(autopilot);
+  const dispatch = f.orca.authorStarts()[0]!;
+  assert.equal(dispatch.baseBranch, `kernel-baseline/${latest}`);
+  assert.equal(git(f.orca.worktrees.get('ctx_1')!, 'rev-parse', 'HEAD'), latest);
+  const commit = f.orca.commit('ctx_1', { 'src/app.mjs': fixedSource });
+  f.orca.post('ctx_1', 'worker_done', `COMMIT=${commit}`);
+  await pass(autopilot);
+  assert.equal(f.status('deliver').status, 'done');
+  const complete = f.service.pollEvents({ limit: 1000 }).find((event) => event.eventType === 'task.completed');
+  assert.deepEqual((complete?.payload as Record<string, unknown>).delivery, { repoPath, branch: 'kernel/deliver', commit });
+  assert.deepEqual(git(repoPath, 'show-ref').split('\n').sort(), [...refs, `${commit} refs/heads/kernel/deliver`].sort());
+  assert.equal(git(repoPath, 'symbolic-ref', 'HEAD'), 'refs/heads/main');
+  assert.equal(git(repoPath, 'status', '--porcelain'), status);
+});
+
+test('blocks worker start if baseline sync fails and opens a card for a conflicting delivery that can be retried', async (t) => {
+  const f = fixture(t);
+  const { repoPath, origin, projectOrigins } = makeOrigin(f.root, f.repo);
+  const autopilot = f.make(f.orca, { projectOrigins });
+  projectOrigins.set('p1', { ...origin, gitDir: join(f.root, 'unavailable') });
+  f.enqueue('no-baseline');
+  await pass(autopilot);
+  assert.equal(f.orca.authorStarts().length, 0);
+  assert.equal(f.status('no-baseline').status, 'needs_decision');
+  assert.ok(f.events('no-baseline').includes('task.baseline_sync_failed'));
+  f.service.taskAction('no-baseline', 'cancel', { reason: 'Original unavailable' });
+  projectOrigins.set('p1', origin);
+  f.enqueue('conflict');
+  await pass(autopilot);
+  const commit = f.orca.commit('ctx_1', { 'src/app.mjs': fixedSource });
+  git(repoPath, 'branch', 'kernel/conflict', f.baseCommit);
+  f.orca.post('ctx_1', 'worker_done', `COMMIT=${commit}`);
+  await pass(autopilot);
+  assert.deepEqual(f.status('conflict'), { status: 'needs_decision', verdict: 'verified', reworkCount: 0 });
+  assert.equal(git(repoPath, 'rev-parse', 'refs/heads/kernel/conflict'), f.baseCommit);
+  assert.ok(f.events('conflict').includes('task.delivery_failed'));
+  assert.ok(!f.events('conflict').includes('task.completed'));
+  const card = f.ledger.db.prepare("SELECT id FROM decision_cards WHERE task_id = 'conflict' AND kind = 'delivery_failed'").get()!;
+  git(repoPath, 'branch', '-D', 'kernel/conflict');
+  f.service.answerDecision(String(card.id), { answer: '重试交付' });
+  await pass(autopilot);
+  assert.equal(f.status('conflict').status, 'done');
+  assert.equal(git(repoPath, 'rev-parse', 'refs/heads/kernel/conflict'), commit);
+  assert.equal(f.orca.starts.filter((item) => item.taskId.includes('#review#')).length, 1);
 });
 
 test('sends falsified deliveries back to the same worker and opens a card after the rework limit', async (t) => {

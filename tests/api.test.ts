@@ -6,7 +6,7 @@ import { connect, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createKernelApiServer, Ledger, ObservableLedger, type CompletionReceiver, type KernelApiOptions } from '../src/index.js';
+import { createKernelApiServer, Ledger, ObservableLedger, TaskStateMachine, type CompletionReceiver, type KernelApiOptions } from '../src/index.js';
 
 const token = 'test-bearer-fixture';
 const auth = { Authorization: `Bearer ${token}` };
@@ -183,13 +183,56 @@ test('MCP initializes, lists tools, enqueues tasks and answers decisions over au
   assert.deepEqual(initialized, { status: 202, body: null });
   const list = (await rpc(2, 'tools/list')).body.result.tools.map(({ name }: { name: string }) => name);
   for (const name of ['kernel_status','list_projects','register_project','list_tasks','enqueue_task','defer_task','pause_task',
-    'resume_task','list_decisions','answer_decision','poll_events']) assert.ok(list.includes(name));
+    'resume_task','cancel_task','fail_task','list_decisions','answer_decision','poll_events']) assert.ok(list.includes(name));
   const call = async (id: number, name: string, args: unknown) => JSON.parse((await rpc(id, 'tools/call', { name, arguments: args })).body.result.content[0].text);
   assert.equal((await call(3, 'register_project', { id: 'p', name: 'MCP', repoPath: '/repo', verifyCommand: 'test' })).id, 'p');
   assert.equal((await call(4, 'enqueue_task', { id: 'task', projectId: 'p', title: 'queued over MCP' })).status, 'queued');
   decision(ledger, 'd', 'task');
   assert.equal((await call(5, 'answer_decision', { decisionId: 'd', answer: 'accept' })).answerText, 'accept');
   assert.equal((await call(6, 'poll_events', { afterSeq: 0 })).at(-1).eventType, 'decision.answered');
+});
+
+test('closes only idle tasks through REST and MCP, with reasons and decision cleanup in the ledger', async (t) => {
+  const { port, ledger } = await fixture(t);
+  const post = (path: string, body?: unknown) => http(port, path, { headers: auth, method: 'POST', body });
+  const rpc = (name: string, args: unknown) => post('/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
+  const state = new TaskStateMachine(ledger);
+  assert.equal((await post('/api/projects', { id: 'p', name: 'Close tasks', repoPath: '/repo', verifyCommand: 'test' })).status, 201);
+  for (const action of ['cancel', 'fail'] as const) {
+    const terminal = action === 'cancel' ? 'cancelled' : 'failed';
+    for (const from of ['queued', 'paused', 'needs_decision'] as const) {
+      const id = `${action}-${from}`;
+      await post('/api/tasks', { id, projectId: 'p', title: id });
+      if (from === 'paused') await post(`/api/tasks/${id}/pause`);
+      if (from === 'needs_decision') {
+        const now = Date.now();
+        const task = state.claimTask(id, 'kernel', 60_000, now);
+        state.escalateTask(id, { id: `card-${id}`, kind: 'verification_failed', title: 'Review', contextMd: '', question: 'Continue?', options: ['yes'] },
+          { ownerId: 'kernel', fencingToken: task.fencingToken, nowMs: now });
+      }
+      assert.equal((await post(`/api/tasks/${id}/${action}`, { reason: ' ' })).status, 400);
+      const reason = 'Owner concluded the task';
+      const result = from === 'queued'
+        ? JSON.parse((await rpc(`${action}_task`, { taskId: id, reason })).body.result.content[0].text)
+        : (await post(`/api/tasks/${id}/${action}`, { reason })).body;
+      assert.equal(result.status, terminal);
+      assert.equal((await post(`/api/tasks/${id}/${action}`, { reason })).status, 200);
+      assert.equal((await post(`/api/tasks/${id}/${action}`, { reason: 'Another reason' })).status, 409);
+      const events = ledger.queryEvents({ taskId: id });
+      const audit = events.filter((event) => event.eventType === `task.${terminal}`);
+      assert.equal(audit.length, 1);
+      assert.deepEqual(audit[0]!.payload, { fromStatus: from, toStatus: terminal, reason, previousFencingToken: result.fencingToken - 1 });
+      if (from === 'needs_decision') {
+        assert.ok(events.some((event) => event.eventType === 'decision.superseded'));
+        assert.equal((await post(`/api/decisions/card-${id}/answer`, { answer: 'yes' })).status, 409);
+      }
+    }
+  }
+  await post('/api/tasks', { id: 'claimed', projectId: 'p', title: 'Claimed' });
+  state.claimTask('claimed', 'kernel', 60_000, Date.now());
+  assert.equal((await post('/api/tasks/claimed/cancel', { reason: 'Attempt' })).status, 409);
+  assert.equal((await post('/api/tasks/claimed/fail', { reason: 'Attempt' })).status, 409);
+  assert.equal((await post('/api/tasks/unknown/fail', { reason: 'Attempt' })).status, 404);
 });
 
 test('pushes live events and replays every disconnected event in sequence across pages and concurrent appends', async (t) => {
