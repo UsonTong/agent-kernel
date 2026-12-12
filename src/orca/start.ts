@@ -14,6 +14,7 @@ export type WorkerStartRequest = {
   runId?: string;
   worktree?: string;
   repo?: string;
+  baseBranch?: string;
   name?: string;
   taskTitle?: string;
   model?: string;

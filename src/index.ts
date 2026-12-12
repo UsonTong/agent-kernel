@@ -69,3 +69,17 @@ export { generateWeeklyReport } from './ops/weekly-report.js';
 export type {
   BlockedCompletion, ProviderUsageSummary, WeeklyReport, WeeklyReportSummary, WeeklyReportWindow,
 } from './ops/weekly-report.js';
+export { Autopilot, verdictReasons } from './autopilot/autopilot.js';
+export type { AutopilotOptions, AutopilotOrca, AutopilotPassReport } from './autopilot/autopilot.js';
+export { buildReworkMessage, buildWorkerBrief, COMMIT_MARKER } from './autopilot/brief.js';
+export type { WorkerBriefInput } from './autopilot/brief.js';
+export { DEFAULT_AUTOPILOT_PROJECTS, DEFAULT_ROUTES, readAutopilotConfig } from './autopilot/config.js';
+export type { AutopilotConfig } from './autopilot/config.js';
+export { createOrcaReviewer, parseReviewReply, REVIEW_MARKER, reviewBrief, waitForDispatchSettlement } from './autopilot/reviewer.js';
+export type { ReviewContext, ReviewOrca } from './autopilot/reviewer.js';
+export { parseTaskSpec, TASK_KINDS } from './autopilot/spec.js';
+export type { TaskKind, TaskSpec } from './autopilot/spec.js';
+export { baseRoute, chooseRoute } from './routing/router.js';
+export type { ProviderAvailability, Route, RouteChoice, RouteDecision, RouterOptions } from './routing/router.js';
+export { providerCooldownUntil, recordProviderCooldown } from './routing/budget.js';
+export type { DecisionCardInput } from './state/state-machine.js';

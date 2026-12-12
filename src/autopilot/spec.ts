@@ -1,0 +1,61 @@
+import type { JsonValue } from '../ledger/events.js';
+
+export const TASK_KINDS = ['backend', 'frontend', 'test', 'research'] as const;
+export type TaskKind = (typeof TASK_KINDS)[number];
+
+/** The task spec fields the autopilot reads. Unknown fields are kept in the ledger and ignored here. */
+export interface TaskSpec {
+  kind: TaskKind;
+  goal: string;
+  acceptance: string[];
+  constraints: string[];
+  provider?: string;
+  model?: string;
+  effort?: string;
+  /** False for specs the autopilot must never dispatch, such as read-only pilot probes. */
+  dispatchable: boolean;
+}
+
+const routeToken = /^[A-Za-z0-9][\w.:/@+-]{0,99}$/;
+
+function record(value: JsonValue): Record<string, JsonValue> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : {};
+}
+
+function text(value: JsonValue | undefined, max = 8000): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : undefined;
+}
+
+function list(value: JsonValue | undefined): string[] {
+  const items = Array.isArray(value) ? value : value === undefined ? [] : [value];
+  return items.flatMap((item) => {
+    const line = text(item, 2000);
+    return line ? [line] : [];
+  }).slice(0, 50);
+}
+
+function token(value: JsonValue | undefined): string | undefined {
+  const candidate = text(value, 100);
+  return candidate && routeToken.test(candidate) ? candidate : undefined;
+}
+
+function kind(value: JsonValue | undefined): TaskKind | undefined {
+  return TASK_KINDS.find((item) => item === value);
+}
+
+export function parseTaskSpec(spec: JsonValue, title: string): TaskSpec {
+  const data = record(spec);
+  const provider = token(data.provider);
+  const model = token(data.model);
+  const effort = token(data.effort);
+  return {
+    kind: kind(data.kind) ?? kind(data.category) ?? 'backend',
+    goal: text(data.goal) ?? text(data.description) ?? title,
+    acceptance: list(data.acceptance),
+    constraints: list(data.constraints),
+    ...(provider ? { provider } : {}),
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    dispatchable: data.kind !== 'read_only_probe',
+  };
+}

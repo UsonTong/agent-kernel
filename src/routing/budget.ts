@@ -53,6 +53,23 @@ function countLimit(value: number, label: string): number {
   return value;
 }
 
+/** Records a provider cooldown. Dispatch gates refuse the provider until the time passes. */
+export function recordProviderCooldown(ledger: Ledger, provider: string, cooldownUntil: number, nowMs = Date.now(),
+  details: Record<string, string | number | null> = {}): void {
+  const id = providerName(provider);
+  if (!id) throw new TypeError('provider must be non-empty');
+  ledger.appendEvent({ ts: time(nowMs, 'nowMs'), entityType: 'provider', entityId: id, eventType: cooldownEvent,
+    payload: { ...details, cooldownUntil: time(cooldownUntil, 'cooldownUntil') } });
+}
+
+/** Returns the end of the active cooldown for a provider, or null when it may be dispatched. */
+export function providerCooldownUntil(ledger: Ledger, provider: string, nowMs = Date.now()): number | null {
+  const row = ledger.db.prepare(`SELECT MAX(json_extract(payload_json, '$.cooldownUntil')) AS until FROM events
+    WHERE entity_type = 'provider' AND entity_id = ? AND event_type = ? AND ts <= ?`)
+    .get(providerName(provider), cooldownEvent, time(nowMs, 'nowMs')) as { until: number | null };
+  return row.until !== null && row.until > nowMs ? row.until : null;
+}
+
 export class ProviderBudget {
   private readonly providers: ReadonlyMap<string, Required<ProviderBudgetLimit>>;
   private readonly maxGlobalHandoffs: number;
@@ -80,13 +97,7 @@ export class ProviderBudget {
   }
 
   recordCooldown(provider: string, cooldownUntil: string | number, nowMs = Date.now()): void {
-    const id = providerName(provider);
-    if (!id) throw new TypeError('provider must be non-empty');
-    const until = typeof cooldownUntil === 'string' ? Date.parse(cooldownUntil) : cooldownUntil;
-    this.ledger.appendEvent({
-      ts: time(nowMs, 'nowMs'), entityType: 'provider', entityId: id, eventType: cooldownEvent,
-      payload: { cooldownUntil: time(until, 'cooldownUntil') },
-    });
+    recordProviderCooldown(this.ledger, provider, typeof cooldownUntil === 'string' ? Date.parse(cooldownUntil) : cooldownUntil, nowMs);
   }
 
   canDispatchProvider(provider: string, options: DispatchBudgetOptions = {}): GateDecision<DispatchBudgetBlock> {

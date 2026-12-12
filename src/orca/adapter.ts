@@ -68,7 +68,7 @@ function startArgs(request: WorkerStartRequest): string[] {
   if (request.orcaTaskId !== undefined) args.push('--task', request.orcaTaskId);
   else args.push('--spec', request.spec);
   const options = {
-    '--run': request.runId, '--worktree': request.worktree, '--repo': request.repo, '--name': request.name,
+    '--run': request.runId, '--worktree': request.worktree, '--repo': request.repo, '--base-branch': request.baseBranch, '--name': request.name,
     '--task-title': request.taskTitle, '--model': request.model, '--effort': request.effort, '--setup': request.setup,
   };
   for (const [flag, value] of Object.entries(options)) if (value !== undefined) args.push(flag, value);
@@ -76,15 +76,17 @@ function startArgs(request: WorkerStartRequest): string[] {
   return args;
 }
 
-function parseEvent(value: unknown, dispatchId: string): OrcaWorkerEvent | undefined {
+function parseEvent(value: unknown, dispatchId?: string): OrcaWorkerEvent | undefined {
   const message = record(value);
   const payload = record(message?.payload);
-  if (!message || !payload || payload.dispatchId !== dispatchId) return undefined;
+  if (!message || !payload || typeof payload.dispatchId !== 'string' || (dispatchId !== undefined && payload.dispatchId !== dispatchId)) {
+    return undefined;
+  }
   const { type } = message;
   const id = string(message.id);
   if (!id || (type !== 'worker_done' && type !== 'escalation' && type !== 'question')) return undefined;
   return {
-    id, dispatchId, type, payload, stopReason: string(payload.stopReason),
+    id, dispatchId: payload.dispatchId, type, payload, stopReason: string(payload.stopReason),
     subject: string(message.subject), body: string(message.body),
   };
 }
@@ -165,6 +167,11 @@ export class OrcaAdapter {
     return handle;
   }
 
+  /** The mailbox handle, creating the terminal on first use when a mailbox worktree is configured. */
+  mailboxTerminalHandle(): Promise<string> {
+    return this.mailboxHandle();
+  }
+
   closeMailboxTerminal(): Promise<void> {
     if (this.closingMailbox) return this.closingMailbox;
     if (!this.mailbox) return Promise.resolve();
@@ -225,6 +232,56 @@ export class OrcaAdapter {
       const event = parseEvent(row, dispatchId);
       return event ? [event] : [];
     });
+  }
+
+  /** Unread worker messages of a Run without consuming them; callers deduplicate by message ID. */
+  async peekRunMessages(runId: string): Promise<OrcaWorkerEvent[]> {
+    const mailbox = await this.mailboxHandle();
+    const result = await this.command(['orchestration', 'check', '--terminal', mailbox, '--run', runId, '--peek', '--types', watchedTypes]);
+    if (!Array.isArray(result.messages)) throw new OrcaCommandError('invalid_response', 'Orca check did not return a message list');
+    return result.messages.flatMap((row) => {
+      const event = parseEvent(row);
+      return event ? [event] : [];
+    });
+  }
+
+  /** Mails a worker Dispatch from the kernel mailbox. A finished worker starts a follow-up turn. */
+  async sendToDispatch(dispatchId: string, subject: string, body: string, type: 'question' | 'handoff' | 'status' = 'handoff'): Promise<OrcaRecord> {
+    const mailbox = await this.mailboxHandle();
+    return this.command(['orchestration', 'send', '--from', mailbox, '--to', `dispatch:${dispatchId}`, '--type', type,
+      '--subject', subject, '--body', body]);
+  }
+
+  /** Answers a worker question by its message ID. */
+  async replyToMessage(messageId: string, body: string): Promise<OrcaRecord> {
+    const mailbox = await this.mailboxHandle();
+    return this.command(['orchestration', 'reply', '--from', mailbox, '--id', messageId, '--body', body]);
+  }
+
+  async findRepoId(repoPath: string): Promise<string | undefined> {
+    const result = await this.command(['repo', 'list']);
+    const repos = Array.isArray(result.repos) ? result.repos : [];
+    for (const row of repos) {
+      const repo = record(row);
+      if (repo?.path === repoPath && string(repo.id)) return string(repo.id);
+    }
+    return undefined;
+  }
+
+  /** Reuses a mailbox terminal from an earlier kernel process when Orca still knows it. */
+  async adoptMailboxTerminal(worktreeSelector: string, handle: string): Promise<boolean> {
+    if (this.mailbox || this.closingMailbox) return false;
+    try {
+      const result = await this.command(['terminal', 'show', '--terminal', handle]);
+      const shown = string(record(result.terminal)?.handle) ?? string(result.handle);
+      if (shown !== undefined && shown !== handle) return false;
+    } catch (error) {
+      if (error instanceof OrcaUnavailableError) throw error;
+      return false;
+    }
+    if (this.mailbox || this.closingMailbox) return false;
+    this.mailbox = { worktree: worktreeSelector, handle: Promise.resolve(handle) };
+    return true;
   }
 
   async waitForWorkerSettlement(runId: string, dispatchId: string, timeoutMs = 30_000): Promise<OrcaWorkerEvent | null> {

@@ -47,6 +47,18 @@ export interface ExecutionInput {
 
 export type Verdict = 'verified' | 'falsified' | 'unverified';
 
+export interface DecisionCardInput {
+  id: string;
+  kind: string;
+  title: string;
+  contextMd: string;
+  question: string;
+  options: readonly string[];
+  recommendedOption?: string | null;
+  /** Extra event payload, such as the Orca message a worker question came from. */
+  details?: JsonValue;
+}
+
 const taskFields = `id, status, lease_owner AS leaseOwner, lease_expires_at AS leaseExpiresAt,
   fencing_token AS fencingToken, updated_at AS updatedAt`;
 
@@ -272,6 +284,99 @@ export class TaskStateMachine {
         { fromStatus: task.status, toStatus: updated.status, previousFencingToken: task.fencingToken, ...evidence });
       return updated;
     });
+  }
+
+  /** Returns a verifying task to the same leased worker for another attempt. */
+  requestRework(taskId: string, feedback: JsonValue, opts: LeaseWriteOptions): { task: TaskLeaseState; reworkCount: number } {
+    return writeTransaction(this.ledger.db, () => {
+      const nowMs = timestamp(opts.nowMs);
+      const task = this.getTask(taskId);
+      assertLease(task, opts, nowMs);
+      if (task.status !== 'verifying') throw new InvalidStateTransitionError(taskId, task.status, 'running');
+      const { reworkCount } = this.ledger.db.prepare(`UPDATE tasks SET rework_count = rework_count + 1 WHERE id = ?
+        RETURNING rework_count AS reworkCount`).get(taskId) as { reworkCount: number };
+      const updated = this.setTaskState(taskId, 'running', task.leaseOwner, task.leaseExpiresAt, false, nowMs);
+      this.appendTaskEvent(updated, 'task.rework_requested', { fromStatus: task.status, toStatus: 'running', reworkCount, feedback });
+      return { task: updated, reworkCount };
+    });
+  }
+
+  /** Releases a leased task to the rework queue so a new worker (possibly another provider) can take it. */
+  releaseForRetry(taskId: string, release: { reason: string; countRework: boolean; execution?: ExecutionInput; details?: JsonValue },
+    opts: LeaseWriteOptions): TaskLeaseState {
+    return writeTransaction(this.ledger.db, () => {
+      const nowMs = timestamp(opts.nowMs);
+      const task = this.getTask(taskId);
+      assertLease(task, opts, nowMs);
+      if (task.status !== 'claimed' && task.status !== 'running' && task.status !== 'verifying') {
+        throw new InvalidStateTransitionError(taskId, task.status, 'rework_queued');
+      }
+      if (release.execution) this.recordExecution(taskId, release.execution, opts);
+      if (release.countRework) this.ledger.db.prepare('UPDATE tasks SET rework_count = rework_count + 1 WHERE id = ?').run(taskId);
+      const updated = this.setTaskState(taskId, 'rework_queued', null, null, true, nowMs);
+      this.appendTaskEvent(updated, 'task.transitioned', { fromStatus: task.status, toStatus: 'rework_queued',
+        previousFencingToken: task.fencingToken, reason: release.reason, countRework: release.countRework,
+        ...(release.details === undefined ? {} : { details: release.details }) });
+      return updated;
+    });
+  }
+
+  /** Moves a leased task to needs_decision and opens the card that explains why. */
+  escalateTask(taskId: string, card: DecisionCardInput, opts: LeaseWriteOptions, execution?: ExecutionInput): TaskLeaseState {
+    return writeTransaction(this.ledger.db, () => {
+      const nowMs = timestamp(opts.nowMs);
+      const task = this.getTask(taskId);
+      assertLease(task, opts, nowMs);
+      if (task.status !== 'claimed' && task.status !== 'running' && task.status !== 'verifying') {
+        throw new InvalidStateTransitionError(taskId, task.status, 'needs_decision');
+      }
+      if (execution) this.recordExecution(taskId, execution, opts);
+      const updated = this.setTaskState(taskId, 'needs_decision', null, null, true, nowMs);
+      this.appendTaskEvent(updated, 'task.transitioned', { fromStatus: task.status, toStatus: 'needs_decision',
+        previousFencingToken: task.fencingToken, reason: card.kind, decisionId: card.id });
+      this.insertDecisionCard(taskId, card, nowMs, updated.fencingToken);
+      return updated;
+    });
+  }
+
+  /** Opens a card for a running worker's question without releasing its lease. Returns false when it already exists. */
+  openTaskQuestion(taskId: string, card: DecisionCardInput, opts: LeaseWriteOptions): boolean {
+    return writeTransaction(this.ledger.db, () => {
+      const nowMs = timestamp(opts.nowMs);
+      assertLease(this.getTask(taskId), opts, nowMs);
+      if (this.ledger.db.prepare('SELECT 1 FROM decision_cards WHERE id = ?').get(card.id)) return false;
+      this.insertDecisionCard(taskId, card, nowMs, opts.fencingToken);
+      return true;
+    });
+  }
+
+  /** Settles a verified delivery without merging it. The branch stays for the owner to review. */
+  completeVerifiedTask(taskId: string, execution: ExecutionInput, summary: JsonValue, opts: LeaseWriteOptions): TaskLeaseState {
+    return writeTransaction(this.ledger.db, () => {
+      const nowMs = timestamp(opts.nowMs);
+      const task = this.getTask(taskId);
+      assertLease(task, opts, nowMs);
+      const verdict = this.ledger.db.prepare('SELECT verdict FROM tasks WHERE id = ?').get(taskId)?.verdict;
+      if (task.status !== 'verifying' || verdict !== 'verified') {
+        throw new InvalidStateTransitionError(taskId, task.status, 'done');
+      }
+      this.recordExecution(taskId, execution, opts);
+      const updated = this.setTaskState(taskId, 'done', null, null, true, nowMs);
+      this.appendTaskEvent(updated, 'task.transitioned', { fromStatus: task.status, toStatus: 'done', previousFencingToken: task.fencingToken });
+      this.appendTaskEvent(updated, 'task.completed', summary);
+      return updated;
+    });
+  }
+
+  private insertDecisionCard(taskId: string, card: DecisionCardInput, nowMs: number, fencingToken: number): void {
+    const project = this.ledger.db.prepare('SELECT project_id AS projectId FROM tasks WHERE id = ?').get(taskId) as { projectId: string };
+    this.ledger.db.prepare(`INSERT INTO decision_cards
+      (id, project_id, task_id, kind, title, context_md, question, options_json, recommended_option, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(card.id, project.projectId, taskId, card.kind, card.title,
+      card.contextMd, card.question, JSON.stringify(card.options), card.recommendedOption ?? null, nowMs);
+    this.ledger.appendEvent({ entityType: 'decision', entityId: card.id, taskId, ts: nowMs, fencingToken,
+      eventType: 'decision.opened', payload: { projectId: project.projectId, kind: card.kind, title: card.title,
+        question: card.question, options: [...card.options], ...(card.details === undefined ? {} : { details: card.details }) } });
   }
 
   private setTaskState(taskId: string, status: TaskStatus, leaseOwner: string | null,

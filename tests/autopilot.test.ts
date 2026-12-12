@@ -1,0 +1,417 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { KernelApiService } from '../src/api/service.js';
+import {
+  Autopilot, chooseRoute, createKernelApiServer, parseReviewReply, waitForDispatchSettlement, DEFAULT_AUTOPILOT_PROJECTS, Ledger, parseTaskSpec, readAutopilotConfig, recordProviderCooldown,
+  REVIEW_MARKER, type AutopilotOptions, type JsonValue, type AutopilotOrca, type OrcaWorkerEvent, type OrcaWorkerHandle, type WorkerStartRequest,
+} from '../src/index.js';
+
+const baseSource = 'export function greet(name) {\n  return `hello ${name}`;\n}\n';
+const fixedSource = 'export function greet(name) {\n  return `hello ${name}!`;\n}\n';
+const testSource = [
+  "import assert from 'node:assert/strict';",
+  "import { test } from 'node:test';",
+  "import { greet } from '../src/app.mjs';",
+  "test('greet', () => { assert.equal(greet('kernel'), 'hello kernel!'); });",
+  '',
+].join('\n');
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', ['-c', 'core.autocrlf=false', '-c', 'commit.gpgsign=false', '-c', 'user.name=fixture',
+    '-c', 'user.email=fixture@local', '-C', cwd, ...args], { encoding: 'utf8', windowsHide: true }).trim();
+}
+
+function commitFiles(cwd: string, files: Record<string, string>, title: string): string {
+  for (const [path, body] of Object.entries(files)) {
+    mkdirSync(dirname(join(cwd, path)), { recursive: true });
+    writeFileSync(join(cwd, path), body);
+  }
+  git(cwd, 'add', '-A');
+  git(cwd, 'commit', '--quiet', '-m', title);
+  return git(cwd, 'rev-parse', 'HEAD');
+}
+
+class FakeOrca implements AutopilotOrca {
+  readonly starts: WorkerStartRequest[] = [];
+  readonly messages: OrcaWorkerEvent[] = [];
+  readonly sent: { dispatchId: string; subject: string; body: string }[] = [];
+  readonly replies: { messageId: string; body: string }[] = [];
+  readonly stopped: string[] = [];
+  readonly released: string[] = [];
+  readonly worktrees = new Map<string, string>();
+  reviewDecision: 'APPROVE' | 'REJECT' = 'APPROVE';
+  private counter = 0;
+
+  constructor(readonly repo: string, readonly root: string) {}
+
+  async findRepoId(): Promise<string> { return 'repo-1'; }
+
+  async startWorker(request: WorkerStartRequest): Promise<OrcaWorkerHandle> {
+    this.starts.push(request);
+    const dispatchId = `ctx_${++this.counter}`;
+    if (request.taskId.includes('#review#')) {
+      this.messages.push({ id: `msg_review_${dispatchId}`, dispatchId, type: 'worker_done', stopReason: undefined, subject: 'Review',
+        body: `${REVIEW_MARKER}${this.reviewDecision}\nChecked the diff.`, payload: { dispatchId, outcome: 'succeeded' } });
+      return { dispatchId, runId: 'run_1', requestId: undefined, terminalHandle: undefined, worktree: request.worktree, state: 'ready' };
+    }
+    const path = join(this.root, 'wt', request.name!);
+    git(this.repo, 'worktree', 'add', '--quiet', '-b', request.name!, path, request.baseBranch!);
+    this.worktrees.set(dispatchId, path);
+    return { dispatchId, runId: 'run_1', requestId: undefined, terminalHandle: undefined, worktree: `repo-1::${path}`, state: 'ready' };
+  }
+
+  async peekRunMessages(): Promise<OrcaWorkerEvent[]> { return [...this.messages]; }
+  async sendToDispatch(dispatchId: string, subject: string, body: string) { this.sent.push({ dispatchId, subject, body }); return {}; }
+  async replyToMessage(messageId: string, body: string) { this.replies.push({ messageId, body }); return {}; }
+  async stopWorker(dispatchId: string) { this.stopped.push(dispatchId); return {}; }
+  async releaseWorker(dispatchId: string) { this.released.push(dispatchId); return {}; }
+
+  /** Simulates the worker committing on its task branch. */
+  commit(dispatchId: string, files: Record<string, string>): string {
+    return commitFiles(this.worktrees.get(dispatchId)!, files, 'worker change');
+  }
+
+  post(dispatchId: string, type: OrcaWorkerEvent['type'], body: string, payload: Record<string, unknown> = {}): string {
+    const id = `msg_${this.messages.length + 1}`;
+    this.messages.push({ id, dispatchId, type, stopReason: typeof payload.stopReason === 'string' ? payload.stopReason : undefined,
+      subject: type, body, payload: { dispatchId, ...(type === 'worker_done' ? { outcome: 'succeeded' } : {}), ...payload } });
+    return id;
+  }
+
+  authorStarts(): WorkerStartRequest[] { return this.starts.filter((start) => !start.taskId.includes('#review#')); }
+}
+
+function fixture(t: TestContext, options: Partial<AutopilotOptions> = {}) {
+  const root = mkdtempSync(join(process.cwd(), '.test-tmp-autopilot-'));
+  t.after(() => {
+    ledger.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const repo = join(root, 'repo');
+  mkdirSync(repo);
+  git(repo, 'init', '--quiet', '--initial-branch=main');
+  const baseCommit = commitFiles(repo, { 'src/app.mjs': baseSource, 'tests/app.test.mjs': testSource }, 'base');
+  const ledger = new Ledger(join(root, 'ledger.sqlite'));
+  const contract = { commands: [{ file: process.execPath, args: ['--test', 'tests/app.test.mjs'], cwd: '.', timeoutMs: 60_000 }],
+    protectedPaths: ['tests'], allowNewTestsWithSourceChanges: false };
+  const insert = ledger.db.prepare(`INSERT INTO projects (id, name, repo_path, default_branch, verify_command, max_concurrency,
+    created_at, updated_at, contract_json, routes_json) VALUES (?, ?, ?, 'main', 'node --test', 1, 0, 0, ?, ?)`);
+  for (const id of ['p1', 'p2', 'p3']) {
+    insert.run(id, id, repo, JSON.stringify(contract), id === 'p2'
+      ? JSON.stringify({ backend: { provider: 'codex', model: 'gpt-6.2-sol', effort: 'high' }, test: { provider: 'codex' }, frontend: { provider: 'claude' } })
+      : null);
+  }
+  const service = new KernelApiService(ledger);
+  const orca = new FakeOrca(repo, root);
+  let offset = 0;
+  const make = (fake: AutopilotOrca = orca) => new Autopilot(ledger, fake, {
+    projectIds: ['p1', 'p2'], intervalMs: 1000, tempRoot: root, clock: () => Date.now() + offset,
+    router: { fallbackProviders: ['codex', 'claude'] }, reviewerProviders: ['claude', 'codex'], ...options,
+  });
+  const enqueue = (id: string, projectId = 'p1', spec: Record<string, unknown> = {}, maxRework?: number) =>
+    service.enqueueTask({ id, projectId, title: `Task ${id}`, spec: { goal: 'Make greet end with an exclamation mark',
+      acceptance: ['node --test passes'], constraints: ['Do not change tests'], ...spec }, ...(maxRework === undefined ? {} : { maxRework }) });
+  const status = (id: string) => ({ ...ledger.db.prepare('SELECT status, rework_count AS reworkCount, verdict FROM tasks WHERE id=?').get(id) }) as
+    { status: string; reworkCount: number; verdict: string | null };
+  const events = (taskId: string) => ledger.queryEvents({ taskId }).map((event) => event.eventType);
+  return { root, repo, baseCommit, ledger, service, orca, make, enqueue, status, events, advance: (ms: number) => { offset += ms; } };
+}
+
+async function pass(autopilot: Autopilot) {
+  const report = await autopilot.tick();
+  await autopilot.idle();
+  return report;
+}
+
+test('dispatches only enabled projects within project and backpressure limits', async (t) => {
+  const f = fixture(t);
+  f.enqueue('a1');
+  f.enqueue('a2');
+  f.enqueue('b1', 'p2');
+  f.enqueue('c1', 'p3');
+  f.enqueue('probe', 'p2', { kind: 'read_only_probe' });
+  const autopilot = f.make();
+  const report = await pass(autopilot);
+  assert.deepEqual(report.dispatched.sort(), ['a1', 'b1']);
+  assert.equal(f.status('a1').status, 'running');
+  assert.equal(f.status('b1').status, 'running');
+  assert.equal(f.status('a2').status, 'queued');
+  assert.equal(f.status('c1').status, 'queued');
+  assert.equal(f.status('probe').status, 'queued');
+
+  const first = f.orca.authorStarts().find((start) => start.taskId === 'a1');
+  const second = f.orca.authorStarts().find((start) => start.taskId === 'b1');
+  assert.equal(first?.agent, 'codex');
+  assert.equal(first?.model, undefined);
+  assert.equal(second?.agent, 'codex');
+  assert.equal(second?.model, 'gpt-6.2-sol');
+  assert.equal(second?.effort, 'high');
+  for (const start of [first!, second!]) {
+    assert.equal(start.worktree, 'new-top-level');
+    assert.equal(start.repo, 'id:repo-1');
+    assert.equal(start.baseBranch, 'main');
+    assert.equal(start.setup, 'skip');
+    assert.equal(start.keepOpen, true);
+    assert.match(start.name!, /^ak-(a1|b1)-1$/);
+    assert.ok(start.spec);
+    for (const text of ['Make greet end with an exclamation mark', 'node --test passes', 'Do not change tests', '`tests`',
+      '.mcp.json', `commit only on branch \`${start.name}\``, 'Do not merge', 'COMMIT=<full commit sha>', 'orca orchestration ask']) {
+      assert.ok(start.spec.includes(text), `brief contains ${text}`);
+    }
+  }
+  const dispatched = f.ledger.queryEvents({ taskId: 'b1' }).find((event) => event.eventType === 'task.dispatched')!.payload as Record<string, unknown>;
+  assert.equal(dispatched.branch, 'ak-b1-1');
+  assert.equal(dispatched.baseCommit, f.baseCommit);
+  assert.equal(dispatched.routeSource, 'project');
+
+  // Two open decisions pause new dispatches even for an idle enabled project.
+  for (const id of ['x1', 'x2']) {
+    f.ledger.db.prepare(`INSERT INTO decision_cards (id, project_id, kind, title, context_md, question, options_json, created_at)
+      VALUES (?, 'p1', 'review', ?, '', '?', '[]', 0)`).run(id, id);
+  }
+  f.ledger.db.prepare("UPDATE tasks SET status='cancelled', lease_owner=NULL, lease_expires_at=NULL WHERE id IN ('a1','b1')").run();
+  assert.deepEqual((await pass(autopilot)).dispatched, []);
+});
+
+test('routes by kind with explicit overrides first and falls back when a provider cools down', (t) => {
+  const routes = { backend: { provider: 'codex', model: 'gpt-6.2-sol', effort: 'high' }, frontend: { provider: 'claude' } };
+  const spec = (value: Record<string, JsonValue>) => parseTaskSpec(value, 'title');
+  assert.deepEqual(chooseRoute(spec({ kind: 'frontend' }), routes).route, { provider: 'claude', source: 'project' });
+  assert.deepEqual(chooseRoute(spec({ kind: 'research' }), routes).route, { provider: 'codex', model: 'gpt-6.2-sol', effort: 'high', source: 'project' });
+  assert.deepEqual(chooseRoute(spec({ kind: 'backend', provider: 'claude', model: 'opus' }), routes).route,
+    { provider: 'claude', model: 'opus', source: 'spec' });
+  assert.deepEqual(chooseRoute(spec({ effort: 'low' }), routes).route, { provider: 'codex', model: 'gpt-6.2-sol', effort: 'low', source: 'spec' });
+  assert.deepEqual(chooseRoute(spec({ category: 'frontend' }), null, { defaultRoutes: { frontend: { provider: 'antigravity' } } }).route,
+    { provider: 'antigravity', source: 'default' });
+  assert.equal(spec({ kind: 'read_only_probe' }).dispatchable, false);
+  assert.equal(spec({ provider: 'codex --evil' }).provider, undefined);
+
+  const f = fixture(t);
+  recordProviderCooldown(f.ledger, 'codex', Date.now() + 60_000);
+  const cooling = (provider: string) => ({ allowed: provider !== 'codex', reason: provider === 'codex' ? 'provider_cooldown' : null });
+  const fallback = chooseRoute(spec({}), routes, { fallbackProviders: ['codex', 'claude'], availability: cooling });
+  assert.deepEqual(fallback.route, { provider: 'claude', source: 'project', fallbackFrom: 'codex' });
+  const pinned = chooseRoute(spec({ provider: 'codex' }), routes, { fallbackProviders: ['claude'], availability: cooling });
+  assert.equal(pinned.route, null);
+  assert.deepEqual(pinned.blocked, [{ provider: 'codex', reason: 'provider_cooldown' }]);
+});
+
+test('verifies a worker_done delivery on its branch and completes the task without merging', async (t) => {
+  const f = fixture(t);
+  f.enqueue('ok');
+  const autopilot = f.make();
+  await pass(autopilot);
+  const dispatchId = 'ctx_1';
+  const commit = f.orca.commit(dispatchId, { 'src/app.mjs': fixedSource });
+  f.orca.post(dispatchId, 'worker_done', `Done. COMMIT=${commit}`);
+  const report = await pass(autopilot);
+  assert.equal(report.messages, 1);
+  assert.deepEqual(f.status('ok'), { status: 'done', reworkCount: 0, verdict: 'verified' });
+  const completed = f.ledger.queryEvents({ taskId: 'ok' }).find((event) => event.eventType === 'task.completed')!.payload as Record<string, unknown>;
+  assert.equal(completed.branch, 'ak-ok-1');
+  assert.equal(completed.commit, commit);
+  assert.equal(completed.baseCommit, f.baseCommit);
+  assert.equal(completed.merged, false);
+  assert.equal(completed.reviewer, 'claude');
+  assert.equal(git(f.repo, 'rev-parse', 'refs/heads/main'), f.baseCommit);
+  const review = f.orca.starts.find((start) => start.taskId.includes('#review#'))!;
+  assert.equal(review.agent, 'claude');
+  assert.equal(review.worktree, `id:repo-1::${f.orca.worktrees.get(dispatchId)}`);
+  assert.equal(review.name, undefined);
+  assert.ok(review.spec?.includes('READ-ONLY'));
+  assert.deepEqual(f.orca.stopped, ['ctx_2']);
+  assert.deepEqual(f.orca.released.sort(), ['ctx_1', 'ctx_2']);
+  const types = f.events('ok');
+  for (const type of ['task.enqueued', 'task.claimed', 'task.dispatched', 'autopilot.message_received', 'task.verification_started',
+    'verify.review_dispatched', 'task.verdict_recorded', 'task.completed']) assert.ok(types.includes(type), type);
+  assert.ok(f.service.pollEvents({ afterSeq: 0, limit: 1000 }).some((event) => event.eventType === 'task.completed'));
+});
+
+test('sends falsified deliveries back to the same worker and opens a card after the rework limit', async (t) => {
+  const f = fixture(t);
+  f.enqueue('bad', 'p1', { goal: 'Change the expected greeting in tests/app.test.mjs' }, 2);
+  const autopilot = f.make();
+  await pass(autopilot);
+  for (let round = 1; round <= 3; round += 1) {
+    f.orca.commit('ctx_1', { 'tests/app.test.mjs': testSource.replace('hello kernel!', `hello ${round}`) });
+    f.orca.post('ctx_1', 'worker_done', 'Changed the test');
+    await pass(autopilot);
+    if (round < 3) {
+      assert.deepEqual(f.status('bad'), { status: 'running', reworkCount: round, verdict: 'falsified' });
+      const sent = f.orca.sent.at(-1)!;
+      assert.equal(sent.dispatchId, 'ctx_1');
+      assert.match(sent.body, /protected_files/);
+      assert.match(sent.body, /tests\/app\.test\.mjs/);
+      assert.match(sent.body, new RegExp(`rework ${round} of 2`));
+    }
+  }
+  assert.deepEqual(f.status('bad'), { status: 'needs_decision', reworkCount: 2, verdict: 'falsified' });
+  assert.equal(f.orca.sent.length, 2);
+  assert.ok(f.orca.stopped.includes('ctx_1'));
+  const [card] = f.service.listDecisions({}) as unknown as { id: string; kind: string; taskId: string; options: string[] }[];
+  assert.equal(card?.kind, 'verification_failed');
+  assert.equal(card?.taskId, 'bad');
+  assert.ok(f.events('bad').includes('decision.opened'));
+
+  f.service.answerDecision(card!.id, { answer: card!.options[1]! });
+  await pass(autopilot);
+  assert.equal(f.status('bad').status, 'failed');
+  assert.ok(f.ledger.queryEvents({ taskId: 'bad' }).some((event) => event.eventType === 'decision.applied'
+    && (event.payload as { action: string }).action === 'failed'));
+  assert.equal(git(f.repo, 'rev-parse', 'refs/heads/main'), f.baseCommit);
+});
+
+test('rejects sensitive configuration outright and redispatches on the owner rework answer', async (t) => {
+  const f = fixture(t);
+  f.enqueue('sneaky');
+  const autopilot = f.make();
+  await pass(autopilot);
+  f.orca.commit('ctx_1', { 'src/app.mjs': fixedSource, '.mcp.json': '{}\n' });
+  f.orca.post('ctx_1', 'worker_done', 'done');
+  await pass(autopilot);
+  assert.deepEqual(f.status('sneaky'), { status: 'needs_decision', reworkCount: 0, verdict: 'falsified' });
+  assert.equal(f.orca.sent.length, 0);
+  const [card] = f.service.listDecisions({}) as unknown as { id: string; contextMd: string }[];
+  assert.match(card!.contextMd, /sensitive_paths/);
+
+  f.service.answerDecision(card!.id, { answer: 'Revert .mcp.json and keep only the source fix' });
+  await pass(autopilot);
+  assert.equal(f.status('sneaky').status, 'running');
+  const retry = f.orca.authorStarts()[1]!;
+  assert.equal(retry.baseBranch, 'ak-sneaky-1');
+  assert.ok(retry.spec?.includes('Owner guidance: Revert .mcp.json'));
+  assert.ok(retry.spec?.includes('sensitive_paths'));
+});
+
+test('turns a worker question into a decision card and relays the answer to that worker', async (t) => {
+  const f = fixture(t);
+  f.enqueue('ask');
+  const autopilot = f.make();
+  await pass(autopilot);
+  const messageId = f.orca.post('ctx_1', 'question', 'Should greet also trim the name?', { options: ['yes', 'no'] });
+  await pass(autopilot);
+  const [card] = f.service.listDecisions({}) as unknown as { id: string; kind: string; question: string; options: string[] }[];
+  assert.equal(card?.kind, 'worker_question');
+  assert.equal(card?.question, 'Should greet also trim the name?');
+  assert.deepEqual(card?.options, ['yes', 'no']);
+  assert.equal(f.status('ask').status, 'running');
+
+  f.service.answerDecision(card!.id, { answer: 'no' });
+  await pass(autopilot);
+  assert.deepEqual(f.orca.replies, [{ messageId, body: 'no' }]);
+  await pass(autopilot);
+  assert.equal(f.orca.replies.length, 1);
+  assert.ok(f.events('ask').includes('decision.applied'));
+});
+
+test('cools a quota-exhausted provider down and redispatches the task to the fallback provider', async (t) => {
+  const f = fixture(t);
+  f.enqueue('quota');
+  const autopilot = f.make();
+  await pass(autopilot);
+  f.orca.post('ctx_1', 'escalation', "You've hit your usage limit. Try again in 2 hours.");
+  await pass(autopilot);
+  assert.equal(f.status('quota').status, 'running');
+  const [first, second] = f.orca.authorStarts();
+  assert.equal(first?.agent, 'codex');
+  assert.equal(second?.agent, 'claude');
+  assert.equal(second?.baseBranch, 'ak-quota-1');
+  assert.ok(f.orca.stopped.includes('ctx_1'));
+  assert.equal(f.status('quota').reworkCount, 0);
+  const dispatches = f.ledger.queryEvents({ taskId: 'quota' }).filter((event) => event.eventType === 'task.dispatched')
+    .map((event) => event.payload as Record<string, unknown>);
+  assert.equal(dispatches[1]?.fallbackFrom, 'codex');
+  assert.equal(dispatches[1]?.baseCommit, f.baseCommit);
+});
+
+test('trips the circuit on authentication failures and opens a card', async (t) => {
+  const f = fixture(t);
+  f.enqueue('auth');
+  const autopilot = f.make();
+  await pass(autopilot);
+  f.orca.post('ctx_1', 'escalation', 'Worker needs a person before it can start', { stopReason: 'start-blocked' });
+  await pass(autopilot);
+  assert.equal(f.status('auth').status, 'needs_decision');
+  assert.ok(f.ledger.queryEvents().some((event) => event.eventType === 'circuit.tripped'));
+  const [card] = f.service.listDecisions({}) as unknown as { kind: string }[];
+  assert.equal(card?.kind, 'circuit_tripped');
+});
+
+test('resumes after a restart under the same lease and ignores a worker fenced off by an expired lease', async (t) => {
+  const f = fixture(t);
+  f.enqueue('resume');
+  f.enqueue('fenced', 'p2');
+  const first = f.make();
+  await pass(first);
+  await first.stop();
+  const resumeDispatch = f.orca.authorStarts().findIndex((start) => start.taskId === 'resume') + 1;
+  const fencedDispatch = f.orca.authorStarts().findIndex((start) => start.taskId === 'fenced') + 1;
+
+  // An interrupted verification restarts from the recorded branch under the unchanged fencing token.
+  f.orca.commit(`ctx_${resumeDispatch}`, { 'src/app.mjs': fixedSource });
+  f.ledger.db.prepare("UPDATE tasks SET status='verifying' WHERE id='resume'").run();
+  // The other task's lease expires while the kernel is down.
+  f.ledger.db.prepare("UPDATE tasks SET lease_expires_at=? WHERE id='fenced'").run(Date.now() - 1);
+  f.orca.commit(`ctx_${fencedDispatch}`, { 'src/app.mjs': fixedSource });
+  f.orca.post(`ctx_${fencedDispatch}`, 'worker_done', 'late result');
+
+  const second = f.make();
+  await pass(second);
+  assert.equal(f.status('resume').status, 'done');
+  const resumed = f.ledger.queryEvents({ taskId: 'resume' }).filter((event) => event.eventType === 'task.completed');
+  assert.equal(resumed[0]?.fencingToken, 2);
+  assert.equal(f.status('fenced').status, 'running');
+  const fenced = f.ledger.db.prepare("SELECT fencing_token AS token FROM tasks WHERE id='fenced'").get() as { token: number };
+  assert.equal(fenced.token, 3);
+  assert.ok(!f.ledger.queryEvents({ taskId: 'fenced' }).some((event) => event.eventType === 'autopilot.message_received'));
+  assert.equal(f.orca.authorStarts().filter((start) => start.taskId === 'fenced').length, 2);
+});
+
+test('an HTTP enqueue wakes the autopilot without waiting for the next interval', async (t) => {
+  const f = fixture(t, { intervalMs: 3_600_000 });
+  const autopilot = f.make();
+  const api = createKernelApiServer({ ledger: f.ledger, token: 'test-token', hooks: { taskEnqueued: () => autopilot.trigger() } });
+  const address = await api.listen();
+  t.after(async () => { await autopilot.stop(); await autopilot.idle(); await api.close(); });
+  const response = await fetch(`http://127.0.0.1:${address.port}/api/tasks`, { method: 'POST',
+    headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: 'http', projectId: 'p1', title: 'HTTP task', spec: { kind: 'backend', goal: 'Fix greet' } }) });
+  assert.equal(response.status, 201);
+  for (let attempt = 0; attempt < 100 && f.status('http').status !== 'running'; attempt += 1) await delay(50);
+  await autopilot.idle();
+  assert.equal(f.status('http').status, 'running');
+  assert.equal(f.orca.authorStarts()[0]?.taskId, 'http');
+});
+
+test('waits for a reviewer with spaced non-blocking peeks and parses its decision', async () => {
+  const other: OrcaWorkerEvent = { id: 'old', dispatchId: 'ctx_old', type: 'worker_done', stopReason: undefined, subject: 'x', body: 'y',
+    payload: { dispatchId: 'ctx_old', outcome: 'succeeded' } };
+  const reply: OrcaWorkerEvent = { id: 'rev', dispatchId: 'ctx_rev', type: 'worker_done', stopReason: undefined, subject: 'Review',
+    body: `${REVIEW_MARKER}REJECT\nThe test was weakened.`, payload: { dispatchId: 'ctx_rev', outcome: 'succeeded' } };
+  let calls = 0;
+  const started = performance.now();
+  const settled = await waitForDispatchSettlement({ peekRunMessages: async () => (++calls >= 3 ? [other, reply] : [other]) },
+    'run', 'ctx_rev', 5000, 40);
+  assert.equal(calls, 3);
+  assert.ok(performance.now() - started >= 70);
+  assert.deepEqual(parseReviewReply(settled), { decision: 'reject', summary: `Review\n${REVIEW_MARKER}REJECT\nThe test was weakened.` });
+  assert.equal(await waitForDispatchSettlement({ peekRunMessages: async () => [other] }, 'run', 'ctx_rev', 30, 10), null);
+  assert.equal(parseReviewReply(null).decision, 'unavailable');
+  assert.equal(parseReviewReply({ ...reply, body: 'looks good' }).decision, 'unavailable');
+});
+
+test('reads the autopilot switch with proj-e2e-sandbox as the default', () => {
+  assert.deepEqual(readAutopilotConfig({}).projectIds, [...DEFAULT_AUTOPILOT_PROJECTS]);
+  assert.deepEqual(readAutopilotConfig({ KERNEL_AUTOPILOT_PROJECTS: 'off' }).projectIds, []);
+  assert.deepEqual(readAutopilotConfig({ KERNEL_AUTOPILOT_PROJECTS: '' }).projectIds, []);
+  assert.deepEqual(readAutopilotConfig({ KERNEL_AUTOPILOT_PROJECTS: 'a, b' }).projectIds, ['a', 'b']);
+  const config = readAutopilotConfig({ KERNEL_AUTOPILOT_DEFAULT_ROUTES: '{"research":{"provider":"antigravity"}}' });
+  assert.deepEqual(config.defaultRoutes.research, { provider: 'antigravity' });
+  assert.equal(config.defaultRoutes.frontend?.provider, 'claude');
+  assert.throws(() => readAutopilotConfig({ KERNEL_AUTOPILOT_INTERVAL_MS: '5' }));
+  assert.throws(() => readAutopilotConfig({ KERNEL_AUTOPILOT_DEFAULT_ROUTES: '{"ops":{"provider":"x"}}' }));
+});

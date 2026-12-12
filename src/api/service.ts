@@ -98,11 +98,12 @@ export function acceptanceContract(input: unknown): AcceptanceContract {
 
 function projectRoutes(input: unknown) {
   const data = object(input);
-  return Object.fromEntries(['backend', 'test', 'frontend'].map((category) => {
+  return Object.fromEntries(['backend', 'test', 'frontend', 'research'].flatMap((category) => {
+    if (category === 'research' && data.research === undefined) return [];
     const route = object(data[category]);
-    return [category, { provider: stringField(route, 'provider', 100),
+    return [[category, { provider: stringField(route, 'provider', 100),
       ...(route.model === undefined ? {} : { model: stringField(route, 'model', 100) }),
-      ...(route.effort === undefined ? {} : { effort: stringField(route, 'effort', 100) }) }];
+      ...(route.effort === undefined ? {} : { effort: stringField(route, 'effort', 100) }) }] as const];
   }));
 }
 
@@ -110,9 +111,15 @@ function projectRow(row: Record<string, unknown>) {
   return { ...row, contract: jsonColumn(row.contract), routes: jsonColumn(row.routes) };
 }
 
+export interface KernelApiHooks {
+  /** Called after a task is enqueued, for example to wake the autopilot immediately. */
+  taskEnqueued?: () => void;
+  decisionAnswered?: () => void;
+}
+
 export class KernelApiService {
   constructor(private readonly ledger: Ledger, private readonly scheduler = new Scheduler(ledger),
-    private readonly notify: () => void = () => {}) {}
+    private readonly notify: () => void = () => {}, private readonly hooks: KernelApiHooks = {}) {}
 
   health() {
     const counts = this.ledger.db.prepare(`SELECT
@@ -203,6 +210,7 @@ export class KernelApiService {
       return { ...task, spec: jsonColumn(task?.spec), verdictEvidence: null };
     });
     this.notify();
+    this.hooks.taskEnqueued?.();
     return result;
   }
 
@@ -239,6 +247,7 @@ export class KernelApiService {
       return { ...updated, options: jsonColumn(updated?.options) };
     });
     this.notify();
+    this.hooks.decisionAnswered?.();
     return result;
   }
 

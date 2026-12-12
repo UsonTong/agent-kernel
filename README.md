@@ -3,3 +3,77 @@
 无头编排内核：自写薄调度员 + SQLite 账本，执行交给 Orca，运行于 WSL2。
 
 方案与任务计划：C:\Users\SC990785\Documents\UT\研究报告\2026-12-11_无头编排内核_最终方案与任务计划.md
+
+## 自动派活（autopilot）
+
+常驻服务（`serve`）除 API 和对账循环外还启动自动派活循环：定时（默认 20 秒）跑一轮，`enqueue_task` / `POST /api/tasks` 入队和 `answer_decision` 答卡时立即再跑一轮。全程不需要手动命令，也绝不合并到默认分支。
+
+每轮按顺序做：
+
+1. **续租**：给本循环持有的 claimed / running / verifying 任务续租（租约默认 15 分钟，剩一半时续）。
+2. **重启续跑**：上次进程中断在 verifying 的任务，按记录的分支和同一个 fencing token 重新验收；claimed 但没记下 dispatch 的任务退回 rework_queued。租约已过期的任务被回收并换新 token，旧 worker 由本循环停止、释放，执行记录记为 `reconciled_lost`。
+3. **回收**：用内核 mailbox 终端 `orchestration check --peek` 读本 Run 的 worker 消息，按消息 ID 去重（`autopilot.message_received`），只处理当前 token 的执行：
+   - `worker_done`（succeeded）→ running→verifying，跑验收关；
+   - `question`（worker 的 `orchestration ask`），以及分类不出失败类型的 `escalation` → 开决策卡（`worker_question` / `worker_escalation`），任务保持 running 和租约；
+   - `escalation` 或 `worker_done --outcome failed` → 按 `routing/failures.ts` 分类处理（见下）。
+4. **答卡**：答过的 worker 提问卡用 `orchestration reply --id <原消息>` 把答复发回同一个 worker；答过的升级卡按答复转 rework_queued（新 worker 从上次任务分支继续，答复作为指导写进说明）或 failed（答复含「失败/放弃/fail」或选第二项）。
+5. **派活**：`Scheduler` 按固定规则领取：全局写代码 ≤3、每项目 ≤ `max_concurrency`（默认 1）、待审积压（needs_decision 任务加 open 决策卡）≥2 时暂停派新活、每家 provider 同时 ≤2（`KERNEL_AUTOPILOT_MAX_PER_PROVIDER`，1 或 2）。
+
+### 任务 spec 字段约定
+
+`enqueue_task` 的 `spec` 是 JSON 对象，autopilot 读取以下字段，其余字段原样存账本：
+
+| 字段 | 说明 |
+| --- | --- |
+| `kind` | `backend`（默认）、`frontend`、`test`、`research`。旧字段 `category` 也认。`read_only_probe` 永远不会被自动派活。 |
+| `goal` | 目标，一段文字。缺省用 `description`，再缺省用任务 title。 |
+| `acceptance` | 验收标准，字符串或字符串数组。项目契约的验收命令总会附上。 |
+| `constraints` | 约束，字符串或字符串数组。 |
+| `provider` / `model` / `effort` | 可选覆写，优先于项目路由。值只允许 `[A-Za-z0-9][\w.:/@+-]*`（≤100 字符）。 |
+
+任务的 `maxRework`（入队参数，默认 2）是返工上限。
+
+worker 收到的说明由 title、spec 和项目契约拼成：目标、验收标准、约束、验收命令、受保护路径（契约 `protectedPaths` 加 `.claude/`、`.vscode/`、`.mcp.json`）、基线规则（容忍的已知失败数），以及固定规则：只在任务分支上提交、不切分支、不合并/不 rebase/不推送、不改受保护文件、完成后 `worker_done --outcome succeeded` 且正文带 `COMMIT=<完整提交号>`、拿不准就 `orchestration ask`。没有登记验收命令（`contract.commands`）的项目不派活，账本记 `autopilot.dispatch_blocked`（`project_contract_missing`）。
+
+### 路由规则
+
+1. 基础路由：项目 `routes[kind]`；没有时 `test`/`research`/`frontend` 退到项目 `routes.backend`；项目没有路由时用默认路由 `backend→codex`、`test→codex`、`frontend→claude`、`research→claude`（`KERNEL_AUTOPILOT_DEFAULT_ROUTES` 可改，JSON，如 `{"research":{"provider":"antigravity"}}`）。项目路由可登记 `research` 键。
+2. spec 显式覆写优先：给了 `provider` 时只沿用同一家的 model/effort；只给 `model`/`effort` 时套在基础路由的 provider 上。Orca 要求 `--effort` 必须配 `--model`，没有 model 时不传 effort。
+3. 派活前查额度：provider 处于冷却（账本 `routing.cooldown_set`）就不派。配置了预算（`ProviderBudget`）时同时查日/周预算。被挡时按 `KERNEL_AUTOPILOT_FALLBACK_PROVIDERS`（默认 `codex,claude`）换家，换家时不带原 model/effort，事件记 `fallbackFrom`；spec 显式指定 provider 的任务不换家，等冷却结束。
+4. 失败处理（`failures.ts` 的动作）：
+   - 认证失效（含 `start-blocked`）、未知 → `trip_circuit`：该 provider 冷却 1 小时，写 `circuit.tripped`，任务转 needs_decision 并开卡，停掉 worker。
+   - 额度耗尽 → `handoff_or_cooldown`：冷却到报错给的重置时间（没有就 1 小时），任务退回 rework_queued（不计返工），下一轮自动换家，新 worker 从原任务分支继续。
+   - 限流、卡死 → `retry_backoff`：冷却 5 分钟后重派。自动重试（不计返工）累计 3 次后开卡。
+   - 模型失败 → `fail_or_rework`：未到返工上限就计一次返工、换新 worker 重派，否则开卡。
+
+### 验收关与结案
+
+worker_done 后在任务分支的最新提交上跑 `verifyCommit` 全套：有新提交、敏感路径（`.claude/`、`.vscode/`、`.mcp.json`，含历史提交）、受保护文件 SHA-256 指纹、源码与测试不得同改、源码里不得特判测试、在干净导出上重跑契约验收命令（已知失败只能在基线内）、另一家模型只读审查。审查员按 `KERNEL_AUTOPILOT_REVIEWERS`（默认 `claude,codex`）选第一个与作者不同且不在冷却中的 provider，经 Orca 在同一个任务工作区里起一个只读 worker，正文首行必须是 `REVIEW_DECISION=APPROVE` 或 `REVIEW_DECISION=REJECT`；审查期间任务分支被改动则判未验证。结论（verified / falsified / unverified）和证据写进 `tasks.verdict_evidence_json` 和 `task.verdict_recorded`。
+
+- 通过 → verifying→done，写 `task.completed`（分支、提交号、基线提交、工作区、dispatch、审查员、各项检查结果、`merged:false`），释放 worker。分支和工作区保留给主人审阅，合并另行决定。
+- 不通过且未到 `maxRework` → 把具体原因（失败检查、路径、命令输出尾部、审查意见）发回**同一个** worker（`orchestration send --to dispatch:<id> --type handoff`），任务回到 running，`rework_count+1`，写 `task.rework_requested`。
+- 超过上限，或提交改了敏感配置（直接拒收，不返工）→ 任务转 needs_decision，开 `verification_failed` 决策卡，停掉并释放 worker。
+
+所有环节都写账本事件，`poll_events` / WebSocket 能拉到：`task.dispatched`、`autopilot.message_received`、`task.verification_started`、`verify.review_dispatched`、`task.verdict_recorded`、`task.rework_requested`、`decision.opened`、`decision.applied`、`task.completed`、`circuit.tripped`、`routing.cooldown_set`、`autopilot.dispatch_blocked`。
+
+### 开关
+
+| 环境变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `KERNEL_AUTOPILOT_PROJECTS` | `proj-e2e-sandbox` | 逗号分隔的项目 ID，只有这些项目会被自动派活。`off`、`none` 或空值关闭。 |
+| `KERNEL_AUTOPILOT_INTERVAL_MS` | `20000` | 循环间隔。 |
+| `KERNEL_AUTOPILOT_LEASE_MS` | `900000` | 自动派活任务的租约。 |
+| `KERNEL_AUTOPILOT_REVIEW_TIMEOUT_MS` | `1200000` | 等审查员回复的上限，超时判未验证。 |
+| `KERNEL_AUTOPILOT_REVIEWERS` | `claude,codex` | 审查员候选顺序。 |
+| `KERNEL_AUTOPILOT_FALLBACK_PROVIDERS` | `codex,claude` | 换家顺序。 |
+| `KERNEL_AUTOPILOT_DEFAULT_ROUTES` | 见上 | 项目没有路由时的默认路由。 |
+| `KERNEL_AUTOPILOT_MAX_PER_PROVIDER` | `2` | 每家同时运行的写代码 worker 上限（1 或 2）。 |
+| `KERNEL_ORCA_MAILBOX_WORKTREE` | 第一个启用项目的 `path:<repo_path>` | 内核 mailbox 终端所在的 Orca 工作区。 |
+
+### Orca 接入要点
+
+- 内核以 kernel 用户调用 WSL 内的 `orca-ide`（`KERNEL_ORCA_ENVIRONMENT=wsl-local`）。worker 由 agent 用户的 `orca serve` 启动，所以 AI CLI 以 agent 用户运行，看不到 `/srv/kernel`（700）里的账本和令牌。
+- 每个任务开独立工作区和分支：`worker-start --repo id:<repoId> --worktree new-top-level --name ak-<task>-<token> --base-branch <默认分支或上次任务分支> --setup skip --keep-open --agent … [--model … [--effort …]] --spec <说明>`。Orca 用 `--name` 作分支名，工作区在 `/home/agent/orca/workspaces/<repo>/<name>`。`repoId` 由 `orca repo list` 按 `repo_path` 查得，项目仓库必须先在 Orca 登记。
+- **现有检出的限制**：`--name`、`--repo`、`--base-branch`、`--display-name`、`--comment`、`--setup` 都是“新建工作区”参数，对 `--worktree id:…`/`current` 这类现有检出一律被拒（试点探测时 `--setup` 被拒就是这个原因）。所以写代码任务一律用 `new-top-level` 新建工作区；只读审查员在现有任务工作区里启动，只传 `--worktree id:<repo>::<path> --agent --spec`，不带任何创建参数。
+- 返工用 `orchestration send --from <mailbox> --to dispatch:<id> --type handoff`；答复 worker 提问用 `orchestration reply --from <mailbox> --id <消息 ID>`。mailbox 终端句柄记在 `autopilot.mailbox_opened`，内核重启后先 `terminal show` 确认仍在再沿用，这样旧 Run 的消息还能读到；服务停止时不关闭 mailbox。
+- 内核执行 git 一律经 `KernelGit` / `VerificationGit`：`core.hooksPath` 指向空目录、`core.fsmonitor=false`、清掉 `GIT_*` 环境变量。

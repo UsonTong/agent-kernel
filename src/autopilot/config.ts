@@ -1,0 +1,66 @@
+import type { TaskKind } from './spec.js';
+import { TASK_KINDS } from './spec.js';
+import type { Route } from '../routing/router.js';
+
+export const DEFAULT_AUTOPILOT_PROJECTS = ['proj-e2e-sandbox'] as const;
+
+export interface AutopilotConfig {
+  projectIds: string[];
+  intervalMs: number;
+  leaseDurationMs: number;
+  reviewTimeoutMs: number;
+  reviewerProviders: string[];
+  fallbackProviders: string[];
+  defaultRoutes: Partial<Record<TaskKind, Route>>;
+  maxPerProvider: number;
+  mailboxWorktree: string | undefined;
+}
+
+export const DEFAULT_ROUTES: Readonly<Record<TaskKind, Route>> = {
+  backend: { provider: 'codex' }, test: { provider: 'codex' }, frontend: { provider: 'claude' }, research: { provider: 'claude' },
+};
+
+function csv(value: string): string[] {
+  return value.split(',').map((item) => item.trim()).filter(Boolean);
+}
+
+function milliseconds(env: NodeJS.ProcessEnv, key: string, fallback: number, min: number, max: number): number {
+  const raw = env[key];
+  if (raw === undefined || raw === '') return fallback;
+  if (!/^\d+$/.test(raw) || Number(raw) < min || Number(raw) > max) throw new Error(`Invalid ${key}`);
+  return Number(raw);
+}
+
+/**
+ * KERNEL_AUTOPILOT_PROJECTS lists the projects the kernel dispatches by itself. Unset means proj-e2e-sandbox only;
+ * "off", "none" or an empty value disables the autopilot.
+ */
+export function readAutopilotConfig(env: NodeJS.ProcessEnv): AutopilotConfig {
+  const raw = env.KERNEL_AUTOPILOT_PROJECTS;
+  const projectIds = raw === undefined ? [...DEFAULT_AUTOPILOT_PROJECTS]
+    : /^\s*(?:off|none|false|0)?\s*$/i.test(raw) ? [] : csv(raw);
+  if (projectIds.some((id) => id.length > 200 || /\s/.test(id))) throw new Error('Invalid KERNEL_AUTOPILOT_PROJECTS');
+  let defaultRoutes: Partial<Record<TaskKind, Route>> = { ...DEFAULT_ROUTES };
+  if (env.KERNEL_AUTOPILOT_DEFAULT_ROUTES) {
+    const parsed = JSON.parse(env.KERNEL_AUTOPILOT_DEFAULT_ROUTES) as Record<string, unknown>;
+    for (const [kind, value] of Object.entries(parsed)) {
+      const route = value as Partial<Route> | null;
+      if (!TASK_KINDS.some((item) => item === kind) || typeof route?.provider !== 'string' || !route.provider.trim()) {
+        throw new Error('Invalid KERNEL_AUTOPILOT_DEFAULT_ROUTES');
+      }
+      defaultRoutes = { ...defaultRoutes, [kind]: { provider: route.provider,
+        ...(typeof route.model === 'string' ? { model: route.model } : {}), ...(typeof route.effort === 'string' ? { effort: route.effort } : {}) } };
+    }
+  }
+  const maxPerProvider = milliseconds(env, 'KERNEL_AUTOPILOT_MAX_PER_PROVIDER', 2, 1, 2);
+  return {
+    projectIds,
+    intervalMs: milliseconds(env, 'KERNEL_AUTOPILOT_INTERVAL_MS', 20_000, 1000, 3_600_000),
+    leaseDurationMs: milliseconds(env, 'KERNEL_AUTOPILOT_LEASE_MS', 15 * 60_000, 60_000, 24 * 3_600_000),
+    reviewTimeoutMs: milliseconds(env, 'KERNEL_AUTOPILOT_REVIEW_TIMEOUT_MS', 20 * 60_000, 60_000, 3 * 3_600_000),
+    reviewerProviders: csv(env.KERNEL_AUTOPILOT_REVIEWERS ?? 'claude,codex'),
+    fallbackProviders: csv(env.KERNEL_AUTOPILOT_FALLBACK_PROVIDERS ?? 'codex,claude'),
+    defaultRoutes, maxPerProvider,
+    mailboxWorktree: env.KERNEL_ORCA_MAILBOX_WORKTREE?.trim() || undefined,
+  };
+}

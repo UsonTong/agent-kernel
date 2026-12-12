@@ -4,6 +4,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { ObservableLedger } from './api/event-hub.js';
+import { Autopilot } from './autopilot/autopilot.js';
+import { readAutopilotConfig } from './autopilot/config.js';
 import { loadKernelClientConfig, runMcpStdio } from './api/mcp-stdio.js';
 import { createKernelApiServer } from './api/server.js';
 import { acceptanceContract, object, stringField } from './api/service.js';
@@ -31,19 +33,36 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   const port = Number(env.KERNEL_PORT ?? 8787);
   if (!/^\d+$/.test(env.KERNEL_PORT ?? '8787') || !Number.isInteger(port) || port < 0 || port > 65_535) throw new Error('Invalid KERNEL_PORT');
   const onError = (error: unknown): void => { process.stderr.write(`Agent kernel: ${error instanceof Error ? error.message : String(error)}\n`); };
+  const config = readAutopilotConfig(env);
   const ledger = new ObservableLedger(dbPath);
   const scheduler = new Scheduler(ledger);
-  const orca = new OrcaReconcileClient({ executable: env.KERNEL_ORCA_BIN ?? (process.platform === 'win32' ? 'orca' : 'orca-ide'),
-    ...(env.KERNEL_ORCA_ENVIRONMENT ? { environment: env.KERNEL_ORCA_ENVIRONMENT } : {}) });
+  const orcaOptions = { executable: env.KERNEL_ORCA_BIN ?? (process.platform === 'win32' ? 'orca' : 'orca-ide'),
+    ...(env.KERNEL_ORCA_ENVIRONMENT ? { environment: env.KERNEL_ORCA_ENVIRONMENT } : {}) };
+  const orca = new OrcaReconcileClient(orcaOptions);
   const reconciler = new Reconciler(ledger, orca, { onError });
+  let autopilot: Autopilot | undefined;
+  if (config.projectIds.length) {
+    const first = ledger.db.prepare(`SELECT repo_path AS repoPath FROM projects WHERE id IN (${config.projectIds.map(() => '?').join(',')})
+      ORDER BY created_at, id LIMIT 1`).get(...config.projectIds) as { repoPath: string } | undefined;
+    const mailboxWorktree = config.mailboxWorktree ?? (first ? `path:${first.repoPath}` : undefined);
+    if (mailboxWorktree) {
+      autopilot = new Autopilot(ledger, new OrcaAdapter({ ...orcaOptions, mailboxWorktree, mailboxTitle: 'kernel-autopilot-mailbox' }), {
+        projectIds: config.projectIds, intervalMs: config.intervalMs, leaseDurationMs: config.leaseDurationMs,
+        reviewTimeoutMs: config.reviewTimeoutMs, reviewerProviders: config.reviewerProviders, maxPerProvider: config.maxPerProvider,
+        router: { defaultRoutes: config.defaultRoutes, fallbackProviders: config.fallbackProviders }, mailboxWorktree, onError,
+      });
+    } else onError(new Error('Autopilot disabled: none of KERNEL_AUTOPILOT_PROJECTS is registered'));
+  }
   const api = createKernelApiServer({ ledger, scheduler, token, port, host: env.KERNEL_HOST ?? '127.0.0.1', onError,
+    hooks: { taskEnqueued: () => autopilot?.trigger(), decisionAnswered: () => autopilot?.trigger() },
     ...(env.KERNEL_ALLOWED_HOSTS ? { allowedHosts: env.KERNEL_ALLOWED_HOSTS.split(',').map((value) => value.trim()) } : {}),
     ...(env.KERNEL_ALLOWED_ORIGINS ? { allowedOrigins: env.KERNEL_ALLOWED_ORIGINS.split(',').map((value) => value.trim()) } : {}) });
   let closed: Promise<void> | undefined;
   const stop = (): Promise<void> => {
     closed ??= (async () => {
       try {
-        const results = await Promise.allSettled([api.close(), reconciler.stop()]);
+        // The autopilot mailbox terminal stays open so a restarted kernel can keep reading its workers' mail.
+        const results = await Promise.allSettled([api.close(), reconciler.stop(), autopilot?.stop()]);
         const errors = results.flatMap((result) => result.status === 'rejected' ? [result.reason] : []);
         if (errors.length) throw new AggregateError(errors, 'Agent kernel shutdown did not complete cleanly');
       } finally { ledger.close(); }
@@ -53,7 +72,8 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   try {
     const address = await api.listen();
     void reconciler.start().catch(onError);
-    return { address, stop };
+    autopilot?.start();
+    return { address, stop, autopilotProjects: autopilot ? [...config.projectIds] : [] };
   } catch (error) {
     await stop();
     throw error;
@@ -72,7 +92,8 @@ async function serve(): Promise<void> {
   };
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
-  process.stdout.write(`Agent kernel listening on ${daemon.address.address}:${daemon.address.port}\n`);
+  process.stdout.write(`Agent kernel listening on ${daemon.address.address}:${daemon.address.port}; autopilot projects: ${
+    daemon.autopilotProjects.join(',') || 'off'}\n`);
 }
 
 async function smoke(args: string[]): Promise<void> {

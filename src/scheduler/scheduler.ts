@@ -18,6 +18,11 @@ export interface SchedulerOptions {
   maxPendingReview?: number;
   maxPerProvider?: number | Readonly<Record<string, number>>;
   routeProvider?: (candidate: SchedulingCandidate) => string | undefined;
+  /** Only these projects are eligible when set. */
+  projectIds?: readonly string[];
+  /** Replaces project routes, spec.provider and routeProvider. Undefined skips the candidate. */
+  resolveRoute?: (candidate: SchedulingCandidate & { title: string; routes: JsonValue | null }) =>
+    { provider: string; model?: string; effort?: string } | undefined;
 }
 
 export type SchedulingBlock = 'scheduler_paused' | 'pending_review_backpressure';
@@ -47,6 +52,7 @@ export class TaskNotDeferrableError extends Error {
 
 interface CandidateRow {
   taskId: string;
+  title: string;
   projectId: string;
   specJson: string;
   maxConcurrency: number;
@@ -93,6 +99,8 @@ export class Scheduler {
   private readonly defaultProviderLimit: number;
   private readonly providerLimits: ReadonlyMap<string, number>;
   private readonly routeProvider: NonNullable<SchedulerOptions['routeProvider']>;
+  private readonly projectIds: readonly string[] | undefined;
+  private readonly resolveRoute: SchedulerOptions['resolveRoute'];
 
   constructor(private readonly ledger: Ledger, options: SchedulerOptions = {}) {
     this.state = new TaskStateMachine(ledger);
@@ -108,6 +116,8 @@ export class Scheduler {
     this.providerLimits = new Map(Object.entries(typeof options.maxPerProvider === 'object' ? options.maxPerProvider : {})
       .map(([provider, limit]) => [provider, nonnegativeInteger(limit, `maxPerProvider.${provider}`)]));
     this.routeProvider = options.routeProvider ?? (() => 'codex');
+    this.projectIds = options.projectIds ? [...options.projectIds] : undefined;
+    this.resolveRoute = options.resolveRoute;
   }
 
   pause(): void {
@@ -173,7 +183,7 @@ export class Scheduler {
     for (const { projectId } of coding) projectCounts.set(projectId, (projectCounts.get(projectId) ?? 0) + 1);
     const providerCounts = this.providerCounts(new Map(coding.map(({ id, fencingToken }) => [id, fencingToken])));
     const candidates = this.ledger.db.prepare(`
-      SELECT t.id AS taskId, t.project_id AS projectId, t.spec_json AS specJson, p.max_concurrency AS maxConcurrency,
+      SELECT t.id AS taskId, t.title, t.project_id AS projectId, t.spec_json AS specJson, p.max_concurrency AS maxConcurrency,
         p.routes_json AS routesJson
       FROM tasks t JOIN projects p ON p.id = t.project_id
       WHERE p.status = 'active' AND t.status IN (${queuedStatuses}) AND (? IS NULL OR t.id = ?)
@@ -181,15 +191,19 @@ export class Scheduler {
     `).all(onlyTaskId ?? null, onlyTaskId ?? null) as unknown as CandidateRow[];
 
     let codingTotal = coding.length;
-    for (const { taskId, projectId, maxConcurrency, specJson, routesJson } of candidates) {
+    for (const { taskId, title, projectId, maxConcurrency, specJson, routesJson } of candidates) {
+      if (this.projectIds && !this.projectIds.includes(projectId)) continue;
       const projectCount = projectCounts.get(projectId) ?? 0;
       if (codingTotal >= this.maxGlobalCoding || projectCount >= maxConcurrency) {
         outcome.skipped.push({ taskId, reason: codingTotal >= this.maxGlobalCoding ? 'global_concurrency' : 'project_concurrency' });
         continue;
       }
       const candidate = { taskId, projectId, spec: JSON.parse(specJson) as JsonValue };
-      const route = configuredRoute(routesJson, candidate.spec);
-      const provider = route?.provider ?? readProvider(candidate.spec) ?? this.routeProvider(candidate)?.trim();
+      const route = this.resolveRoute
+        ? this.resolveRoute({ ...candidate, title, routes: routesJson ? JSON.parse(routesJson) as JsonValue : null })
+        : configuredRoute(routesJson, candidate.spec);
+      const provider = this.resolveRoute ? route?.provider.trim()
+        : route?.provider ?? readProvider(candidate.spec) ?? this.routeProvider(candidate)?.trim();
       if (!provider) {
         outcome.skipped.push({ taskId, reason: 'no_provider' });
         continue;

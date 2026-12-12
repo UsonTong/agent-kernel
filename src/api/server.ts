@@ -5,7 +5,7 @@ import type { Ledger } from '../ledger/ledger.js';
 import type { Scheduler } from '../scheduler/scheduler.js';
 import { CompletionEventHub, type CompletionEventHubOptions } from './event-hub.js';
 import { createMcpHandler, rpcError } from './mcp.js';
-import { apiError, ApiError, integer, KernelApiService, object } from './service.js';
+import { apiError, ApiError, integer, KernelApiService, object, type KernelApiHooks } from './service.js';
 import { EventSocket, rejectUpgrade, upgradeKey } from './websocket.js';
 
 export interface KernelApiOptions extends CompletionEventHubOptions {
@@ -16,6 +16,7 @@ export interface KernelApiOptions extends CompletionEventHubOptions {
   port?: number;
   allowedHosts?: readonly string[];
   allowedOrigins?: readonly string[];
+  hooks?: KernelApiHooks;
 }
 
 const loopback = new Set(['localhost', '127.0.0.1', '[::1]']);
@@ -77,7 +78,7 @@ export function createKernelApiServer(options: KernelApiOptions) {
   const allowedOrigins = options.allowedOrigins === undefined ? undefined : new Set(options.allowedOrigins);
   const sockets = new Set<EventSocket>();
   const hub = new CompletionEventHub(options.ledger, options);
-  const service = new KernelApiService(options.ledger, options.scheduler, () => hub.notify());
+  const service = new KernelApiService(options.ledger, options.scheduler, () => hub.notify(), options.hooks);
   const mcp = createMcpHandler(service);
   const server = createServer({ headersTimeout: 15_000, requestTimeout: 15_000, keepAliveTimeout: 5000, maxHeaderSize: 16_384 }, handle);
 

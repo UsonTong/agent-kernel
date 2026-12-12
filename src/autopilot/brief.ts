@@ -1,0 +1,75 @@
+import type { AcceptanceContract } from '../verify/contract.js';
+import type { TaskSpec } from './spec.js';
+
+export interface WorkerBriefInput {
+  taskId: string;
+  title: string;
+  spec: TaskSpec;
+  projectName: string;
+  defaultBranch: string;
+  branch: string;
+  contract: AcceptanceContract;
+  /** Owner guidance or the previous attempt's rejection, for a re-dispatch after rework or a decision. */
+  priorAttempt?: string;
+}
+
+export const COMMIT_MARKER = 'COMMIT=';
+const sensitive = ['.claude/', '.vscode/', '.mcp.json'];
+
+function commandLine(command: AcceptanceContract['commands'][number]): string {
+  const args = (command.args ?? []).map((arg) => /[\s"'`$]/.test(arg) ? JSON.stringify(arg) : arg);
+  return [command.cwd && command.cwd !== '.' ? `(cd ${command.cwd})` : '', command.file, ...args].filter(Boolean).join(' ');
+}
+
+function bullets(items: readonly string[], empty: string): string {
+  return items.length ? items.map((item) => `- ${item}`).join('\n') : `- ${empty}`;
+}
+
+/** The kernel's dispatch text. It never contains ledger paths, tokens or fingerprints. */
+export function buildWorkerBrief(input: WorkerBriefInput): string {
+  const { contract, spec } = input;
+  const known = contract.commands.flatMap((command) => command.knownVitestFailures ?? command.nodeTestBaseline?.failures ?? []);
+  const sections = [
+    `# ${input.title}`,
+    `Kernel task ${input.taskId} in project ${input.projectName} (kind: ${spec.kind}).`,
+    `## Goal\n${spec.goal}`,
+    `## Acceptance criteria\n${bullets(spec.acceptance, 'The project acceptance commands below pass on a clean export of your commit.')}`,
+    `## Constraints\n${bullets(spec.constraints, 'None beyond the fixed rules.')}`,
+    `## Project acceptance contract\nThe kernel reruns these commands on a clean export of your commit; they must exit 0:\n${
+      bullets(contract.commands.map((command) => `\`${commandLine(command)}\``), 'No commands configured.')}`,
+    `Protected paths (do not modify, delete or add files under them): ${
+      [...new Set([...(contract.protectedPaths ?? []), ...sensitive])].map((path) => `\`${path}\``).join(', ')}.`,
+    'Existing tests, test fixtures, test helpers and test/lint configuration are protected as well; their SHA-256 fingerprints are compared after you finish.',
+    contract.allowNewTestsWithSourceChanges ? 'You may add new tests alongside source changes.'
+      : 'Do not change production source and test files in the same delivery.',
+    known.length ? `Test baseline: ${known.length} known failing test(s) are tolerated; any other failing test blocks acceptance.`
+      : 'Test baseline: no failing tests are tolerated.',
+    ...(input.priorAttempt ? [`## Previous attempt\n${input.priorAttempt}`] : []),
+    `## Fixed rules
+1. Work only in this worktree and commit only on branch \`${input.branch}\`. Do not switch branches.
+2. Do not merge, rebase onto, or push to \`${input.defaultBranch}\` or any other branch, and do not push to any remote.
+3. Do not modify protected paths. A commit that touches \`.claude/\`, \`.vscode/\` or \`.mcp.json\` is rejected outright.
+4. Do not special-case tests in production code or weaken assertions.
+5. When the goal is done, commit everything, then send worker_done with --outcome succeeded and put \`${COMMIT_MARKER}<full commit sha>\` in the body.
+6. If the goal is ambiguous or needs a decision, use \`orca orchestration ask\` and wait for the answer instead of guessing.`,
+  ];
+  return sections.join('\n\n');
+}
+
+export interface ReworkFeedbackInput {
+  attempt: number;
+  maxRework: number;
+  verdict: string;
+  reasons: readonly string[];
+  branch: string;
+}
+
+export function buildReworkMessage(input: ReworkFeedbackInput): string {
+  return [
+    `Kernel acceptance ${input.verdict === 'falsified' ? 'rejected' : 'could not verify'} your delivery (rework ${input.attempt} of ${input.maxRework}).`,
+    'Reasons:',
+    ...input.reasons.map((reason) => `- ${reason}`),
+    `Fix these on branch \`${input.branch}\` with a new commit. The fixed rules from your task still apply: no protected files, no merge, no push.`,
+    `Then send worker_done again with --outcome succeeded and \`${COMMIT_MARKER}<full commit sha>\` in the body.`,
+  ].join('\n');
+}
