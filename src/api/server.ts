@@ -17,6 +17,7 @@ export interface KernelApiOptions extends CompletionEventHubOptions {
   allowedHosts?: readonly string[];
   allowedOrigins?: readonly string[];
   hooks?: KernelApiHooks;
+  autopilotProjects?: readonly string[];
 }
 
 const loopback = new Set(['localhost', '127.0.0.1', '[::1]']);
@@ -78,7 +79,7 @@ export function createKernelApiServer(options: KernelApiOptions) {
   const allowedOrigins = options.allowedOrigins === undefined ? undefined : new Set(options.allowedOrigins);
   const sockets = new Set<EventSocket>();
   const hub = new CompletionEventHub(options.ledger, options);
-  const service = new KernelApiService(options.ledger, options.scheduler, () => hub.notify(), options.hooks);
+  const service = new KernelApiService(options.ledger, options.scheduler, () => hub.notify(), options.hooks, options.autopilotProjects);
   const mcp = createMcpHandler(service);
   const server = createServer({ headersTimeout: 15_000, requestTimeout: 15_000, keepAliveTimeout: 5000, maxHeaderSize: 16_384 }, handle);
 

@@ -78,7 +78,7 @@ worker_done 后在任务分支的最新提交上跑 `verifyCommit` 全套：有�
 
 ### Windows 原仓库与试点开关
 
-Halo 和 AIGC 沿用账本登记的验收契约。生产 `KERNEL_AUTOPILOT_PROJECTS=proj-e2e-sandbox`，两个试点均关闭。正式启用某个试点时，先查该项目的 queued 和 rework_queued 队列、运行一次 `sync-baseline --project <项目 ID>`，再把获准的项目 ID 加到 `/srv/kernel/env` 的 `KERNEL_AUTOPILOT_PROJECTS` 并重启 `agent-kernel.service`。例如同时启用两个项目时为 `proj-e2e-sandbox,halo-sfc,aigc-canvas-studio`。
+Halo 和 AIGC 沿用账本登记的验收契约。默认只对 `proj-e2e-sandbox` 自动派活。正式启用某个试点时，先查该项目的 queued 和 rework_queued 队列、运行一次 `sync-baseline --project <项目 ID>`，再把获准的项目 ID 加到 `/srv/kernel/env` 的 `KERNEL_AUTOPILOT_PROJECTS` 并重启 `agent-kernel.service`。例如同时启用两个项目时为 `proj-e2e-sandbox,halo-sfc,aigc-canvas-studio`。通过 MCP `kernel_status` 的 `autopilotProjects` 和 `list_projects` 每个项目的 `autopilotEnabled` 核对生效范围。
 
 `KERNEL_PROJECT_ORIGINS` 在服务环境中使用以下单行 JSON，整个值用单引号包住。
 

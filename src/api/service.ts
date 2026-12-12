@@ -120,20 +120,30 @@ export interface KernelApiHooks {
 
 export class KernelApiService {
   private readonly state: TaskStateMachine;
+  private readonly autopilotProjects: ReadonlySet<string>;
   constructor(private readonly ledger: Ledger, private readonly scheduler = new Scheduler(ledger),
-    private readonly notify: () => void = () => {}, private readonly hooks: KernelApiHooks = {}) {
+    private readonly notify: () => void = () => {}, private readonly hooks: KernelApiHooks = {},
+    autopilotProjects: readonly string[] = []) {
     this.state = new TaskStateMachine(ledger);
+    this.autopilotProjects = new Set(autopilotProjects);
+  }
+
+  private autopilotEnabled(project: { id?: unknown; status?: unknown }): boolean {
+    return typeof project.id === 'string' && project.status === 'active' && this.autopilotProjects.has(project.id);
   }
 
   health() {
     const counts = this.ledger.db.prepare(`SELECT
       (SELECT COUNT(*) FROM tasks WHERE status IN ('claimed','running','verifying','merging')) AS activeTasks,
       (SELECT COUNT(*) FROM decision_cards WHERE status='open') AS pendingDecisions`).get();
-    return { status: 'ok', now: new Date().toISOString(), ...counts };
+    const activeProjects = this.ledger.db.prepare("SELECT id, status FROM projects WHERE status = 'active' ORDER BY created_at,id").all();
+    const autopilotProjects = activeProjects.filter((project) => this.autopilotEnabled(project)).map((project) => project.id);
+    return { status: 'ok', now: new Date().toISOString(), ...counts, autopilotProjects };
   }
 
   listProjects() {
-    return this.ledger.db.prepare(`SELECT ${projectFields} FROM projects ORDER BY created_at,id`).all().map(projectRow);
+    return this.ledger.db.prepare(`SELECT ${projectFields} FROM projects ORDER BY created_at,id`).all()
+      .map((project) => ({ ...projectRow(project), autopilotEnabled: this.autopilotEnabled(project) }));
   }
 
   registerProject(data: Record<string, unknown>) {

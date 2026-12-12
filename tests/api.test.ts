@@ -192,6 +192,21 @@ test('MCP initializes, lists tools, enqueues tasks and answers decisions over au
   assert.equal((await call(6, 'poll_events', { afterSeq: 0 })).at(-1).eventType, 'decision.answered');
 });
 
+test('MCP exposes which registered projects are enabled for automatic dispatch', async (t) => {
+  const { port, ledger } = await fixture(t, { autopilotProjects: ['enabled', 'paused', 'not_registered'] });
+  const call = async (name: string, args: unknown = {}) => JSON.parse((await http(port, '/mcp', { headers: auth, method: 'POST',
+    body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } } })).body.result.content[0].text);
+  for (const id of ['enabled', 'disabled', 'paused']) {
+    await call('register_project', { id, name: id, repoPath: '/repo', verifyCommand: 'test' });
+  }
+  ledger.db.prepare("UPDATE projects SET status = 'paused' WHERE id = 'paused'").run();
+  assert.deepEqual((await call('kernel_status')).autopilotProjects, ['enabled']);
+  const projects = await call('list_projects') as { id: string; autopilotEnabled: boolean }[];
+  assert.deepEqual(Object.fromEntries(projects.map(({ id, autopilotEnabled }) => [id, autopilotEnabled])), {
+    disabled: false, enabled: true, paused: false,
+  });
+});
+
 test('closes only idle tasks through REST and MCP, with reasons and decision cleanup in the ledger', async (t) => {
   const { port, ledger } = await fixture(t);
   const post = (path: string, body?: unknown) => http(port, path, { headers: auth, method: 'POST', body });

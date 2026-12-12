@@ -57,7 +57,8 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
       });
     } else onError(new Error('Autopilot disabled: none of KERNEL_AUTOPILOT_PROJECTS is registered'));
   }
-  const api = createKernelApiServer({ ledger, scheduler, token, port, host: env.KERNEL_HOST ?? '127.0.0.1', onError,
+  const autopilotProjects = autopilot ? [...config.projectIds] : [];
+  const api = createKernelApiServer({ ledger, scheduler, token, port, host: env.KERNEL_HOST ?? '127.0.0.1', onError, autopilotProjects,
     hooks: { taskEnqueued: () => autopilot?.trigger(), decisionAnswered: () => autopilot?.trigger() },
     ...(env.KERNEL_ALLOWED_HOSTS ? { allowedHosts: env.KERNEL_ALLOWED_HOSTS.split(',').map((value) => value.trim()) } : {}),
     ...(env.KERNEL_ALLOWED_ORIGINS ? { allowedOrigins: env.KERNEL_ALLOWED_ORIGINS.split(',').map((value) => value.trim()) } : {}) });
@@ -77,7 +78,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
     const address = await api.listen();
     void reconciler.start().catch(onError);
     autopilot?.start();
-    return { address, stop, autopilotProjects: autopilot ? [...config.projectIds] : [] };
+    return { address, stop, autopilotProjects };
   } catch (error) {
     await stop();
     throw error;
