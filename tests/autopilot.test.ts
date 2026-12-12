@@ -6,7 +6,7 @@ import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { KernelApiService } from '../src/api/service.js';
 import {
-  Autopilot, chooseRoute, createKernelApiServer, parseReviewReply, waitForDispatchSettlement, DEFAULT_AUTOPILOT_PROJECTS, Ledger, parseTaskSpec, readAutopilotConfig, recordProviderCooldown,
+  Autopilot, chooseRoute, createKernelApiServer, OrcaWorkerBlockedError, parseReviewReply, waitForDispatchSettlement, DEFAULT_AUTOPILOT_PROJECTS, Ledger, parseTaskSpec, readAutopilotConfig, recordProviderCooldown,
   REVIEW_MARKER, type AutopilotOptions, type JsonValue, type AutopilotOrca, type OrcaWorkerEvent, type OrcaWorkerHandle, type WorkerStartRequest,
 } from '../src/index.js';
 
@@ -44,6 +44,7 @@ class FakeOrca implements AutopilotOrca {
   readonly released: string[] = [];
   readonly worktrees = new Map<string, string>();
   reviewDecision: 'APPROVE' | 'REJECT' = 'APPROVE';
+  readonly blockedAgents = new Set<string>();
   private counter = 0;
 
   constructor(readonly repo: string, readonly root: string) {}
@@ -53,6 +54,7 @@ class FakeOrca implements AutopilotOrca {
   async startWorker(request: WorkerStartRequest): Promise<OrcaWorkerHandle> {
     this.starts.push(request);
     const dispatchId = `ctx_${++this.counter}`;
+    if (this.blockedAgents.has(request.agent)) throw new OrcaWorkerBlockedError(dispatchId, 'agent-interactive-prompt', 'Choose the text style');
     if (request.taskId.includes('#review#')) {
       this.messages.push({ id: `msg_review_${dispatchId}`, dispatchId, type: 'worker_done', stopReason: undefined, subject: 'Review',
         body: `${REVIEW_MARKER}${this.reviewDecision}\nChecked the diff.`, payload: { dispatchId, outcome: 'succeeded' } });
@@ -339,6 +341,33 @@ test('trips the circuit on authentication failures and opens a card', async (t) 
   assert.ok(f.ledger.queryEvents().some((event) => event.eventType === 'circuit.tripped'));
   const [card] = f.service.listDecisions({}) as unknown as { kind: string }[];
   assert.equal(card?.kind, 'circuit_tripped');
+});
+
+test('stops a worker blocked at an interactive prompt and trips the circuit for that provider', async (t) => {
+  const f = fixture(t);
+  f.orca.blockedAgents.add('codex');
+  f.enqueue('blocked');
+  await pass(f.make());
+  assert.equal(f.status('blocked').status, 'needs_decision');
+  assert.deepEqual(f.orca.stopped, ['ctx_1']);
+  assert.deepEqual(f.orca.released, ['ctx_1']);
+  const execution = f.ledger.db.prepare("SELECT dispatch_id AS dispatchId, failure_class AS failureClass FROM executions WHERE task_id='blocked'").get();
+  assert.deepEqual({ ...execution }, { dispatchId: 'ctx_1', failureClass: 'auth_invalid' });
+});
+
+test('escalates a delivery no other provider can review instead of spending rework rounds', async (t) => {
+  const f = fixture(t, { reviewerProviders: ['codex'] });
+  f.enqueue('lonely');
+  const autopilot = f.make();
+  await pass(autopilot);
+  f.orca.commit('ctx_1', { 'src/app.mjs': fixedSource });
+  f.orca.post('ctx_1', 'worker_done', 'done');
+  await pass(autopilot);
+  assert.deepEqual(f.status('lonely'), { status: 'needs_decision', reworkCount: 0, verdict: 'unverified' });
+  assert.equal(f.orca.sent.length, 0);
+  const [card] = f.service.listDecisions({}) as unknown as { title: string; contextMd: string }[];
+  assert.match(card!.title, /跨模型审查/);
+  assert.match(card!.contextMd, /cross_model_review/);
 });
 
 test('resumes after a restart under the same lease and ignores a worker fenced off by an expired lease', async (t) => {

@@ -451,7 +451,10 @@ export class Autopilot {
         summary: { startError: message(error) } }, credentials);
       return;
     }
-    const failed = { ...execution, status: 'failed', finishedAt: credentials.nowMs, summary: { startError: message(error) } };
+    // A start blocked at an interactive prompt leaves a live worker behind; record and stop it.
+    const blockedDispatch = error instanceof OrcaWorkerBlockedError ? error.dispatchId ?? null : null;
+    const failed = { ...execution, status: 'failed', finishedAt: credentials.nowMs, dispatchId: blockedDispatch,
+      summary: { startError: message(error), ...(error instanceof OrcaWorkerBlockedError && error.screen ? { screen: error.screen.slice(-1500) } : {}) } };
     const classification = error instanceof OrcaWorkerBlockedError
       ? { category: 'auth_invalid', action: 'trip_circuit' } as const
       : classifyFailure({ provider: plan.provider, message: message(error), nowMs: credentials.nowMs });
@@ -461,7 +464,7 @@ export class Autopilot {
       { ...failed, failureClass: classification.category });
       return;
     }
-    await this.applyFailure(task, { ...failed, failureClass: classification.category }, plan.provider, classification, credentials, null,
+    await this.applyFailure(task, { ...failed, failureClass: classification.category }, plan.provider, classification, credentials, blockedDispatch,
       `Worker start failed: ${message(error)}`);
   }
 
@@ -642,7 +645,10 @@ export class Autopilot {
     const credentials = this.credentials(current);
     this.state.recordVerdict(taskId, result.verdict, evidence, credentials);
     const sensitive = result.evidence.checks.some((check) => check.id === 'sensitive_paths' && check.status === 'failed');
-    const decision = sensitive ? 'escalate_needs_decision' : decideRework(result.verdict, current.reworkCount, current.maxRework);
+    // Without a reviewer the worker cannot fix anything, so the owner decides instead of spending rework rounds.
+    const noReviewer = result.verdict === 'unverified'
+      && result.evidence.checks.some((check) => check.id === 'cross_model_review' && check.status === 'unverified');
+    const decision = sensitive || noReviewer ? 'escalate_needs_decision' : decideRework(result.verdict, current.reworkCount, current.maxRework);
     const checks = result.evidence.checks.map(({ id, status }) => ({ id, status }));
     if (decision === 'accepted') {
       this.state.completeVerifiedTask(taskId, this.executionInput(execution, { status: 'completed', finishedAt: this.clock(), wipCommit: headCommit }), {
@@ -666,7 +672,7 @@ export class Autopilot {
       }
     }
     this.state.escalateTask(taskId, this.card(current, 'verification_failed',
-      sensitive ? `提交改了敏感配置，已拒收：${task.title}` : `验收${result.verdict === 'falsified' ? '被推翻' : '未验证'}，返工已达上限：${task.title}`,
+      sensitive ? `提交改了敏感配置，已拒收：${task.title}` : noReviewer ? `未验证，跨模型审查没有结果：${task.title}` : `验收${result.verdict === 'falsified' ? '被推翻' : '未验证'}，返工已达上限：${task.title}`,
       [`分支 \`${branch}\`，提交 ${headCommit}，已返工 ${current.reworkCount} 轮（上限 ${current.maxRework}）。`, '', ...reasons.map((line) => `- ${line}`)].join('\n'),
       '再派一轮返工（新 worker 接着这个分支做），还是结案为失败？', { verdict: result.verdict, headCommit, branch, checks }),
     this.credentials(current), this.executionInput(execution, { status: 'failed', failureClass: 'model_failure', finishedAt: this.clock(), wipCommit: headCommit }));

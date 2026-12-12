@@ -41,7 +41,7 @@ worker 收到的说明由 title、spec 和项目契约拼成：目标、验收�
 2. spec 显式覆写优先：给了 `provider` 时只沿用同一家的 model/effort；只给 `model`/`effort` 时套在基础路由的 provider 上。Orca 要求 `--effort` 必须配 `--model`，没有 model 时不传 effort。
 3. 派活前查额度：provider 处于冷却（账本 `routing.cooldown_set`）就不派。配置了预算（`ProviderBudget`）时同时查日/周预算。被挡时按 `KERNEL_AUTOPILOT_FALLBACK_PROVIDERS`（默认 `codex,claude`）换家，换家时不带原 model/effort，事件记 `fallbackFrom`；spec 显式指定 provider 的任务不换家，等冷却结束。
 4. 失败处理（`failures.ts` 的动作）：
-   - 认证失效（含 `start-blocked`）、未知 → `trip_circuit`：该 provider 冷却 1 小时，写 `circuit.tripped`，任务转 needs_decision 并开卡，停掉 worker。
+   - 认证失效（含 `start-blocked`，以及 worker 启动时停在交互界面，例如 CLI 未登录或未完成首次引导）、未知 → `trip_circuit`：停掉并释放停在交互界面的 worker，该 provider 冷却 1 小时，写 `circuit.tripped`，任务转 needs_decision 并开卡，停掉 worker。
    - 额度耗尽 → `handoff_or_cooldown`：冷却到报错给的重置时间（没有就 1 小时），任务退回 rework_queued（不计返工），下一轮自动换家，新 worker 从原任务分支继续。
    - 限流、卡死 → `retry_backoff`：冷却 5 分钟后重派。自动重试（不计返工）累计 3 次后开卡。
    - 模型失败 → `fail_or_rework`：未到返工上限就计一次返工、换新 worker 重派，否则开卡。
@@ -52,7 +52,7 @@ worker_done 后在任务分支的最新提交上跑 `verifyCommit` 全套：有�
 
 - 通过 → verifying→done，写 `task.completed`（分支、提交号、基线提交、工作区、dispatch、审查员、各项检查结果、`merged:false`），释放 worker。分支和工作区保留给主人审阅，合并另行决定。
 - 不通过且未到 `maxRework` → 把具体原因（失败检查、路径、命令输出尾部、审查意见）发回**同一个** worker（`orchestration send --to dispatch:<id> --type handoff`），任务回到 running，`rework_count+1`，写 `task.rework_requested`。
-- 超过上限，或提交改了敏感配置（直接拒收，不返工）→ 任务转 needs_decision，开 `verification_failed` 决策卡，停掉并释放 worker。
+- 超过上限、提交改了敏感配置（直接拒收，不返工），或因为没有可用的跨模型审查员而未验证（worker 改不了，不占返工轮次）→ 任务转 needs_decision，开 `verification_failed` 决策卡，停掉并释放 worker。
 
 所有环节都写账本事件，`poll_events` / WebSocket 能拉到：`task.dispatched`、`autopilot.message_received`、`task.verification_started`、`verify.review_dispatched`、`task.verdict_recorded`、`task.rework_requested`、`decision.opened`、`decision.applied`、`task.completed`、`circuit.tripped`、`routing.cooldown_set`、`autopilot.dispatch_blocked`。
 
