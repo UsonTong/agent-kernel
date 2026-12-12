@@ -179,7 +179,9 @@ async function pilot(command: string, args: string[]): Promise<void> {
       print({ seq: event.seq, project: event.entityId, event: event.eventType });
     } else if (command === 'pilot-record-baseline') {
       const input = JSON.parse(await readFile(need('report'), 'utf8')) as JsonValue;
-      const event = await recordPilotBaseline(ledger, need('project'), input);
+      const projectId = need('project');
+      const origin = readProjectOrigins(process.env.KERNEL_PROJECT_ORIGINS).get(projectId);
+      const event = await recordPilotBaseline(ledger, projectId, input, origin);
       const payload = event.payload as { ok: boolean; commit: string };
       print({ seq: event.seq, ok: payload.ok, commit: payload.commit });
       process.exitCode = payload.ok ? 0 : 1;
@@ -239,7 +241,9 @@ async function main(): Promise<void> {
           .get(values.project) as { repoPath: string; branch: string } | undefined;
         if (!project) throw new Error('Project not found');
         const baseline = await syncProjectBaseline(project.repoPath, project.branch, origin);
-        process.stdout.write(JSON.stringify(baseline) + '\n');
+        const event = ledger.appendEvent({ entityType: 'project', entityId: values.project, eventType: 'project.baseline_synced',
+          payload: baseline });
+        process.stdout.write(JSON.stringify({ ...baseline, seq: event.seq }) + '\n');
       } finally { ledger.close(); }
       break;
     }

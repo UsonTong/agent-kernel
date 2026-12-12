@@ -1,5 +1,6 @@
 import { realpathSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
+import { readSyncedProjectBaseline, type ProjectOrigin } from '../autopilot/origin.js';
 import { withKernelGit } from '../handoff/git.js';
 import type { JsonValue } from '../ledger/events.js';
 import type { Ledger } from '../ledger/ledger.js';
@@ -41,7 +42,9 @@ export function initializePilotSuites(ledger: Ledger, projectId: string, request
   });
 }
 
-export async function recordPilotBaseline(ledger: Ledger, projectId: string, input: JsonValue) {
+type BaselineCommand = Pick<CommandEvidence, 'file' | 'args' | 'cwd' | 'exitCode' | 'timedOut' | 'testRun'>;
+
+export async function recordPilotBaseline(ledger: Ledger, projectId: string, input: JsonValue, origin?: ProjectOrigin) {
   const select = ledger.db.prepare('SELECT contract_json, pilot_since, repo_path, default_branch FROM projects WHERE id=?');
   const project = select.get(projectId);
   if (!project?.pilot_since || typeof project.contract_json !== 'string') throw new Error('The project has no pilot acceptance contract');
@@ -52,34 +55,43 @@ export async function recordPilotBaseline(ledger: Ledger, projectId: string, inp
     || Object.values(report.protectedFingerprints).some((value) => !/^[a-f0-9]{64}$/.test(value))) {
     throw new Error('Invalid pilot baseline report');
   }
-  const actual = await withKernelGit(undefined, (git) =>
-    git.commitOid(String(project.repo_path), `refs/heads/${String(project.default_branch)}`));
-  if (report.commit !== actual) throw new Error('The baseline report commit must match the registered branch');
+  const repo = String(project.repo_path);
+  const branch = String(project.default_branch);
+  const synced = origin ? await readSyncedProjectBaseline(repo, branch, origin) : undefined;
+  const actual = synced?.commit ?? await withKernelGit(undefined, (git) => git.commitOid(repo, `refs/heads/${branch}`));
+  if (report.commit !== actual) throw new Error('The baseline report commit must match the current integration branch');
   return writeTransaction(ledger.db, () => {
     const current = select.get(projectId);
-    if (typeof current?.contract_json !== 'string') throw new Error('The project has no pilot acceptance contract');
+    if (!current?.pilot_since || typeof current.contract_json !== 'string') throw new Error('The project has no pilot acceptance contract');
+    if (current.repo_path !== project.repo_path || current.default_branch !== project.default_branch) {
+      throw new Error('The registered integration branch changed while recording the baseline');
+    }
     const contract = JSON.parse(current.contract_json) as AcceptanceContract;
-    const commands = report.commands.map(({ file, args, cwd, exitCode, testRun }, index) => {
+    const commands = report.commands.map<BaselineCommand>(({ file, args, cwd, exitCode, timedOut, testRun }, index) => {
       const expected = contract.commands[index];
       if (!expected || file !== expected.file || JSON.stringify(args) !== JSON.stringify(expected.args ?? []) || cwd !== (expected.cwd ?? '.')
-        || (exitCode !== null && !Number.isSafeInteger(exitCode))) throw new Error('Baseline command does not match the registered contract');
+        || (exitCode !== null && !Number.isSafeInteger(exitCode)) || (timedOut !== undefined && typeof timedOut !== 'boolean')) {
+        throw new Error('Baseline command does not match the registered contract');
+      }
+      const result = { file, args, cwd, exitCode, timedOut: timedOut === true };
       const known = expected.knownVitestFailures ?? expected.nodeTestBaseline?.failures;
       if (known === undefined) {
         if (testRun !== undefined) throw new Error('The registered command does not permit known failures');
-        return { file, args, cwd, exitCode };
+        return result;
       }
       const allowed = new Set(known.map(testKey));
       const validReport = testRun && Number.isSafeInteger(testRun.executed) && testRun.executed > 0 && Array.isArray(testRun.failures)
         && testRun.executed >= known.length && new Set(testRun.failures.map(testKey)).size === testRun.failures.length
         && testRun.failures.every((test) => allowed.has(testKey(test)))
         && exitCode === (testRun.failures.length ? 1 : 0);
-      return { file, args, cwd, exitCode, testRun: { failures: testRun?.failures ?? [], executed: testRun?.executed ?? 0,
+      return { ...result, testRun: { failures: testRun?.failures ?? [], executed: testRun?.executed ?? 0,
         passed: Boolean(validReport && testRun.passed === true), ...(testRun?.reason ? { reason: testRun.reason } : {}) } };
     });
     const ok = commands.length === contract.commands.length && commands.every(passedCommand);
-    shrinkProjectBaseline(ledger, projectId, report.commit, contract, commands);
+    if (ok) shrinkProjectBaseline(ledger, projectId, report.commit, contract, commands);
     return ledger.appendEvent({ entityType: 'project', entityId: projectId, eventType: 'pilot.baseline_checked',
-      payload: { ok, commit: report.commit, commands, protectedFingerprints: report.protectedFingerprints } });
+      payload: { ok, commit: report.commit, ...(synced ? { sourceRef: synced.sourceRef, branch: synced.branch } : {}),
+        commands, protectedFingerprints: report.protectedFingerprints } });
   });
 }
 

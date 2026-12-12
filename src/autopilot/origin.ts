@@ -69,23 +69,40 @@ function createBranch(git: KernelGit, target: string, gitOptions: readonly strin
   }
 }
 
+async function projectBaseline(git: KernelGit, repo: string, integrationBranch: string, origin: ProjectOrigin) {
+  const primary = `refs/heads/${integrationBranch}`;
+  const refs = origin.fallbackRef ? [primary, origin.fallbackRef] : [primary];
+  for (const ref of refs) await git.run(repo, ['check-ref-format', ref]);
+  const output = await git.run(repo, ['ls-remote', '--refs', '--', origin.gitDir, ...refs], true);
+  const found = new Map(output.trim().split(/\r?\n/).map((line) => {
+    const [commit, ref] = line.split('\t');
+    return [ref, commit] as const;
+  }));
+  const sourceRef = refs.find((ref) => found.has(ref));
+  const commit = sourceRef && found.get(sourceRef);
+  if (!sourceRef || !commit) throw new Error(`Integration ref ${refs.join(' or ')} is missing from ${origin.repoPath}`);
+  return { repoPath: origin.repoPath, sourceRef, branch: `kernel-baseline/${commit}`, commit };
+}
+
 export async function syncProjectBaseline(repo: string, integrationBranch: string, origin: ProjectOrigin, tempRoot?: string) {
   return withKernelGit(tempRoot, async (git) => {
-    const primary = `refs/heads/${integrationBranch}`;
-    const refs = origin.fallbackRef ? [primary, origin.fallbackRef] : [primary];
-    for (const ref of refs) await git.run(repo, ['check-ref-format', ref]);
-    const output = await git.run(repo, ['ls-remote', '--refs', '--', origin.gitDir, ...refs], true);
-    const found = new Map(output.trim().split(/\r?\n/).map((line) => {
-      const [commit, ref] = line.split('\t');
-      return [ref, commit] as const;
-    }));
-    const sourceRef = refs.find((ref) => found.has(ref));
-    const commit = sourceRef && found.get(sourceRef);
-    if (!sourceRef || !commit) throw new Error(`Integration ref ${refs.join(' or ')} is missing from ${origin.repoPath}`);
-    const branch = `kernel-baseline/${commit}`;
-    await fetchCommit(git, repo, [], origin.gitDir, commit);
-    createBranch(git, repo, [], `refs/heads/${branch}`, commit);
-    return { repoPath: origin.repoPath, sourceRef, branch, commit };
+    const baseline = await projectBaseline(git, repo, integrationBranch, origin);
+    await fetchCommit(git, repo, [], origin.gitDir, baseline.commit);
+    createBranch(git, repo, [], `refs/heads/${baseline.branch}`, baseline.commit);
+    return baseline;
+  });
+}
+
+/** A report may target the current imported integration commit even if the mirror's default branch is older. */
+export async function readSyncedProjectBaseline(repo: string, integrationBranch: string, origin: ProjectOrigin) {
+  return withKernelGit(undefined, async (git) => {
+    const baseline = await projectBaseline(git, repo, integrationBranch, origin);
+    const synced = await git.commitOid(repo, `refs/heads/${baseline.branch}`).catch((error: unknown) => {
+      if (!(error instanceof KernelGitError)) throw error;
+      throw new Error('Run sync-baseline before recording the current integration commit', { cause: error });
+    });
+    if (synced !== baseline.commit) throw new Error('The synchronized baseline branch does not match the original integration commit');
+    return baseline;
   });
 }
 

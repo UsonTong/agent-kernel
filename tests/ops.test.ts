@@ -268,6 +268,74 @@ test('Vitest permits the exact known subset, retires fixed failures and fails cl
   }
 });
 
+test('records a complete baseline on the current synced origin while leaving the mirror checkout intact', async (t) => {
+  const { root, dbPath, ledger } = fixture(t);
+  const original = join(root, 'original');
+  const mirror = join(root, 'mirror');
+  mkdirSync(join(original, 'dist'), { recursive: true });
+  const git = (directory: string, ...args: string[]) => execFileSync('git', [
+    '-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+    '-C', directory, ...args,
+  ], { encoding: 'utf8' }).trim();
+  git(original, 'init', '-b', 'main');
+  const file = 'dist/accept.test.js';
+  const failures = ['repaired test', 'remaining test'].map((title) => ({ file, title: `acceptance ${title}` }));
+  const updated = (fixed: boolean) => {
+    writeFileSync(join(original, file), `import { describe, it } from 'node:test';
+      import assert from 'node:assert/strict';
+      describe('acceptance', () => {
+        it('repaired test', () => assert.equal(${fixed}, true));
+        it('remaining test', () => assert.equal(false, true));
+      });\n`);
+    git(original, 'add', '-f', file);
+    git(original, 'commit', '-m', 'integration change');
+    const commit = git(original, 'rev-parse', 'HEAD');
+    git(original, 'update-ref', 'refs/remotes/origin/dev', commit);
+    return commit;
+  };
+  const initial = updated(false);
+  git(root, 'clone', original, mirror);
+  git(mirror, 'switch', '-c', 'dev');
+  const next = updated(true);
+  const contract = { commands: [
+    { file: process.execPath, args: ['--test', file], nodeTestBaseline: { directory: 'dist', failures } },
+    { file: process.execPath, args: ['-e', ''] },
+  ] };
+  new KernelApiService(ledger).registerProject({ id: 'synced', name: 'Synced pilot', repoPath: mirror, defaultBranch: 'dev',
+    verifyCommand: 'node --test', contract, pilotSince: '2026-12-12' });
+  const origin = { repoPath: original, gitDir: join(original, '.git'), fallbackRef: 'refs/remotes/origin/dev' };
+  const env = { ...process.env, KERNEL_DB_PATH: dbPath, KERNEL_PROJECT_ORIGINS: JSON.stringify({ synced: origin }) };
+  const sync = async () => {
+    const result = await cli(['sync-baseline', '--project', 'synced'], env);
+    assert.equal(result.code, 0, result.stderr);
+    return JSON.parse(result.stdout) as { seq: number; commit: string; branch: string; sourceRef: string };
+  };
+  const synced = await sync();
+  assert.equal(synced.commit, next);
+  assert.equal(synced.sourceRef, 'refs/remotes/origin/dev');
+  assert.equal(ledger.queryEvents().find(({ seq }) => seq === synced.seq)?.eventType, 'project.baseline_synced');
+  const report = await checkProjectBaseline(mirror, synced.branch, contract, root);
+  assert.equal(report.ok, true, JSON.stringify(report.commands));
+  assert.deepEqual(report.commands[0]?.testRun?.failures, [failures[1]]);
+  const incomplete = structuredClone(report);
+  incomplete.commands[1]!.timedOut = true;
+  const rejected = await recordPilotBaseline(ledger, 'synced', incomplete, origin);
+  assert.equal((rejected.payload as { ok: boolean }).ok, false);
+  assert.deepEqual(projectContract(ledger, 'synced')?.commands[0]?.nodeTestBaseline?.failures, failures);
+  const reportPath = join(root, 'report.json');
+  writeFileSync(reportPath, JSON.stringify(report));
+  const record = () => cli(['pilot-record-baseline', '--project', 'synced', '--report', reportPath], env);
+  assert.equal((await record()).code, 0);
+  assert.deepEqual(projectContract(ledger, 'synced')?.commands[0]?.nodeTestBaseline?.failures, [failures[1]]);
+  assert.equal(git(mirror, 'rev-parse', 'refs/heads/dev'), initial);
+  assert.equal(git(mirror, 'status', '--porcelain'), '');
+  git(original, 'commit', '--allow-empty', '-m', 'integration advanced');
+  git(original, 'update-ref', 'refs/remotes/origin/dev', 'HEAD');
+  assert.match((await record()).stderr, /Run sync-baseline/);
+  await sync();
+  assert.match((await record()).stderr, /must match the current integration branch/);
+});
+
 test('Node suite approval matches a complete native run, rejects missing files, and cannot revive retired failures', async (t) => {
   const { root, ledger } = fixture(t);
   const repoPath = join(root, 'node-project');

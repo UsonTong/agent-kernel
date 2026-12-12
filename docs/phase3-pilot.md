@@ -76,7 +76,11 @@ Windows 和 WSL2 都复现了 2 项部署顺序、2 项负载均衡配置、5 �
 
 - 用 `POST /api/projects` 注册 `contract`、`routes`、`pilotSince` 和 `maxConcurrency: 1`。`spec.category` 为 `backend`、`test` 或 `frontend`。两个试点都将后端和测试路由到 Codex `gpt-6.2-sol` / `high`，前端路由到 Claude。
 - 仅在获得批准后，用本机 `pilot-initialize-suites --config <项目配置> --approval <批准记录>` 为尚无基线的套件一次性登记清单，写入 `project.test_baseline_initialized`。已初始化的清单即使缩减为空也不能由此命令重新登记。
-- 用 `pilot-check --config <项目配置>` 在无账本访问权的账号下生成基线报告，再用内核账号执行 `pilot-record-baseline --project <项目 ID> --report <报告>`。Halo 使用已有的 Windows 离线 Android 工具链，Windows 检出和 WSL2 镜像使用同一 Git 提交。
+- 对配置了原仓库的项目，先用 `sync-baseline --project <项目 ID>` 导入当前集成提交。输出的 `branch` 是精确指向该提交的 WSL 镜像引用，`seq` 对应 `project.baseline_synced`。把 `branch` 作为配置的 `defaultBranch`，使用登记的验收契约，以无账本访问权的账号执行 `pilot-check --config <项目配置>`。然后用内核账号和服务的 `KERNEL_PROJECT_ORIGINS` 执行 `pilot-record-baseline --project <项目 ID> --report <报告>`。登记时复核原仓库集成引用和镜像中的对应提交。所有验收命令和测试报告都通过才缩减清单，`project.test_baseline_shrunk` 列出移除项，`pilot.baseline_checked` 保留报告和实际退出码。Halo 的 Android 验收由项目经理在 Windows 补验。
 - 用 `POST /api/tasks` 排入 `spec.kind=read_only_probe` 的任务，再执行 `pilot-probe --task <任务 ID> --worktree <Orca 镜像检出 ID>`。工位返回跟踪文件数，内核核对 Git 后持久化回执。两个 Orca 镜像均在 WSL2 的 `/opt/kernel-pilots`，由 root 持有。
 
 试点统计由 `weekly-report` 从账本按天生成。回传率按派发日期归属，同一派发收到 `worker_done` 后计入。丢单使用对账确认的 `reconciled_lost`，误删使用 `pilot-incident` 登记，假完成复用现有 `falsified` 判定。零派发日显示无样本。部署后的定时简报路径为 `/srv/kernel/reports/weekly-latest.md`。
+
+### 集成基线复查的自动化边界
+
+同步只导入 Git 对象和固定提交引用。长期自动化宜将新集成提交排给独立的低权限验收进程，按项目和提交去重，并在结果入账前复核当前集成引用以及契约。记录端只移除已实际执行并通过的既有条目，保留缺报告、超时或新增失败时的原清单。AIGC 全套需要安装依赖并运行 Web、API 和 agents 测试，这类作业应在派活循环之外执行。当前仍用上述两步验收与登记流程，宿主需要为自动运行配置独立身份和报告传递。
