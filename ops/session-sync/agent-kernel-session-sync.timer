@@ -1,0 +1,10 @@
+[Unit]
+Description=Mirror WSL worker session logs every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

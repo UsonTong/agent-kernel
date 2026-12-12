@@ -1,0 +1,13 @@
+[Unit]
+Description=Mirror WSL worker session logs for CC Switch
+RequiresMountsFor=/mnt/c
+
+[Service]
+Type=oneshot
+User=root
+Environment=WINDOWS_HOME=/mnt/c/Users/SC990785
+ExecStart=/usr/bin/python3 /usr/local/lib/agent-kernel-session-sync/sync.py --windows-home $WINDOWS_HOME
+StateDirectory=agent-kernel-session-sync
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true

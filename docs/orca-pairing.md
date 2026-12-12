@@ -96,3 +96,32 @@ journalctl --user -u orca-serve -n 50
 orca-ide pair devices            # 查看已配对的设备
 orca-ide pair revoke <id>        # 吊销某个设备
 ```
+
+## 6. 将 WSL worker 用量同步到 Windows 的 CC Switch
+
+在 Ubuntu 24.04 的系统级 systemd 中运行 `agent-kernel-session-sync.timer`。timer 每分钟整点触发一次，WSL 恢复运行时可补跑。CC Switch v4.0.52 启动时扫描一次，后台每 10 分钟扫描一次。本机打开用量页时立即扫描，随后按当前设置每 60 秒扫描。两者各自调度，会话在下一轮扫描时入账。
+
+| 应用 | WSL 源目录（相对于 `/home/agent`） | Windows 目标目录（相对于 `C:\Users\SC990785`） | 会话文件 |
+| --- | --- | --- | --- |
+| Claude Code | `.claude/projects` | `.claude\projects` | 项目目录加 `wsl-kernel-` 前缀，保留 UUID 主会话和 `subagents` 目录中的会话层级 |
+| Codex | `.codex/sessions` | `.codex\sessions` | 保留 `YYYY/MM/DD/rollout-*.jsonl` |
+| Grok Build | `.grok/sessions` | `.grok\sessions` | 保留 `<百分号编码的工作目录>/<会话 UUID>/updates.jsonl` |
+| Antigravity CLI | `.gemini/antigravity-cli/brain` | `.gemini\antigravity-cli\brain` | 保留 `<会话 UUID>/.system_generated/logs/transcript_full.jsonl` |
+
+脚本将新增日志或已有镜像的追加内容写到同目录的临时文件，保留到最后一个换行符。首次发布用原子硬链接避免覆盖 Windows 上的同名文件，因为 WSL 的 DrvFs 不支持带 `RENAME_NOREPLACE` 的改名。更新时会核对当前镜像身份和内容，以及源文件原有前缀，再原子改名。文件大小、校验值和同步时间记录在 `/var/lib/agent-kernel-session-sync/state.json`。Windows 原有文件和被编辑过的镜像由脚本跳过。
+
+Windows 版 Claude Code 和 Codex 的历史列表可见这些会话。Antigravity 用量来自文本导出中已有的计数；只存在于原生会话数据库中的计数不在本同步范围内。会话缺少用量事件时，CC Switch 可以记录扫描游标而没有对应的用量行。
+
+在仓库根目录中，以 WSL root 安装和验证。其他 Windows 账户可在安装前修改本 unit 的 `WINDOWS_HOME`。
+
+```bash
+install -d -m 0755 /usr/local/lib/agent-kernel-session-sync
+install -m 0644 ops/session-sync/sync.py /usr/local/lib/agent-kernel-session-sync/sync.py
+install -m 0644 ops/session-sync/agent-kernel-session-sync.{service,timer} /etc/systemd/system/
+systemctl daemon-reload
+python3 /usr/local/lib/agent-kernel-session-sync/sync.py --windows-home /mnt/c/Users/SC990785 --dry-run
+systemctl start agent-kernel-session-sync.service
+systemctl enable --now agent-kernel-session-sync.timer
+systemctl list-timers --all agent-kernel-session-sync.timer
+journalctl -u agent-kernel-session-sync.service -n 40 --no-pager
+```
