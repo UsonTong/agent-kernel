@@ -231,6 +231,7 @@ test('reloads plugin role and project routes for each launch and uses council mo
   writeSettings('astra');
   const autopilot = f.make(f.orca, { modelSettingsPath, reviewerProviders: ['legacy-reviewer'] });
   f.enqueue('model-route');
+  await pass(autopilot);
   f.enqueue('project-route', 'p2');
   await pass(autopilot);
   const byTask = (taskId: string) => f.orca.starts.find((start) => start.taskId === taskId)!;

@@ -24,6 +24,8 @@
 
 每次部署前备份 `/srv/kernel/app` 和账本（`/srv/kernel/backups/`，完整性检查 ok）。`/srv/kernel/env` 增加 `KERNEL_AUTOPILOT_PROJECTS=proj-e2e-sandbox`、`KERNEL_AUTOPILOT_FALLBACK_PROVIDERS=codex,claude,grok,antigravity`、`KERNEL_AUTOPILOT_REVIEWERS=claude,grok,codex,antigravity`。经 API 为 proj-e2e-sandbox 登记契约（`node --test tests/app.test.mjs`，受保护 `tests`、`.claude`、`.vscode`、`.mcp.json`）。服务 active；`smoke --orca` 7/7 通过，退出 0（Orca 1.4.304 ready）。
 
+原仓库交付部署将 WSL Codex CLI 从 0.177.0 对齐到 Windows 的 0.177.3。仅更新 Codex，沿用固定版本安装命令 `npm install -g --no-fund --no-audit --prefix /opt/ai-cli/codex @openai/codex@0.177.3`，版本记在 `setup/versions.lock`。继续使用现有登录和关闭自动更新的配置。
+
 codex 冷却按主人指示解除：先以 agent 用户 `codex exec` 最小调用回复 OK（会话 01a268b3-b820-7281-8d7e-3f31e8497f4a），再用 `provider-cooldown clear` 写入 `routing.cooldown_cleared`（账本 seq 411）。
 
 ## 真实端到端（只用 POST /api/tasks 入队）
