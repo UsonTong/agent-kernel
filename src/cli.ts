@@ -20,6 +20,7 @@ import { OrcaReconcileClient } from './reconcile/orca.js';
 import { Reconciler } from './reconcile/reconciler.js';
 import { clearProviderCooldown } from './routing/budget.js';
 import { Scheduler } from './scheduler/scheduler.js';
+import { isRepoPath } from './verify/git.js';
 import { checkProjectBaseline } from './verify/runner.js';
 
 function required(env: NodeJS.ProcessEnv, key: string): string {
@@ -153,7 +154,7 @@ function weeklyReport(args: string[]): void {
 async function pilot(command: string, args: string[]): Promise<void> {
   const { values } = parseArgs({ args, options: {
     db: { type: 'string' }, config: { type: 'string' }, report: { type: 'string' }, project: { type: 'string' },
-    approval: { type: 'string' },
+    approval: { type: 'string' }, 'retire-file': { type: 'string' }, 'retire-title': { type: 'string' },
     task: { type: 'string' }, worktree: { type: 'string' }, detail: { type: 'string' },
   } });
   const need = (key: keyof typeof values): string => {
@@ -162,6 +163,12 @@ async function pilot(command: string, args: string[]): Promise<void> {
     return value;
   };
   const print = (value: unknown) => { process.stdout.write(JSON.stringify(value, null, 2) + '\n'); };
+  const { 'retire-file': retireFile, 'retire-title': retireTitle } = values;
+  const retireOnly = retireFile !== undefined || retireTitle !== undefined
+    ? { file: need('retire-file'), title: need('retire-title') } : undefined;
+  if (retireOnly && (command !== 'pilot-record-baseline' || !isRepoPath(retireOnly.file) || !retireOnly.title.trim())) {
+    throw new Error('Use --retire-file and --retire-title with pilot-record-baseline and an exact test identity');
+  }
   if (command === 'pilot-check') {
     const config = object(JSON.parse(await readFile(need('config'), 'utf8')));
     const report = await checkProjectBaseline(stringField(config, 'repoPath'), stringField(config, 'defaultBranch'),
@@ -181,7 +188,7 @@ async function pilot(command: string, args: string[]): Promise<void> {
       const input = JSON.parse(await readFile(need('report'), 'utf8')) as JsonValue;
       const projectId = need('project');
       const origin = readProjectOrigins(process.env.KERNEL_PROJECT_ORIGINS).get(projectId);
-      const event = await recordPilotBaseline(ledger, projectId, input, origin);
+      const event = await recordPilotBaseline(ledger, projectId, input, origin, retireOnly);
       const payload = event.payload as { ok: boolean; commit: string };
       print({ seq: event.seq, ok: payload.ok, commit: payload.commit });
       process.exitCode = payload.ok ? 0 : 1;

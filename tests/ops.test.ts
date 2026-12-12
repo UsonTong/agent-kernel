@@ -279,12 +279,13 @@ test('records a complete baseline on the current synced origin while leaving the
   ], { encoding: 'utf8' }).trim();
   git(original, 'init', '-b', 'main');
   const file = 'dist/accept.test.js';
-  const failures = ['repaired test', 'remaining test'].map((title) => ({ file, title: `acceptance ${title}` }));
+  const failures = ['repaired test', 'another repaired test', 'remaining test'].map((title) => ({ file, title: `acceptance ${title}` }));
   const updated = (fixed: boolean) => {
     writeFileSync(join(original, file), `import { describe, it } from 'node:test';
       import assert from 'node:assert/strict';
       describe('acceptance', () => {
         it('repaired test', () => assert.equal(${fixed}, true));
+        it('another repaired test', () => assert.equal(${fixed}, true));
         it('remaining test', () => assert.equal(false, true));
       });\n`);
     git(original, 'add', '-f', file);
@@ -316,7 +317,7 @@ test('records a complete baseline on the current synced origin while leaving the
   assert.equal(ledger.queryEvents().find(({ seq }) => seq === synced.seq)?.eventType, 'project.baseline_synced');
   const report = await checkProjectBaseline(mirror, synced.branch, contract, root);
   assert.equal(report.ok, true, JSON.stringify(report.commands));
-  assert.deepEqual(report.commands[0]?.testRun?.failures, [failures[1]]);
+  assert.deepEqual(report.commands[0]?.testRun?.failures, [failures[2]]);
   const incomplete = structuredClone(report);
   incomplete.commands[1]!.timedOut = true;
   const rejected = await recordPilotBaseline(ledger, 'synced', incomplete, origin);
@@ -324,9 +325,14 @@ test('records a complete baseline on the current synced origin while leaving the
   assert.deepEqual(projectContract(ledger, 'synced')?.commands[0]?.nodeTestBaseline?.failures, failures);
   const reportPath = join(root, 'report.json');
   writeFileSync(reportPath, JSON.stringify(report));
-  const record = () => cli(['pilot-record-baseline', '--project', 'synced', '--report', reportPath], env);
+  const record = (title = failures[0]!.title) => cli(['pilot-record-baseline', '--project', 'synced', '--report', reportPath,
+    '--retire-file', file, '--retire-title', title], env);
+  assert.match((await record(failures[2]!.title)).stderr, /exactly one known failure that passed/);
   assert.equal((await record()).code, 0);
-  assert.deepEqual(projectContract(ledger, 'synced')?.commands[0]?.nodeTestBaseline?.failures, [failures[1]]);
+  assert.deepEqual(projectContract(ledger, 'synced')?.commands[0]?.nodeTestBaseline?.failures, failures.slice(1));
+  const shrink = ledger.queryEvents().find(({ eventType }) => eventType === 'project.test_baseline_shrunk')?.payload;
+  assert.deepEqual(shrink, { commit: next, removed: [{ ...failures[0], command: 0 }],
+    retainedPassing: [{ ...failures[1], command: 0 }] });
   assert.equal(git(mirror, 'rev-parse', 'refs/heads/dev'), initial);
   assert.equal(git(mirror, 'status', '--porcelain'), '');
   git(original, 'commit', '--allow-empty', '-m', 'integration advanced');
