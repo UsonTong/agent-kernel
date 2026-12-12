@@ -86,3 +86,4 @@ worker_done 后在任务分支的最新提交上跑 `verifyCommit` 全套：有�
 - 审查员候选里某家启动时停在交互界面，内核停掉并释放那个审查 worker，给该家熔断冷却（`circuit.tripped` 里 `role: reviewer`），再试下一家；全部受阻才判未验证并开卡。
 - Orca 有时先接受启动，再发一条 `stopReason: start-blocked`（“needs a person before it can start”）的 escalation。审查员遇到这种情况和启动被拒同样处理：停掉、冷却、换下一家。2026-12-12 claude 审查员就是这样停在 “Bypass Permissions mode” 确认菜单上。
 - 一次尝试结束（返工重派、开卡、结案）时，这次尝试里还没答的 worker 提问卡改为 `superseded`（写 `decision.superseded`），不再占待审积压。worker 先提问、在答复前又报告 `--outcome failed` 时不自动返工，直接开卡交给主人，卡里附上它的问题和完成报告。
+- 验收开出的 `verification_failed` 卡有三个选项：`重跑审查`、`再派一轮返工`、`结案为失败`（自由文本里含「重跑审查」「失败/放弃」也认，其余自由文本按返工处理并作为指导写进说明）。`重跑审查` 用于作者没问题、只是审查没做成的情况：任务从 needs_decision 回到 verifying，换新租约和 fencing token（`task.reverification_requested`），新建一条 `reverifying` 执行记录沿用原分支、工作区和基线提交，在同一分支上重跑全套验收和跨模型审查，不计返工次数（`decision.applied` 的 `action: rereview`）。重跑后通过就结案；被推翻就计一次返工，由新 worker 从任务分支继续，因为原作者 worker 在开卡时已经释放。

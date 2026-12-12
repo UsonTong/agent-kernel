@@ -266,7 +266,8 @@ test('sends falsified deliveries back to the same worker and opens a card after 
   assert.equal(card?.taskId, 'bad');
   assert.ok(f.events('bad').includes('decision.opened'));
 
-  f.service.answerDecision(card!.id, { answer: card!.options[1]! });
+  assert.deepEqual(card!.options, ['重跑审查', '再派一轮返工', '结案为失败']);
+  f.service.answerDecision(card!.id, { answer: card!.options[2]! });
   await pass(autopilot);
   assert.equal(f.status('bad').status, 'failed');
   assert.ok(f.ledger.queryEvents({ taskId: 'bad' }).some((event) => event.eventType === 'decision.applied'
@@ -439,6 +440,52 @@ test('sends a worker that gives up on its own unanswered question to the owner a
   const [open] = f.service.listDecisions({}) as unknown as { contextMd: string }[];
   assert.match(open!.contextMd, /contract needs revision/);
   assert.ok(f.ledger.queryEvents().filter((event) => event.eventType === 'decision.superseded').length === 2);
+});
+
+test('reruns only the review on the same commit without spending a rework round', async (t) => {
+  const f = fixture(t, { reviewerProviders: ['claude'] });
+  f.orca.startupMenuAgents.add('claude');
+  f.enqueue('rereview');
+  f.enqueue('rereject', 'p2');
+  const autopilot = f.make();
+  await pass(autopilot);
+  const commits = new Map<string, string>();
+  for (const taskId of ['rereview', 'rereject']) {
+    const dispatch = `ctx_${f.orca.authorStarts().findIndex((start) => start.taskId === taskId) + 1}`;
+    commits.set(taskId, f.orca.commit(dispatch, { 'src/app.mjs': fixedSource }));
+    f.orca.post(dispatch, 'worker_done', 'done');
+  }
+  await pass(autopilot);
+  const cards = f.service.listDecisions({}) as unknown as { id: string; taskId: string; options: string[] }[];
+  assert.equal(cards.length, 2);
+  assert.deepEqual(cards[0]!.options, ['重跑审查', '再派一轮返工', '结案为失败']);
+  assert.equal(f.status('rereview').verdict, 'unverified');
+
+  // The reviewer is fixed and its cooldown has passed.
+  f.orca.startupMenuAgents.delete('claude');
+  f.advance(2 * 3_600_000);
+  const card = (taskId: string) => cards.find((entry) => entry.taskId === taskId)!;
+  f.service.answerDecision(card('rereview').id, { answer: '重跑审查' });
+  await pass(autopilot);
+  assert.deepEqual(f.status('rereview'), { status: 'done', reworkCount: 0, verdict: 'verified' });
+  const completed = f.ledger.queryEvents({ taskId: 'rereview' }).find((event) => event.eventType === 'task.completed')!.payload as Record<string, unknown>;
+  assert.equal(completed.commit, commits.get('rereview'));
+  assert.equal(completed.reviewer, 'claude');
+  const types = f.events('rereview');
+  assert.ok(types.includes('task.reverification_requested'));
+  assert.ok(f.ledger.queryEvents({ taskId: 'rereview' }).some((event) => event.eventType === 'decision.applied'
+    && (event.payload as { action: string }).action === 'rereview'));
+  assert.equal(f.orca.sent.length, 0);
+
+  // A rerun review that rejects the commit sends the task to a new worker on the same branch and counts one rework.
+  f.orca.reviewDecision = 'REJECT';
+  f.service.answerDecision(card('rereject').id, { answer: '重跑审查' });
+  await pass(autopilot);
+  await pass(autopilot);
+  assert.deepEqual(f.status('rereject'), { status: 'running', reworkCount: 1, verdict: 'falsified' });
+  const retry = f.orca.authorStarts().filter((start) => start.taskId === 'rereject');
+  assert.equal(retry.length, 2);
+  assert.equal(retry[1]!.baseBranch, 'ak-rereject-1');
 });
 
 test('clears a provider cooldown only with an audit record, through the library and the operator CLI', (t) => {

@@ -78,6 +78,9 @@ type ExecutionRow = {
 type ExecutionSummary = { branch: string; worktreeSelector: string; baseBranch: string; effort: string | null; attempt: number };
 
 const kinds = ['worker_question', 'worker_escalation', 'verification_failed', 'circuit_tripped', 'dispatch_failed'];
+export const OPTION_REREVIEW = '重跑审查';
+export const OPTION_REWORK = '再派一轮返工';
+export const OPTION_FAIL = '结案为失败';
 const escalationKinds = new Set(['verification_failed', 'circuit_tripped', 'dispatch_failed']);
 
 function message(error: unknown): string {
@@ -469,10 +472,33 @@ export class Autopilot {
   }
 
   private card(task: Pick<TaskRow, 'taskId' | 'projectName' | 'title'>, kind: string, title: string, context: string, question: string,
-    details?: JsonValue): DecisionCardInput {
+    details?: JsonValue, options: readonly string[] = [OPTION_REWORK, OPTION_FAIL]): DecisionCardInput {
     return { id: `${kind}-${task.taskId}-${this.clock()}`, kind, title: `[${task.projectName}] ${title}`.slice(0, 300),
-      contextMd: context.slice(0, 16_000), question, options: ['再派一轮返工', '结案为失败'], recommendedOption: null,
+      contextMd: context.slice(0, 16_000), question, options, recommendedOption: null,
       ...(details === undefined ? {} : { details }) };
+  }
+
+  /** Reruns acceptance, including review, on the recorded branch without counting a rework round. */
+  private rereview(taskId: string, decisionId: string, now: number): boolean {
+    const previous = this.ledger.db.prepare(`SELECT id AS executionId, task_id AS taskId, fencing_token AS executionToken, provider, model,
+      dispatch_id AS dispatchId, orca_run_id AS runId, worktree_path AS worktreePath, base_commit AS baseCommit, status AS executionStatus,
+      started_at AS startedAt, summary_json AS summaryJson, wip_commit AS wipCommit FROM executions WHERE task_id = ? AND worktree_path IS NOT NULL
+      AND base_commit IS NOT NULL AND json_extract(summary_json, '$.branch') IS NOT NULL ORDER BY fencing_token DESC, started_at DESC LIMIT 1`)
+      .get(taskId) as unknown as (ExecutionRow & { wipCommit: string | null }) | undefined;
+    if (!previous) return false;
+    const summary = JSON.parse(previous.summaryJson!) as Record<string, JsonValue>;
+    writeTransaction(this.ledger.db, () => {
+      const reopened = this.state.reopenForReverification(taskId, this.ownerId, this.leaseDurationMs, now,
+        { decisionId, branch: summary.branch ?? null, previousExecution: previous.executionId, wipCommit: previous.wipCommit ?? null });
+      // The author worker was released when the card opened, so this execution has no dispatch of its own.
+      this.state.recordExecution(taskId, { id: `${taskId}/${reopened.fencingToken}`, provider: previous.provider, model: previous.model,
+        worktreePath: previous.worktreePath, baseCommit: previous.baseCommit, status: 'reverifying', startedAt: now,
+        summary: { ...summary, reverifyOf: previous.executionId } }, { ownerId: this.ownerId, fencingToken: reopened.fencingToken, nowMs: now });
+      this.ledger.appendEvent({ ts: now, entityType: 'decision', entityId: decisionId, taskId, fencingToken: reopened.fencingToken,
+        eventType: 'decision.applied', payload: { action: 'rereview', previousExecution: previous.executionId } });
+    });
+    this.track(taskId, () => this.verify(taskId));
+    return true;
   }
 
   private automaticRetries(taskId: string): number {
@@ -723,10 +749,18 @@ export class Autopilot {
         reasons.push(`The rework request could not be delivered to the worker: ${message(error)}`);
       }
     }
+    if (decision === 'rework' && !execution.dispatchId) {
+      // A rerun review has no live author worker; a new worker continues from the task branch.
+      this.state.releaseForRetry(taskId, { reason: `acceptance_${result.verdict}`, countRework: true, details: { reasons, headCommit },
+        execution: this.executionInput(execution, { status: 'failed', failureClass: 'model_failure', finishedAt: this.clock(), wipCommit: headCommit }) },
+      this.credentials(current));
+      return;
+    }
     this.state.escalateTask(taskId, this.card(current, 'verification_failed',
       sensitive ? `提交改了敏感配置，已拒收：${task.title}` : noReviewer ? `未验证，跨模型审查没有结果：${task.title}` : `验收${result.verdict === 'falsified' ? '被推翻' : '未验证'}，返工已达上限：${task.title}`,
       [`分支 \`${branch}\`，提交 ${headCommit}，已返工 ${current.reworkCount} 轮（上限 ${current.maxRework}）。`, '', ...reasons.map((line) => `- ${line}`)].join('\n'),
-      '再派一轮返工（新 worker 接着这个分支做），还是结案为失败？', { verdict: result.verdict, headCommit, branch, checks }),
+      '对同一提交重跑审查（不计返工），再派一轮返工（新 worker 接着这个分支做），还是结案为失败？',
+      { verdict: result.verdict, headCommit, branch, checks }, [OPTION_REREVIEW, OPTION_REWORK, OPTION_FAIL]),
     this.credentials(current), this.executionInput(execution, { status: 'failed', failureClass: 'model_failure', finishedAt: this.clock(), wipCommit: headCommit }));
     if (execution.dispatchId) {
       await this.orca.stopWorker(execution.dispatchId).catch(() => undefined);
@@ -751,10 +785,14 @@ export class Autopilot {
       if (escalationKinds.has(card.kind)) {
         if (task.status !== 'needs_decision') { record({ action: 'skipped', reason: `task_${task.status}` }); continue; }
         const options = JSON.parse(card.options) as string[];
-        const fail = card.answer.trim() === options[1] || /失败|放弃|fail|abandon|cancel/i.test(card.answer);
+        const answer = card.answer.trim();
+        if (answer === OPTION_REREVIEW || /重跑审查|re-?run (?:the )?review|rereview/i.test(answer)) {
+          if (this.rereview(card.taskId, card.id, now)) { applied.push(card.id); continue; }
+        }
+        const fail = answer === OPTION_FAIL || /失败|放弃|fail|abandon|cancel/i.test(answer);
         writeTransaction(this.ledger.db, () => {
           this.state.transitionTask(card.taskId, fail ? 'failed' : 'rework_queued', { nowMs: now });
-          record(fail ? { action: 'failed' } : { action: 'rework', guidance: card.answer === options[0] ? null : card.answer.slice(0, 4000) });
+          record(fail ? { action: 'failed' } : { action: 'rework', guidance: options.includes(answer) ? null : answer.slice(0, 4000) });
         });
         applied.push(card.id);
         continue;

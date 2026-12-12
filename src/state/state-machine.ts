@@ -371,6 +371,19 @@ export class TaskStateMachine {
     });
   }
 
+  /** Owner-approved: takes a needs_decision task back into verifying under a new lease to rerun acceptance on the same branch. */
+  reopenForReverification(taskId: string, ownerId: string, leaseDurationMs: number, nowMs: number, details: JsonValue): TaskLeaseState {
+    return writeTransaction(this.ledger.db, () => {
+      const expiresAt = leaseDeadline(ownerId, leaseDurationMs, timestamp(nowMs));
+      const task = this.getTask(taskId);
+      if (task.status !== 'needs_decision') throw new InvalidStateTransitionError(taskId, task.status, 'verifying');
+      const updated = this.setTaskState(taskId, 'verifying', ownerId, expiresAt, true, nowMs);
+      this.appendTaskEvent(updated, 'task.reverification_requested', { fromStatus: task.status, toStatus: 'verifying', ownerId,
+        expiresAt, previousFencingToken: task.fencingToken, details });
+      return updated;
+    });
+  }
+
   /** Open worker questions belong to the attempt that is ending; nobody is left to receive their answers. */
   private supersedeWorkerQuestions(taskId: string, fencingToken: number, nowMs: number, reason: string): void {
     const cards = this.ledger.db.prepare(`UPDATE decision_cards SET status = 'superseded', answered_at = ?
