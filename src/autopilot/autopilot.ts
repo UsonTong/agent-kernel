@@ -860,14 +860,14 @@ export class Autopilot {
     }
     if (decision === 'rework' && !canResumeAuthor) {
       // Wait for a coding slot via the queue if the old author cannot resume now.
-      if (execution.dispatchId) {
-        await this.orca.stopWorker(execution.dispatchId).catch(() => undefined);
-        await this.orca.releaseWorker(execution.dispatchId).catch(() => undefined);
-      }
       this.state.releaseForRetry(taskId, { reason: execution.dispatchId ? 'rework_capacity' : `acceptance_${result.verdict}`,
         countRework: true, details: { reasons, headCommit },
         execution: this.executionInput(execution, { status: 'failed', failureClass: 'model_failure', finishedAt: this.clock(), wipCommit: headCommit }) },
       this.credentials(current));
+      if (execution.dispatchId) {
+        await this.orca.stopWorker(execution.dispatchId).catch(() => undefined);
+        await this.orca.releaseWorker(execution.dispatchId).catch(() => undefined);
+      }
       return;
     }
     this.state.escalateTask(taskId, this.card(current, 'verification_failed',
