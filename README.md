@@ -33,7 +33,9 @@
 
 任务的 `maxRework`（入队参数，默认 2）是返工上限。
 
-worker 收到的说明由 title、spec 和项目契约拼成：目标、验收标准、约束、验收命令、受保护路径（契约 `protectedPaths` 加 `.claude/`、`.vscode/`、`.mcp.json`）、基线规则（容忍的已知失败数），以及固定规则：只在任务分支上提交、不切分支、不合并/不 rebase/不推送、不改受保护文件、完成后 `worker_done --outcome succeeded` 且正文带 `COMMIT=<完整提交号>`、拿不准就 `orchestration ask`。没有登记验收命令（`contract.commands`）的项目不派活，账本记 `autopilot.dispatch_blocked`（`project_contract_missing`）。
+worker 收到的说明由 title、spec 和项目契约拼成，包含目标、验收标准、约束、验收命令、受保护路径（契约 `protectedPaths` 加 `.claude/`、`.vscode/`、`.mcp.json`）和允许的已知失败。worker 只在任务分支上提交，不切分支、不合并、不 rebase、不推送，完成后用 `worker_done --outcome succeeded` 并在正文带上 `COMMIT=<完整提交号>`。需要决定时用 `orchestration ask`。没有登记验收命令（`contract.commands`）的项目不派活，账本记 `autopilot.dispatch_blocked`（`project_contract_missing`）。
+
+基线中的测试、共享夹具、辅助文件和验证配置按指纹保护，不能修改、删除或改名。受保护的测试目录允许新增测试文件，也允许它们和生产代码一起提交。内核只认验收命令在干净副本上生成的、能够对应到新增文件的通过记录。已配置的 Vitest 和 Node 测试报告、直接运行的 `node --test`，以及为 Gradle 命令配置的 `junitTestReport` 都可提供该证据。JUnit 配置使用相对仓库根目录的 `directory` 和 `sourceDirectories`，按 Java/Kotlin 的包路径和测试类名匹配。未被发现、跳过或缺少通过记录的新增测试会使交付保持未验证。
 
 ### 路由规则
 

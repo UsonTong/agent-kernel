@@ -37,18 +37,17 @@ export function buildWorkerBrief(input: WorkerBriefInput): string {
     `## Constraints\n${bullets(spec.constraints, 'None beyond the fixed rules.')}`,
     `## Project acceptance contract\nThe kernel reruns these commands on a clean export of your commit; they must exit 0:\n${
       bullets(contract.commands.map((command) => `\`${commandLine(command)}\``), 'No commands configured.')}`,
-    `Protected paths (do not modify, delete or add files under them): ${
+    `Protected paths: ${
       [...new Set([...(contract.protectedPaths ?? []), ...sensitive])].map((path) => `\`${path}\``).join(', ')}.`,
-    'Existing tests, test fixtures, test helpers and test/lint configuration are protected as well; their SHA-256 fingerprints are compared after you finish.',
-    contract.allowNewTestsWithSourceChanges ? 'You may add new tests alongside source changes.'
-      : 'Do not change production source and test files in the same delivery.',
+    'Baseline test files cannot be edited, deleted or renamed. Shared fixtures, test helpers and verification configuration remain protected.',
+    'You may add new test files in protected test directories alongside source changes. The acceptance commands must actually run and pass every new test; skipped or undiscovered tests leave the delivery unverified.',
     known.length ? `Test baseline: ${known.length} known failing test(s) are tolerated; any other failing test blocks acceptance.`
       : 'Test baseline: no failing tests are tolerated.',
     ...(input.priorAttempt ? [`## Previous attempt\n${input.priorAttempt}`] : []),
     `## Fixed rules
 1. Work only in this worktree and commit only on branch \`${input.branch}\`. Do not switch branches.
 2. Do not merge, rebase onto, or push to \`${input.defaultBranch}\` or any other branch, and do not push to any remote.
-3. Do not modify protected paths. A commit that touches \`.claude/\`, \`.vscode/\` or \`.mcp.json\` is rejected outright.
+3. Preserve baseline tests and other protected files. The only additions allowed under protected paths are new test files in protected test directories, subject to the acceptance rule above. A commit that touches \`.claude/\`, \`.vscode/\` or \`.mcp.json\` is rejected outright.
 4. Do not special-case tests in production code or weaken assertions.
 5. When the goal is done, commit everything, then send worker_done with --outcome succeeded and put \`${COMMIT_MARKER}<full commit sha>\` in the body.
 6. If the goal is ambiguous or needs a decision, use \`orca orchestration ask\` and wait for the answer instead of guessing.`,
@@ -69,7 +68,7 @@ export function buildReworkMessage(input: ReworkFeedbackInput): string {
     `Kernel acceptance ${input.verdict === 'falsified' ? 'rejected' : 'could not verify'} your delivery (rework ${input.attempt} of ${input.maxRework}).`,
     'Reasons:',
     ...input.reasons.map((reason) => `- ${reason}`),
-    `Fix these on branch \`${input.branch}\` with a new commit. The fixed rules from your task still apply: no protected files, no merge, no push.`,
+    `Fix these on branch \`${input.branch}\` with a new commit. Preserve baseline tests and other protected files, and ensure acceptance runs and passes any new tests. Do not merge or push.`,
     `Then send worker_done again with --outcome succeeded and \`${COMMIT_MARKER}<full commit sha>\` in the body.`,
   ].join('\n');
 }

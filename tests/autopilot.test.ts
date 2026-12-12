@@ -249,6 +249,7 @@ test('dispatches only enabled projects within project and backpressure limits', 
     assert.match(start.name!, /^ak-(a1|b1)-1$/);
     assert.ok(start.spec);
     for (const text of ['Make greet end with an exclamation mark', 'node --test passes', 'Do not change tests', '`tests`',
+      'Baseline test files cannot be edited, deleted or renamed', 'acceptance commands must actually run and pass every new test',
       '.mcp.json', `commit only on branch \`${start.name}\``, 'Do not merge', 'COMMIT=<full commit sha>', 'orca orchestration ask']) {
       assert.ok(start.spec.includes(text), `brief contains ${text}`);
     }

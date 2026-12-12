@@ -11,6 +11,8 @@ export interface VerificationCommand {
   timeoutMs?: number;
   knownVitestFailures?: readonly TestIdentity[];
   nodeTestBaseline?: { directory: string; failures: readonly TestIdentity[] };
+  /** Repository-relative Gradle/JUnit report directory and roots for conventional fully qualified test classes. */
+  junitTestReport?: { directory: string; sourceDirectories: readonly string[] };
   continueAfterFailure?: boolean;
 }
 
@@ -43,6 +45,7 @@ export type CommandEvidence = {
   stderrTail: string;
   error?: string;
   testRun?: { failures: TestIdentity[]; executed: number; passed: boolean; reason?: string };
+  passedTestFiles?: string[];
 };
 
 export type ReviewEvidence = {

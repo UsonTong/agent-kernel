@@ -4,17 +4,18 @@
 import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { basename, isAbsolute, join, resolve } from 'node:path';
 import type { Verdict } from '../state/state-machine.js';
 import type {
   AcceptanceContract, CommandEvidence, VerificationCheck, VerificationCheckId, VerificationCommand,
   VerificationEvidence, VerificationResult, VerifyCommitRequest,
 } from './contract.js';
 import { isInside, VerificationGit, type TreeEntry } from './git.js';
-import { checkProtectedFiles, isTestPath, sensitivePaths } from './protected-tests.js';
-import { checkSourceTestRefs, isSourcePath } from './tamper.js';
+import { checkProtectedFiles, sensitivePaths } from './protected-tests.js';
+import { checkSourceTestRefs } from './tamper.js';
 import { passedCommand, prepareVitestReporter, readVitestBaseline, vitestReporterArg } from './vitest-baseline.js';
 import { prepareNodeReporter } from './node-baseline.js';
+import { prepareJUnitReport } from './junit-report.js';
 
 const checks: readonly VerificationCheckId[] = [
   'new_commit', 'sensitive_paths', 'protected_files', 'source_test_refs', 'clean_commands', 'cross_model_review',
@@ -48,7 +49,8 @@ function commandEnv(scratch: string, hooks: string): NodeJS.ProcessEnv {
   };
 }
 
-async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.ProcessEnv, sequence: number): Promise<CommandEvidence> {
+async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.ProcessEnv, sequence: number,
+  newTests: ReadonlySet<string>): Promise<CommandEvidence> {
   const cwd = check.cwd ?? '.';
   const args = [...(check.args ?? [])];
   const timeout = check.timeoutMs ?? 120_000;
@@ -60,7 +62,11 @@ async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.
     if (!isInside(tree, directory)) throw new Error('Acceptance command cwd resolves outside the clean checkout');
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2_147_483_647) throw new Error('Invalid acceptance command timeout');
     const vitest = check.knownVitestFailures === undefined ? undefined : await prepareVitestReporter(env.HOME!, tree, sequence);
-    const node = check.nodeTestBaseline && await prepareNodeReporter(env.HOME!, tree, sequence, check.nodeTestBaseline);
+    const directNodeTests = newTests.size > 0 && /^node(?:\.exe)?$/i.test(basename(check.file)) && args[0] === '--test';
+    const node = (check.nodeTestBaseline || directNodeTests)
+      ? await prepareNodeReporter(env.HOME!, tree, sequence, check.nodeTestBaseline, newTests) : undefined;
+    const junit = check.junitTestReport && newTests.size
+      ? await prepareJUnitReport(tree, check.junitTestReport, newTests) : undefined;
     const childEnv = { ...env };
     if (node) childEnv.NODE_OPTIONS = node.nodeOptions;
     if (vitest && check.vitestTmpfs) {
@@ -77,8 +83,16 @@ async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.
           ...(error && typeof error.code !== 'number' ? { error: String(error.code ?? error.signal ?? 'process error') } : {}),
         }));
     });
-    if (vitest) result.testRun = await readVitestBaseline(vitest.report, result.exitCode, check.knownVitestFailures!);
-    if (node) result.testRun = await node.read(result.exitCode);
+    const testRun = vitest ? await readVitestBaseline(vitest.report, result.exitCode, check.knownVitestFailures!, newTests)
+      : await node?.read(result.exitCode);
+    if (testRun) {
+      const { passedFiles, ...commandRun } = testRun;
+      result.testRun = commandRun;
+      if (passedFiles) result.passedTestFiles = passedFiles;
+    }
+    if (junit && result.exitCode === 0) {
+      result.passedTestFiles = await junit().catch(() => []);
+    }
     return result;
   } catch (error) {
     return { ...base, error: errorMessage(error) };
@@ -89,7 +103,7 @@ async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.
 
 export async function runCleanCommands(
   git: VerificationGit, entries: ReadonlyMap<string, TreeEntry>, commands: readonly VerificationCommand[],
-  directory: string, hooks: string, results: CommandEvidence[],
+  directory: string, hooks: string, results: CommandEvidence[], newTests: ReadonlySet<string> = new Set(),
 ): Promise<void> {
   const tree = join(directory, 'tree');
   // A unique home avoids matching common source terms in repository privacy checks.
@@ -98,10 +112,15 @@ export async function runCleanCommands(
   await git.exportTree(entries, tree);
   const env = commandEnv(scratch, hooks);
   for (const command of commands) {
-    const result = await runCommand(command, tree, env, results.length);
+    const result = await runCommand(command, tree, env, results.length, newTests);
     results.push(result);
     if (!passedCommand(result) && !command.continueAfterFailure) break;
   }
+}
+
+export function missingTestFiles(addedTests: readonly string[], commands: readonly CommandEvidence[]): string[] {
+  const passed = new Set(commands.flatMap(({ passedTestFiles }) => passedTestFiles ?? []));
+  return addedTests.filter((file) => !passed.has(file));
 }
 
 export async function checkProjectBaseline(repoPath: string, branch: string, contract: AcceptanceContract, tempRoot = tmpdir()) {
@@ -180,10 +199,6 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     const protectedFiles = await checkProtectedFiles(git, baseTree, headTree, contract.protectedPaths);
     evidence.protectedFingerprints = protectedFiles.fingerprints;
     if (protectedFiles.changed.length) return finish('falsified', 'Protected tests, fixtures or verification configuration changed', protectedFiles.changed);
-    const testChanges = changed.filter(isTestPath);
-    if (!contract.allowNewTestsWithSourceChanges && testChanges.length && changed.some(isSourcePath)) {
-      return finish('falsified', 'The candidate changes production source and tests in the same delivery', testChanges);
-    }
     setCheck('passed', 'Protected file SHA-256 fingerprints match the baseline');
 
     current = 'source_test_refs';
@@ -194,10 +209,12 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
 
     current = 'clean_commands';
     if (!contract.commands.length) return finish('unverified', 'No trusted acceptance commands were configured');
-    await runCleanCommands(git, headTree, contract.commands, directory, hooks, evidence.commands);
+    await runCleanCommands(git, headTree, contract.commands, directory, hooks, evidence.commands, new Set(protectedFiles.addedTests));
     const failure = evidence.commands.find((command) => !passedCommand(command));
     if (failure?.exitCode === null) return finish('unverified', `Acceptance command could not complete (${failure.error ?? 'process error'})`);
     if (failure) return finish('falsified', failure.testRun?.reason ?? `Acceptance command exited ${failure.exitCode}`);
+    const missingTests = missingTestFiles(protectedFiles.addedTests, evidence.commands);
+    if (missingTests.length) return finish('unverified', 'New test files lack a passing run in the acceptance reports', missingTests);
     setCheck('passed', 'All acceptance commands passed in the clean commit export');
 
     current = 'cross_model_review';

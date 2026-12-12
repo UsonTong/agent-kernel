@@ -5,10 +5,11 @@ import { createHash } from 'node:crypto';
 import { isRepoPath, type TreeEntry, type VerificationGit } from './git.js';
 
 const dependencyPath = /(?:^|\/)(?:node_modules|vendor|site-packages|\.venv)\//i;
-const testDirectories = /(?:^|\/)(?:tests?|__tests__|specs?|__specs__|e2e|testdata)\//i;
+const testDirectories = /(?:^|\/)(?:tests?|__tests__|specs?|__specs__|e2e|androidTest)\//i;
 const testFiles = /\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)test_[^/]*\.py$|_test\.(?:py|go|rs)$|_spec\.rb$|Tests?\.(?:java|kt|cs)$/i;
-const supportDirectories = /(?:^|\/)(?:__mocks__|mocks?|fixtures?|test[_-]?(?:utils?|helpers?|support|harness))\//i;
+const supportDirectories = /(?:^|\/)(?:__mocks__|mocks?|__fixtures__|fixtures?|__snapshots__|snapshots?|test[_-]?(?:data|fixtures?|utils?|helpers?|support|harness))\//i;
 const supportFiles = /(?:^|\/)(?:conftest\.py|(?:setup[_-]?tests?|test[_-]?(?:setup|utils?|helpers?|support|harness))\.[cm]?[jt]sx?|(?:spec_helper|rails_helper)\.rb)$/i;
+const testSupportPath = /(?:^|\/)(?:helpers?|resources|support|utils?)\//i;
 const checkConfigs = [
   /(?:^|\/)(?:vitest|jest|playwright|cypress|karma|eslint|prettier)\.(?:config|conf|setup|workspace)\.[^/]+$/i,
   /(?:^|\/)(?:\.mocharc|\.eslintrc|\.prettierrc|\.flake8|\.rspec)(?:\.[^/]+)?$/i,
@@ -18,6 +19,7 @@ const checkConfigs = [
 
 export function isVerificationConfig(path: string): boolean {
   return !dependencyPath.test(path) && (supportDirectories.test(path) || supportFiles.test(path)
+    || testSupportPath.test(path.split(testDirectories)[1] ?? '')
     || checkConfigs.some((pattern) => pattern.test(path)));
 }
 
@@ -33,6 +35,7 @@ export function sensitivePaths(paths: Iterable<string>): string[] {
 export interface ProtectedFileResult {
   fingerprints: Record<string, string>;
   changed: string[];
+  addedTests: string[];
 }
 
 export async function checkProtectedFiles(
@@ -44,6 +47,7 @@ export async function checkProtectedFiles(
   const matchesExplicit = (path: string): boolean => prefixes.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
   const fingerprints = Object.create(null) as Record<string, string>;
   const changed: string[] = [];
+  const addedTests: string[] = [];
   for (const [path, entry] of baseTree) {
     if (!isTestPath(path) && !matchesExplicit(path)) continue;
     const fingerprint = createHash('sha256').update(await git.blob(entry)).digest('hex');
@@ -54,8 +58,17 @@ export async function checkProtectedFiles(
       changed.push(path);
     }
   }
-  for (const path of headTree.keys()) {
-    if (!baseTree.has(path) && (isVerificationConfig(path) || matchesExplicit(path))) changed.push(path);
+  for (const [path, entry] of headTree) {
+    if (baseTree.has(path)) continue;
+    const explicit = prefixes.filter((prefix) => path === prefix || path.startsWith(`${prefix}/`));
+    const config = isVerificationConfig(path);
+    if (!config && !dependencyPath.test(path) && testFiles.test(path)
+      && (entry.mode === '100644' || entry.mode === '100755')
+      && explicit.every((prefix) => path !== prefix && testDirectories.test(`${prefix}/`))) {
+      addedTests.push(path);
+    } else if (explicit.length || isTestPath(path)) {
+      changed.push(path);
+    }
   }
-  return { fingerprints, changed: changed.sort() };
+  return { fingerprints, changed: changed.sort(), addedTests: addedTests.sort() };
 }

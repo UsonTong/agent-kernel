@@ -4,10 +4,10 @@ import { isAbsolute, join, resolve } from 'node:path';
 import type { Verdict } from '../state/state-machine.js';
 import type { AcceptanceContract, CommandEvidence, VerificationCheck, VerificationCommand, VerificationResult } from '../verify/contract.js';
 import { isInside, VerificationGit } from '../verify/git.js';
-import { checkProtectedFiles, isTestPath, sensitivePaths } from '../verify/protected-tests.js';
-import { runCleanCommands, verifyCommit } from '../verify/runner.js';
+import { checkProtectedFiles, sensitivePaths } from '../verify/protected-tests.js';
+import { missingTestFiles, runCleanCommands, verifyCommit } from '../verify/runner.js';
 import { passedCommand } from '../verify/vitest-baseline.js';
-import { checkSourceTestRefs, isSourcePath } from '../verify/tamper.js';
+import { checkSourceTestRefs } from '../verify/tamper.js';
 import type { KernelGit } from './git.js';
 
 function tail(text: string): string {
@@ -102,10 +102,6 @@ export async function verifyCheckpoint(git: KernelGit, repoPath: string, baseCom
     const protection = await checkProtectedFiles(reader, baseTree, guardedHead, protectedPaths);
     result.evidence.protectedFingerprints = { ...protection.fingerprints };
     if (protection.changed.length) return finish('falsified', 'Protected verification files changed', protection.changed);
-    const testChanges = changed.filter((path) => !isApproved(path) && isTestPath(path));
-    if (!contract.allowNewTestsWithSourceChanges && testChanges.length && changed.some(isSourcePath)) {
-      return finish('falsified', 'Tests and production source changed together', testChanges);
-    }
     update('passed', 'Protected SHA-256 fingerprints match the baseline');
 
     const suspicious = await checkSourceTestRefs(reader, baseTree, headTree, changed);
@@ -115,10 +111,13 @@ export async function verifyCheckpoint(git: KernelGit, repoPath: string, baseCom
 
     if (!contract.commands.length) return finish('unverified', 'No trusted acceptance commands were configured');
     exportPath = await mkdtemp(join(git.directory, 'clean-'));
-    await runCleanCommands(reader, headTree, contract.commands, exportPath, git.hooksDir, result.evidence.commands);
+    await runCleanCommands(reader, headTree, contract.commands, exportPath, git.hooksDir, result.evidence.commands,
+      new Set(protection.addedTests));
     const failure = result.evidence.commands.find((command) => !passedCommand(command));
     if (failure?.exitCode === null) return finish('unverified', `Acceptance command did not complete (${failure.error ?? 'process error'})`);
     if (failure) return finish('falsified', failure.testRun?.reason ?? `Acceptance command exited ${failure.exitCode}`);
+    const missing = missingTestFiles(protection.addedTests, result.evidence.commands);
+    if (missing.length) return finish('unverified', 'New test files lack a passing run in the acceptance reports', missing);
     return finish('verified', 'All acceptance commands passed in the clean commit export');
   } catch (error) {
     return finish('unverified', error instanceof Error ? error.message : String(error));

@@ -42,9 +42,11 @@ export default class KernelReporter {
   return { report, reporter };
 }
 
-export type TestReport = { tests: (TestIdentity & { state: string })[]; fault: boolean };
+export type TestReport = { tests: (TestIdentity & { state: string; fileOnly?: boolean })[]; fault: boolean };
+export type TestRun = NonNullable<CommandEvidence['testRun']> & { passedFiles?: string[] };
 
-export function compareTestReport(data: TestReport, exitCode: number | null, known: readonly TestIdentity[]): NonNullable<CommandEvidence['testRun']> {
+export function compareTestReport(data: TestReport, exitCode: number | null, known: readonly TestIdentity[],
+  newTests: ReadonlySet<string> = new Set()): TestRun {
   if (typeof data.fault !== 'boolean' || !Array.isArray(data.tests) || data.tests.some((test) =>
     typeof test?.file !== 'string' || !isRepoPath(test.file) || typeof test.title !== 'string' || !test.title
     || !['pass', 'fail', 'skip', 'todo'].includes(test.state))) throw new Error('Invalid test report');
@@ -57,12 +59,21 @@ export function compareTestReport(data: TestReport, exitCode: number | null, kno
   });
   const passed = !data.fault && executed > 0 && allKnownExecuted && failures.every((test) => allowed.has(testKey(test)))
     && exitCode === (failures.length ? 1 : 0);
-  return { failures, executed, passed, ...(passed ? {} : { reason: 'New, skipped or ambiguous test failure, incomplete run, or suite error' }) };
+  const observed = new Map<string, boolean>();
+  if (passed) {
+    for (const { file, state, fileOnly } of data.tests) {
+      if (newTests.has(file) && !fileOnly) observed.set(file, state === 'pass' && observed.get(file) !== false);
+    }
+  }
+  const passedFiles = [...observed].filter(([, allPassed]) => allPassed).map(([file]) => file).sort();
+  return { failures, executed, passed, ...(passedFiles.length ? { passedFiles } : {}),
+    ...(passed ? {} : { reason: 'New, skipped or ambiguous test failure, incomplete run, or suite error' }) };
 }
 
-export async function readVitestBaseline(report: string, exitCode: number | null, known: readonly TestIdentity[]): Promise<NonNullable<CommandEvidence['testRun']>> {
+export async function readVitestBaseline(report: string, exitCode: number | null, known: readonly TestIdentity[],
+  newTests?: ReadonlySet<string>): Promise<TestRun> {
   try {
-    return compareTestReport(JSON.parse(await readFile(report, 'utf8')) as TestReport, exitCode, known);
+    return compareTestReport(JSON.parse(await readFile(report, 'utf8')) as TestReport, exitCode, known, newTests);
   } catch {
     return { failures: [], executed: 0, passed: false, reason: 'Vitest did not produce a valid completion report' };
   }

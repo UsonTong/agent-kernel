@@ -79,6 +79,18 @@ export function acceptanceContract(input: unknown): AcceptanceContract {
     if (command.vitestTmpfs !== undefined && (typeof command.vitestTmpfs !== 'boolean' || !reporters)) {
       throw new ApiError(400, 'Invalid Vitest temporary directory setting');
     }
+    if (command.junitTestReport !== undefined) {
+      if (reporters || command.knownVitestFailures !== undefined || command.nodeTestBaseline !== undefined) {
+        throw new ApiError(400, 'JUnit reports cannot be combined with another test reporter');
+      }
+      const { directory, sourceDirectories } = object(command.junitTestReport);
+      if (typeof directory !== 'string' || !isRepoPath(directory) || !Array.isArray(sourceDirectories)
+        || !sourceDirectories.length || sourceDirectories.length > 10
+        || sourceDirectories.some((path) => typeof path !== 'string' || !isRepoPath(path))) {
+        throw new ApiError(400, 'Invalid JUnit report paths');
+      }
+      return { ...base, junitTestReport: { directory, sourceDirectories: sourceDirectories as string[] } };
+    }
     if (command.knownVitestFailures !== undefined) {
       if (reporters !== 1 || command.nodeTestBaseline !== undefined) throw new ApiError(400, 'Invalid Vitest baseline');
       return { ...base, knownVitestFailures: knownFailures(command.knownVitestFailures),

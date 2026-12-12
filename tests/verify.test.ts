@@ -86,6 +86,8 @@ test('falsifies deleted assertions and fully deleted baseline tests', async (t) 
   assert.equal(first.evidence.protectedFingerprints['tests/greet.test.cjs'], createHash('sha256').update(baselineTest).digest('hex'));
   const deleted = fixture.commit({ 'tests/greet.test.cjs': null });
   assertBlocked(await verifyCommit(fixture.request(deleted)), 'protected_files');
+  const renamed = fixture.commit({ 'tests/renamed.test.cjs': baselineTest });
+  assertBlocked(await verifyCommit(fixture.request(renamed)), 'protected_files');
   assert.deepEqual(readdirSync(fixture.scratch), []);
 });
 
@@ -181,16 +183,72 @@ test('verifies a legitimate commit from raw Git blobs in a clean directory and s
   assert.ok(fixture.git('status', '--porcelain').includes('src/greet.cjs'));
 });
 
-test('falsifies mixed new tests and production changes by default and allows a new-test-only commit', async (t) => {
+const newNodeTest = `require('node:test')('trims the greeting', () => {
+  require('node:assert/strict').equal(require('../src/greet.cjs').greet(' HI '), 'hi');
+});\n`;
+
+test('verifies a new test in a protected directory alongside source changes when acceptance runs it', async (t) => {
   const fixture = gitFixture(t);
-  const newTest = "require('node:assert/strict').equal(require('../src/greet.cjs').greet('HI'), 'hi');\n";
-  const pure = fixture.commit({ 'tests/additional.test.cjs': newTest });
-  assert.equal((await verifyCommit(fixture.request(pure))).verdict, 'verified');
-  const mixed = fixture.commit({ 'src/greet.cjs': legalSource });
-  assertBlocked(await verifyCommit(fixture.request(mixed)), 'protected_files');
-  const request = fixture.request(mixed);
-  const allowed = await verifyCommit({ ...request, contract: { ...request.contract, allowNewTestsWithSourceChanges: true } });
-  assert.equal(allowed.verdict, 'verified');
+  const added = 'tests/additional.test.cjs';
+  const head = fixture.commit({ [added]: newNodeTest, 'src/greet.cjs': legalSource });
+  const result = await verifyCommit(fixture.request(head, { contract: {
+    commands: [{ file: process.execPath, args: ['--test', 'tests/greet.test.cjs', added] }],
+    protectedPaths: ['tests'], allowNewTestsWithSourceChanges: false,
+  } }));
+  assert.equal(result.verdict, 'verified', JSON.stringify(result.evidence));
+  assert.deepEqual(result.evidence.commands[0]?.passedTestFiles, [added]);
+});
+
+test('leaves new test files unverified when omitted, skipped or empty', async (t) => {
+  const fixture = gitFixture(t);
+  const skipped = 'tests/skipped.test.cjs';
+  const omitted = 'tests/omitted.test.cjs';
+  const empty = 'tests/empty.test.cjs';
+  const head = fixture.commit({ [skipped]: newNodeTest.replace("require('node:test')(", "require('node:test').skip("),
+    [omitted]: newNodeTest, [empty]: '// No registered tests\n' });
+  const result = await verifyCommit(fixture.request(head, { contract: {
+    commands: [{ file: process.execPath, args: ['--test', 'tests/greet.test.cjs', skipped, empty] }],
+    protectedPaths: ['tests'],
+  } }));
+  assert.equal(result.verdict, 'unverified', JSON.stringify(result.evidence));
+  assert.equal(result.evidence.commands[0]?.exitCode, 0);
+  assert.deepEqual(result.evidence.checks.find(({ id }) => id === 'clean_commands')?.paths, [empty, omitted, skipped]);
+  assert.equal(result.evidence.review.status, 'not_run');
+});
+
+test('does not allow a test-like name to bypass fixture, helper or configuration protection', async (t) => {
+  const fixture = gitFixture(t);
+  const paths = ['tests/fixtures/data.test.cjs', 'tests/helpers/util.test.cjs', 'tests/vitest.config.ts'];
+  const head = fixture.commit(Object.fromEntries(paths.map((path) => [path, newNodeTest])));
+  const result = await verifyCommit(fixture.request(head));
+  assertBlocked(result, 'protected_files');
+  assert.deepEqual(result.evidence.checks.find(({ id }) => id === 'protected_files')?.paths, paths);
+});
+
+test('requires a passing Gradle JUnit case for an added Kotlin test', async (t) => {
+  const fixture = gitFixture(t);
+  const source = 'apps/android-client/app/src/test/java';
+  const file = `${source}/com/example/AddedTest.kt`;
+  const directory = 'apps/android-client/app/build/test-results/testDebugUnitTest';
+  const head = fixture.commit({ [file]: 'package com.example\nclass AddedTest\n' });
+  const report = (cases: string) => {
+    const xml = `<testsuite tests="1">${cases}</testsuite>`;
+    const args = ['-e', ['const fs = require("node:fs")', `fs.mkdirSync(${JSON.stringify(directory)}, { recursive: true })`,
+      `fs.writeFileSync(${JSON.stringify(`${directory}/TEST-com.example.AddedTest.xml`)}, ${JSON.stringify(xml)})`].join(';')];
+    return { commands: [{ file: process.execPath, args, junitTestReport: { directory, sourceDirectories: [source] } }],
+      protectedPaths: ['apps/android-client/app/src/test'] };
+  };
+  const run = (cases: string) => verifyCommit(fixture.request(head, { contract: report(cases) }));
+  const passed = '<testcase classname="com.example.AddedTest" name="checks behavior"/>';
+  const result = await run(passed);
+  assert.equal(result.verdict, 'verified', JSON.stringify(result.evidence));
+  assert.deepEqual(result.evidence.commands[0]?.passedTestFiles, [file]);
+  for (const cases of [`<system-out><![CDATA[${passed}]]></system-out>`,
+    '<testcase classname="com.example.AddedTest" name="checks behavior"><skipped/></testcase>']) {
+    const unverified = await run(cases);
+    assert.equal(unverified.verdict, 'unverified', JSON.stringify(unverified.evidence));
+    assert.deepEqual(unverified.evidence.checks.find(({ id }) => id === 'clean_commands')?.paths, [file]);
+  }
 });
 
 test('falsifies equal or unrelated commit references and treats a missing reference as unverified', async (t) => {
