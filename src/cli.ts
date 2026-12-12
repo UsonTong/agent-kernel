@@ -10,7 +10,7 @@ import { acceptanceContract, object, stringField } from './api/service.js';
 import type { JsonValue } from './ledger/events.js';
 import { Ledger } from './ledger/ledger.js';
 import { OrcaAdapter } from './orca/adapter.js';
-import { recordPilotBaseline, rejectUnstartedProbe, runPilotProbe } from './ops/pilot.js';
+import { initializePilotSuites, recordPilotBaseline, rejectUnstartedProbe, runPilotProbe } from './ops/pilot.js';
 import { runDailySmoke, type DailySmokeReport } from './ops/smoke.js';
 import { generateWeeklyReport } from './ops/weekly-report.js';
 import { OrcaReconcileClient } from './reconcile/orca.js';
@@ -127,6 +127,7 @@ function weeklyReport(args: string[]): void {
 async function pilot(command: string, args: string[]): Promise<void> {
   const { values } = parseArgs({ args, options: {
     db: { type: 'string' }, config: { type: 'string' }, report: { type: 'string' }, project: { type: 'string' },
+    approval: { type: 'string' },
     task: { type: 'string' }, worktree: { type: 'string' }, detail: { type: 'string' },
   } });
   const need = (key: keyof typeof values): string => {
@@ -146,7 +147,11 @@ async function pilot(command: string, args: string[]): Promise<void> {
   }
   const ledger = new Ledger(resolve(values.db ?? required(process.env, 'KERNEL_DB_PATH')));
   try {
-    if (command === 'pilot-record-baseline') {
+    if (command === 'pilot-initialize-suites') {
+      const config = object(JSON.parse(await readFile(need('config'), 'utf8')));
+      const event = initializePilotSuites(ledger, stringField(config, 'id'), acceptanceContract(config.contract), need('approval'));
+      print({ seq: event.seq, project: event.entityId, event: event.eventType });
+    } else if (command === 'pilot-record-baseline') {
       const input = JSON.parse(await readFile(need('report'), 'utf8')) as JsonValue;
       const event = await recordPilotBaseline(ledger, need('project'), input);
       const payload = event.payload as { ok: boolean; commit: string };
@@ -181,6 +186,7 @@ async function main(): Promise<void> {
     case 'smoke': await smoke(args); break;
     case 'weekly-report': weeklyReport(args); break;
     case 'pilot-check':
+    case 'pilot-initialize-suites':
     case 'pilot-record-baseline':
     case 'pilot-reject-unstarted':
     case 'pilot-probe':

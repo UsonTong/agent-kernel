@@ -5,8 +5,9 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createKernelApiServer, generateWeeklyReport, Ledger, ProviderBudget, runDailySmoke, type JsonValue } from '../src/index.js';
-import { KernelApiService } from '../src/api/service.js';
-import { recordPilotBaseline, rejectUnstartedProbe, runPilotProbe } from '../src/ops/pilot.js';
+import { acceptanceContract, KernelApiService } from '../src/api/service.js';
+import { initializePilotSuites, recordPilotBaseline, rejectUnstartedProbe, runPilotProbe } from '../src/ops/pilot.js';
+import { projectContract } from '../src/verify/project-contract.js';
 import { checkProjectBaseline } from '../src/verify/runner.js';
 import { vitestReporterArg } from '../src/verify/vitest-baseline.js';
 
@@ -234,9 +235,15 @@ test('Vitest permits the exact known subset, retires fixed failures and fails cl
     git('commit', '-m', 'Verification scenario');
   };
   const service = new KernelApiService(ledger);
-  const contract = { commands: [{ file: process.execPath, args: ['project.test.js', vitestReporterArg], knownVitestFailures: known }] };
+  const contract = { commands: [{ file: process.execPath, args: ['project.test.js', vitestReporterArg],
+    knownVitestFailures: known, vitestTmpfs: process.platform === 'linux' }] };
+  const original = { commands: [{ file: process.execPath, args: ['project.test.js'] }] };
   service.registerProject({ id: 'vitest', name: 'Vitest pilot', repoPath, defaultBranch: 'dev', verifyCommand: 'vitest',
-    contract, pilotSince: '2026-12-12' });
+    contract: original, pilotSince: '2026-12-12' });
+  assert.throws(() => acceptanceContract({ commands: [{ ...original.commands[0], vitestTmpfs: true }] }), /temporary/);
+  const event = initializePilotSuites(ledger, 'vitest', acceptanceContract(contract), 'vitest approval');
+  assert.equal(event.eventType, 'project.test_baseline_initialized');
+  assert.throws(() => initializePilotSuites(ledger, 'vitest', acceptanceContract(contract), 'retry'), /No unconfigured/);
   fakeReport('pass', 'fail');
   const result = await checkProjectBaseline(repoPath, 'dev', contract, root);
   assert.equal(result.ok, true, JSON.stringify(result.commands));
@@ -259,4 +266,55 @@ test('Vitest permits the exact known subset, retires fixed failures and fails cl
     fakeReport(scenario.states[0], scenario.states[1], scenario.unexpected, scenario.emit);
     assert.equal((await checkProjectBaseline(repoPath, 'dev', persisted, root)).ok, false);
   }
+});
+
+test('Node suite approval matches a complete native run, rejects missing files, and cannot revive retired failures', async (t) => {
+  const { root, ledger } = fixture(t);
+  const repoPath = join(root, 'node-project');
+  mkdirSync(join(repoPath, 'dist'), { recursive: true });
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
+    '-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-C', repoPath, ...args], { encoding: 'utf8' });
+  git('init', '-b', 'dev');
+  const file = 'dist/first.test.js';
+  const failures = [{ file, title: 'billing fails on an old assertion' }];
+  const commit = (fail: boolean, hookFailure = false) => {
+    writeFileSync(join(repoPath, file), `
+      import { describe, it, after } from 'node:test';
+      import assert from 'node:assert/strict';
+      describe('billing', () => {
+        if (${hookFailure}) after(() => { throw new Error('unexpected teardown failure'); });
+        it('fails on an old assertion', () => assert.equal(${fail}, false));
+      });
+    `);
+    git('add', '-f', 'dist');
+    git('commit', '-m', 'Scenario');
+  };
+  commit(true);
+  const command = { file: process.execPath, args: ['--test', file] };
+  const service = new KernelApiService(ledger);
+  const original = { commands: [command] };
+  service.registerProject({ id: 'node', name: 'Node pilot', repoPath, defaultBranch: 'dev', verifyCommand: 'node --test',
+    contract: original, pilotSince: '2026-12-12' });
+  const approved = acceptanceContract({ commands: [{ ...command, nodeTestBaseline: { directory: 'dist', failures } }] });
+  assert.throws(() => initializePilotSuites(ledger, 'node', approved, ''), /approval/);
+  assert.throws(() => initializePilotSuites(ledger, 'node', { ...approved, protectedPaths: ['other'] }, 'test'), /Cannot revise/);
+  initializePilotSuites(ledger, 'node', approved, 'test approval');
+  const check = () => checkProjectBaseline(repoPath, 'dev', projectContract(ledger, 'node')!, root);
+  const first = await check();
+  assert.equal(first.ok, true, JSON.stringify(first.commands));
+  assert.deepEqual(first.commands[0]?.testRun?.failures, failures);
+  commit(true, true);
+  assert.equal((await check()).ok, false, 'the known assertion cannot hide a failing suite hook');
+  assert.throws(() => service.updateProjectContract('node', { contract: original, verifyCommand: 'node --test' }), /separate approval/);
+  commit(false);
+  const fixed = await check();
+  assert.equal(fixed.ok, true);
+  await recordPilotBaseline(ledger, 'node', fixed);
+  assert.deepEqual(projectContract(ledger, 'node')?.commands[0]?.nodeTestBaseline?.failures, []);
+  assert.throws(() => initializePilotSuites(ledger, 'node', approved, 'test approval'), /Cannot revise/);
+  commit(true);
+  assert.equal((await check()).ok, false);
+  writeFileSync(join(repoPath, 'dist', 'missing.test.js'), 'export {};');
+  commit(false);
+  assert.equal((await check()).ok, false);
 });

@@ -11,20 +11,40 @@
 | Halo `main` · `aa76d453dc517e00d4afc9b705f3c6f72ca1e23b` | `gradlew.bat testDebugUnitTest --rerun-tasks --offline`、`gradlew.bat assembleDebug --offline`、`node control-server/test_server.js` | Windows 独立检出，均退出 0。Android 9 个测试类、59 项测试，失败、错误和跳过均为 0。 |
 | 同上 | `gradlew.bat lintDebug --offline` | 排除在契约之外。补测退出 1，与仓库 `AGENTS.md` 已记录的环境问题一致，`:app:generateDebugAndroidTestLintModel` 所需 `androidx.arch.core:core-runtime:2.1.0` 缺少离线缓存。 |
 
-AIGC 只允许以下两个 Vitest 失败，标识由仓库相对路径和完整测试名组成。
+## AIGC 一次性批准的基线
+
+2026-12-12 在同一提交上复核。Windows 使用独立 Git 副本、Node 22.23.5 和 pnpm 10.8.1。安装锁定依赖后执行 `pnpm --filter @tapcanvas/api prisma:generate`、`pnpm run build:agents`、`pnpm run test:agents` 和 `pnpm run test:api --pool=forks --minWorkers=1 --maxWorkers=2`。Windows 默认 Vitest 提前退出的问题见项目 `AGENTS.md`。WSL2 仍用默认的测试并发和超时设置。
+
+Windows 和 WSL2 都复现了 2 项部署顺序、2 项负载均衡配置、5 项视频拓扑、3 项缺少真实 `profiles.json` 的 API 失败，以及 1 项 agents Skill 预加载断言失败。固定提交中没有 `apps/agents-cli/skills/tapcanvas-video-workflow/profiles/profiles.json`，没有补造数据。Windows 符号链接权限错误与临时文件 I/O 超时均不列入基线。仅 API 启用 `vitestTmpfs`，每次运行在 WSL2 的 `/dev/shm` 下独立创建临时目录。
+
+首次批准 Web 2 项，复核后批准 API 12 项和 agents 1 项。下表记录初始上限，当前有效清单以账本项目契约为准。每项由仓库相对路径和完整测试名共同确定。
 
 | 路径 | 完整测试名 |
 | --- | --- |
 | `apps/web/src/canvas/videoWorkflowCanvasTemplate.test.ts` | `author nodes receive their Skill guidance every author artifact type is declared in artifact-preload of one of its required Skills` |
 | `apps/web/src/ui/AddNodePanel.test.tsx` | `AddNodePanel admin workflow catalog merges creation and media nodes into one creation category` |
+| `apps/hono-api/src/modules/internal/inprocess-worker-topology.test.ts` | `background worker deployment ownership deployment waits for queue readiness and every standard startup removes the retired profile container` |
+| `apps/hono-api/src/modules/internal/inprocess-worker-topology.test.ts` | `background worker deployment ownership waits for the previous workflow owner before starting the replacement worker` |
+| `apps/hono-api/src/modules/storyboard/profile-library.service.test.ts` | `profile-library 真实 profiles.json 守护 每档 styleTone 必须 ∈ 合法枚举(防 toProfileDto 静默接受非法 tone)` |
+| `apps/hono-api/src/modules/storyboard/profile-library.service.test.ts` | `profile-library 真实 profiles.json 守护 default 档保持 styleTone='' (未命中→等价现状的零回归根因，绝不可设具体 tone)` |
+| `apps/hono-api/src/modules/storyboard/profile-library.service.test.ts` | `profile-library 真实 profiles.json 守护 fashion 档已加入且字段完整(P0-4)` |
+| `apps/hono-api/src/modules/task/agents-bridge-lb-config.test.ts` | `agents bridge load-balancer contract gives every agents bridge replica a stable internal TapCanvas callback base` |
+| `apps/hono-api/src/modules/task/agents-bridge-lb-config.test.ts` | `agents bridge load-balancer contract persists the canonical Agent runtime database across container replacement and replicas` |
+| `apps/hono-api/src/modules/task/video-atomic-workflow-projection.test.ts` | `video atomic workflow projection projects the canonical fifteen operations with independent prompt-only outputs` |
+| `apps/hono-api/src/modules/task/video-atomic-workflow-projection.test.ts` | `video atomic workflow projection keeps submission receipts separate from video result assets` |
+| `apps/hono-api/src/modules/task/video-atomic-workflow-projection.test.ts` | `video atomic workflow projection projects a missing asset frontier as waiting without fabricating generated media` |
+| `apps/hono-api/src/modules/task/video-atomic-workflow-projection.test.ts` | `video atomic workflow projection projects media readiness evidence instead of treating a persisted result as complete` |
+| `apps/hono-api/src/modules/task/video-atomic-workflow-projection.test.ts` | `video atomic workflow projection surfaces corrupt persisted payloads as node errors without hiding the artifact` |
+| `apps/agents-cli/dist/bridge/skill-preload.test.js` | `bundled v135 Skills load complete contracts for the chapter and Clip artifacts` |
 
 首条失败来自 `chapter-sequence-agent` 产物类型缺少对应 Skill 的 `artifact-preload` 声明。第二条失败来自找不到名称匹配 `创作 9` 的按钮。AIGC 契约逐个运行 `pnpm test` 定义的 Web、API、agents 三个子脚本，以便 Web 退出 1 时仍执行其余两个套件。忽略安装脚本后，API 用仓库的 `prisma:generate` 命令生成客户端。
 
-内核用 Vitest 完成报告比较失败集合。已知测试必须实际运行，套件错误、缺报告和新增失败均阻断验收。登记集成分支检查或发布经过验收的集成时，通过的已知测试自动移出清单，变更写入 `project.test_baseline_shrunk`。只读探测单独验证 Orca 的派发、回传和结案，验收结果始终保留原始命令退出码。
+内核用 Vitest 和 Node.js 的原生完成报告比较失败集合。agents 还核对 `apps/agents-cli/dist` 下每个 `*.test.js` 的执行记录。已知测试必须实际运行，套件错误、缺报告和新增失败均阻断验收。登记集成分支检查或发布经过验收的集成时，通过的已知测试自动移出清单，变更写入 `project.test_baseline_shrunk`。只读探测单独验证 Orca 的派发、回传和结案，验收结果始终保留原始命令退出码。
 
 ## 操作入口
 
 - 用 `POST /api/projects` 注册 `contract`、`routes`、`pilotSince` 和 `maxConcurrency: 1`。`spec.category` 为 `backend`、`test` 或 `frontend`。两个试点都将后端和测试路由到 Codex `gpt-6.2-sol` / `high`，前端路由到 Claude。
+- 仅在获得批准后，用本机 `pilot-initialize-suites --config <项目配置> --approval <批准记录>` 为尚无基线的套件一次性登记清单，写入 `project.test_baseline_initialized`。已初始化的清单即使缩减为空也不能由此命令重新登记。
 - 用 `pilot-check --config <项目配置>` 在无账本访问权的账号下生成基线报告，再用内核账号执行 `pilot-record-baseline --project <项目 ID> --report <报告>`。Halo 使用已有的 Windows 离线 Android 工具链，Windows 检出和 WSL2 镜像使用同一 Git 提交。
 - 用 `POST /api/tasks` 排入 `spec.kind=read_only_probe` 的任务，再执行 `pilot-probe --task <任务 ID> --worktree <Orca 镜像检出 ID>`。工位返回跟踪文件数，内核核对 Git 后持久化回执。两个 Orca 镜像均在 WSL2 的 `/opt/kernel-pilots`，由 root 持有。
 

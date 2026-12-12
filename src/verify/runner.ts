@@ -14,6 +14,7 @@ import { isInside, VerificationGit, type TreeEntry } from './git.js';
 import { checkProtectedFiles, isTestPath, sensitivePaths } from './protected-tests.js';
 import { checkSourceTestRefs, isSourcePath } from './tamper.js';
 import { passedCommand, prepareVitestReporter, readVitestBaseline, vitestReporterArg } from './vitest-baseline.js';
+import { prepareNodeReporter } from './node-baseline.js';
 
 const checks: readonly VerificationCheckId[] = [
   'new_commit', 'sensitive_paths', 'protected_files', 'source_test_refs', 'clean_commands', 'cross_model_review',
@@ -52,15 +53,23 @@ async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.
   const args = [...(check.args ?? [])];
   const timeout = check.timeoutMs ?? 120_000;
   const base = { file: check.file, args, cwd, exitCode: null, timedOut: false, stdoutTail: '', stderrTail: '' };
+  let temporary: string | undefined;
   try {
     if (isAbsolute(cwd) || !isInside(tree, resolve(tree, cwd))) throw new Error('Acceptance command cwd is outside the clean checkout');
     const directory = await realpath(resolve(tree, cwd));
     if (!isInside(tree, directory)) throw new Error('Acceptance command cwd resolves outside the clean checkout');
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2_147_483_647) throw new Error('Invalid acceptance command timeout');
     const vitest = check.knownVitestFailures === undefined ? undefined : await prepareVitestReporter(env.HOME!, tree, sequence);
+    const node = check.nodeTestBaseline && await prepareNodeReporter(env.HOME!, tree, sequence, check.nodeTestBaseline);
+    const childEnv = { ...env };
+    if (node) childEnv.NODE_OPTIONS = node.nodeOptions;
+    if (vitest && check.vitestTmpfs) {
+      temporary = await mkdtemp('/dev/shm/agent-kernel-vitest-');
+      childEnv.TMPDIR = childEnv.TMP = childEnv.TEMP = temporary;
+    }
     const argv = vitest ? args.map((arg) => arg === vitestReporterArg ? `--reporter=${vitest.reporter}` : arg) : args;
     const result = await new Promise<CommandEvidence>((complete) => {
-      execFile(check.file, argv, { cwd: directory, env, windowsHide: true, timeout, maxBuffer: 16 * 1024 * 1024 },
+      execFile(check.file, argv, { cwd: directory, env: childEnv, windowsHide: true, timeout, maxBuffer: 16 * 1024 * 1024 },
         (error, stdout, stderr) => complete({
           ...base, exitCode: error ? typeof error.code === 'number' ? error.code : null : 0,
           timedOut: error?.killed === true, stdoutTail: tail(stdout), stderrTail: tail(stderr),
@@ -69,9 +78,12 @@ async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.
         }));
     });
     if (vitest) result.testRun = await readVitestBaseline(vitest.report, result.exitCode, check.knownVitestFailures!);
+    if (node) result.testRun = await node.read(result.exitCode);
     return result;
   } catch (error) {
     return { ...base, error: errorMessage(error) };
+  } finally {
+    if (temporary) await rm(temporary, { recursive: true, force: true, maxRetries: 3 });
   }
 }
 

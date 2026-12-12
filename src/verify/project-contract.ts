@@ -14,17 +14,20 @@ export function shrinkProjectBaseline(
   const removed: { command: number; file: string; title: string }[] = [];
   const commands = contract.commands.map((command, index) => {
     const run = evidence[index]?.testRun;
-    if (!command.knownVitestFailures || !run?.passed) return command;
+    const known = command.knownVitestFailures ?? command.nodeTestBaseline?.failures;
+    if (!known || !run?.passed) return command;
     const observed = new Set(run.failures.map(testKey));
-    if (run.failures.some((failure) => !command.knownVitestFailures!.some((test) => testKey(failure) === testKey(test)))) {
+    if (run.failures.some((failure) => !known.some((test) => testKey(failure) === testKey(test)))) {
       throw new Error('The acceptance report contains a failure outside the current baseline');
     }
-    const knownVitestFailures = command.knownVitestFailures.filter((failure) => {
+    const failures = known.filter((failure) => {
       if (observed.has(testKey(failure))) return true;
       removed.push({ command: index, ...failure });
       return false;
     });
-    return { ...command, knownVitestFailures };
+    return command.nodeTestBaseline
+      ? { ...command, nodeTestBaseline: { ...command.nodeTestBaseline, failures } }
+      : { ...command, knownVitestFailures: failures };
   });
   if (!removed.length) return;
   ledger.db.prepare('UPDATE projects SET contract_json=?, updated_at=? WHERE id=?')

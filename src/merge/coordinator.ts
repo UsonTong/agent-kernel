@@ -136,7 +136,7 @@ export class MergeCoordinator {
         try {
           const accepted = candidate;
           const complete = () => this.state.transitionTask(options.taskId, 'done', { ...credentials, nowMs });
-          if (branch === project.defaultBranch && contract.commands.some((command) => command.knownVitestFailures !== undefined)) {
+          if (branch === project.defaultBranch && contract.commands.some((command) => command.knownVitestFailures || command.nodeTestBaseline)) {
             completed = writeTransaction(this.ledger.db, () => {
               const registered = projectContract(this.ledger, project.id);
               if (registered) shrinkProjectBaseline(this.ledger, project.id, accepted.head, registered, accepted.verification.evidence.commands);

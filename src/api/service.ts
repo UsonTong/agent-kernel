@@ -5,7 +5,7 @@ import { writeTransaction } from '../ledger/transaction.js';
 import { Scheduler, TaskNotDeferrableError } from '../scheduler/scheduler.js';
 import { InvalidStateTransitionError, LeaseExpiredError, StaleFencingTokenError, TaskNotFoundError } from '../state/errors.js';
 import { TASK_STATUSES } from '../state/status.js';
-import type { AcceptanceContract } from '../verify/contract.js';
+import type { AcceptanceContract, TestIdentity } from '../verify/contract.js';
 import { isRepoPath } from '../verify/git.js';
 import { testKey, vitestReporterArg } from '../verify/vitest-baseline.js';
 
@@ -48,6 +48,19 @@ const projectFields = 'id,name,repo_path AS repoPath,default_branch AS defaultBr
 const taskFields = 'id,project_id AS projectId,title,spec_json AS spec,status,priority,queue_order AS queueOrder,defer_count AS deferCount,rework_count AS reworkCount,max_rework AS maxRework,verdict,verdict_evidence_json AS verdictEvidence,created_at AS createdAt,updated_at AS updatedAt';
 const cardFields = 'id,project_id AS projectId,task_id AS taskId,kind,title,context_md AS contextMd,question,options_json AS options,recommended_option AS recommendedOption,status,answer_text AS answerText,answered_at AS answeredAt,created_at AS createdAt';
 
+function knownFailures(input: unknown): TestIdentity[] {
+  if (!Array.isArray(input) || input.length > 100) throw new ApiError(400, 'Invalid failure list');
+  const failures = input.map((failure) => {
+    const entry = object(failure);
+    const file = stringField(entry, 'file');
+    const title = stringField(entry, 'title');
+    if (!isRepoPath(file) || title !== title.trim()) throw new ApiError(400, 'Invalid known failure identity');
+    return { file, title };
+  });
+  if (new Set(failures.map(testKey)).size !== failures.length) throw new ApiError(400, 'Duplicate known failure identity');
+  return failures;
+}
+
 export function acceptanceContract(input: unknown): AcceptanceContract {
   const data = object(input);
   if (!Array.isArray(data.commands) || !data.commands.length || data.commands.length > 30) throw new ApiError(400, 'Invalid acceptance commands');
@@ -60,22 +73,22 @@ export function acceptanceContract(input: unknown): AcceptanceContract {
     }
     if (typeof cwd !== 'string' || (cwd !== '.' && !isRepoPath(cwd))) throw new ApiError(400, 'Invalid acceptance command cwd');
     if (typeof continueAfterFailure !== 'boolean') throw new ApiError(400, 'Invalid continueAfterFailure');
-    const inputFailures = command.knownVitestFailures;
-    let knownVitestFailures;
-    if (inputFailures !== undefined) {
-      if (!Array.isArray(inputFailures) || inputFailures.length > 100
-        || args.filter((arg) => arg === vitestReporterArg).length !== 1) throw new ApiError(400, 'Invalid Vitest baseline');
-      knownVitestFailures = inputFailures.map((failure) => {
-        const entry = object(failure);
-        const file = stringField(entry, 'file');
-        const title = stringField(entry, 'title');
-        if (!isRepoPath(file) || title !== title.trim()) throw new ApiError(400, 'Invalid known failure identity');
-        return { file, title };
-      });
-      if (new Set(knownVitestFailures.map(testKey)).size !== knownVitestFailures.length) throw new ApiError(400, 'Duplicate known failure identity');
+    const base = { file, args: args as string[], cwd, timeoutMs: integer(timeoutMs, 'timeoutMs', 1, 2_147_483_647), continueAfterFailure };
+    const reporters = args.filter((arg) => arg === vitestReporterArg).length;
+    if (command.vitestTmpfs !== undefined && (typeof command.vitestTmpfs !== 'boolean' || !reporters)) {
+      throw new ApiError(400, 'Invalid Vitest temporary directory setting');
     }
-    return { file, args: args as string[], cwd, timeoutMs: integer(timeoutMs, 'timeoutMs', 1, 2_147_483_647), continueAfterFailure,
-      ...(knownVitestFailures === undefined ? {} : { knownVitestFailures }) };
+    if (command.knownVitestFailures !== undefined) {
+      if (reporters !== 1 || command.nodeTestBaseline !== undefined) throw new ApiError(400, 'Invalid Vitest baseline');
+      return { ...base, knownVitestFailures: knownFailures(command.knownVitestFailures),
+        ...(command.vitestTmpfs ? { vitestTmpfs: true } : {}) };
+    }
+    if (reporters) throw new ApiError(400, 'Missing Vitest baseline');
+    if (command.nodeTestBaseline === undefined) return base;
+    const node = object(command.nodeTestBaseline);
+    const directory = stringField(node, 'directory');
+    if (!isRepoPath(directory)) throw new ApiError(400, 'Invalid Node test directory');
+    return { ...base, nodeTestBaseline: { directory, failures: knownFailures(node.failures) } };
   });
   const { protectedPaths = [], allowNewTestsWithSourceChanges = false } = data;
   if (!Array.isArray(protectedPaths) || protectedPaths.some((path) => typeof path !== 'string' || !isRepoPath(path))
@@ -147,7 +160,7 @@ export class KernelApiService {
       if (!previous) throw new ApiError(404, 'Project not found');
       const old = typeof previous.contract_json === 'string' ? JSON.parse(previous.contract_json) as AcceptanceContract : undefined;
       const hasKnownFailurePolicy = (value: AcceptanceContract | undefined) =>
-        value?.commands.some((command) => command.knownVitestFailures !== undefined);
+        value?.commands.some((command) => command.knownVitestFailures !== undefined || command.nodeTestBaseline !== undefined);
       if (hasKnownFailurePolicy(old) || hasKnownFailurePolicy(contract)) {
         throw new ApiError(409, 'Project contract revisions with a test baseline require a separate approval');
       }

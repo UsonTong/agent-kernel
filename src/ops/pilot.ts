@@ -1,4 +1,5 @@
 import { realpathSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 import { withKernelGit } from '../handoff/git.js';
 import type { JsonValue } from '../ledger/events.js';
 import type { Ledger } from '../ledger/ledger.js';
@@ -8,8 +9,37 @@ import { OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError } from '../orca/ru
 import { Scheduler } from '../scheduler/scheduler.js';
 import { TaskStateMachine, type ExecutionInput } from '../state/state-machine.js';
 import type { AcceptanceContract, CommandEvidence } from '../verify/contract.js';
-import { shrinkProjectBaseline } from '../verify/project-contract.js';
-import { passedCommand, testKey } from '../verify/vitest-baseline.js';
+import { projectContract, shrinkProjectBaseline } from '../verify/project-contract.js';
+import { passedCommand, testKey, vitestReporterArg } from '../verify/vitest-baseline.js';
+
+/** Local operator only. An initialized suite, including an empty retired list, is immutable here. */
+export function initializePilotSuites(ledger: Ledger, projectId: string, requested: AcceptanceContract, approval: string) {
+  if (!approval.trim() || approval.length > 500) throw new Error('A baseline approval reference is required');
+  return writeTransaction(ledger.db, () => {
+    const previous = projectContract(ledger, projectId);
+    if (!previous || !ledger.db.prepare('SELECT 1 FROM projects WHERE id=? AND pilot_since IS NOT NULL').get(projectId)) {
+      throw new Error('Registered pilot contract required');
+    }
+    const added: { index: number; runner: string; failures: { file: string; title: string }[] }[] = [];
+    const original = requested.commands.map((command, index) => {
+      const old = previous.commands[index];
+      if (!old || old.knownVitestFailures || old.nodeTestBaseline) return command;
+      const { knownVitestFailures, nodeTestBaseline, vitestTmpfs: _tmpfs, ...rest } = command;
+      const failures = knownVitestFailures ?? nodeTestBaseline?.failures;
+      if (!failures) return command;
+      added.push({ index, runner: nodeTestBaseline ? 'node' : 'vitest', failures: [...failures] });
+      return { ...rest, args: rest.args?.filter((arg) => arg !== vitestReporterArg) };
+    });
+    if (!isDeepStrictEqual(previous, { ...requested, commands: original })) {
+      throw new Error('Cannot revise existing baselines or acceptance commands');
+    }
+    if (!added.length) throw new Error('No unconfigured test suites to initialize');
+    ledger.db.prepare('UPDATE projects SET contract_json=?,updated_at=? WHERE id=?')
+      .run(JSON.stringify(requested), Date.now(), projectId);
+    return ledger.appendEvent({ entityType: 'project', entityId: projectId, eventType: 'project.test_baseline_initialized',
+      payload: { approval, added } });
+  });
+}
 
 export async function recordPilotBaseline(ledger: Ledger, projectId: string, input: JsonValue) {
   const select = ledger.db.prepare('SELECT contract_json, pilot_since, repo_path, default_branch FROM projects WHERE id=?');
@@ -33,16 +63,18 @@ export async function recordPilotBaseline(ledger: Ledger, projectId: string, inp
       const expected = contract.commands[index];
       if (!expected || file !== expected.file || JSON.stringify(args) !== JSON.stringify(expected.args ?? []) || cwd !== (expected.cwd ?? '.')
         || (exitCode !== null && !Number.isSafeInteger(exitCode))) throw new Error('Baseline command does not match the registered contract');
-      if (expected.knownVitestFailures === undefined) {
+      const known = expected.knownVitestFailures ?? expected.nodeTestBaseline?.failures;
+      if (known === undefined) {
         if (testRun !== undefined) throw new Error('The registered command does not permit known failures');
         return { file, args, cwd, exitCode };
       }
-      const allowed = new Set(expected.knownVitestFailures.map(testKey));
+      const allowed = new Set(known.map(testKey));
       const validReport = testRun && Number.isSafeInteger(testRun.executed) && testRun.executed > 0 && Array.isArray(testRun.failures)
-        && testRun.executed >= testRun.failures.length && testRun.failures.every((test) => allowed.has(testKey(test)))
+        && testRun.executed >= known.length && new Set(testRun.failures.map(testKey)).size === testRun.failures.length
+        && testRun.failures.every((test) => allowed.has(testKey(test)))
         && exitCode === (testRun.failures.length ? 1 : 0);
       return { file, args, cwd, exitCode, testRun: { failures: testRun?.failures ?? [], executed: testRun?.executed ?? 0,
-        passed: Boolean(validReport && testRun.passed), ...(testRun?.reason ? { reason: testRun.reason } : {}) } };
+        passed: Boolean(validReport && testRun.passed === true), ...(testRun?.reason ? { reason: testRun.reason } : {}) } };
     });
     const ok = commands.length === contract.commands.length && commands.every(passedCommand);
     shrinkProjectBaseline(ledger, projectId, report.commit, contract, commands);

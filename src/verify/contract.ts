@@ -4,11 +4,13 @@
 import type { Verdict } from '../state/state-machine.js';
 
 export interface VerificationCommand {
+  vitestTmpfs?: boolean;
   file: string;
   args?: readonly string[];
   cwd?: string;
   timeoutMs?: number;
   knownVitestFailures?: readonly TestIdentity[];
+  nodeTestBaseline?: { directory: string; failures: readonly TestIdentity[] };
   continueAfterFailure?: boolean;
 }
 
