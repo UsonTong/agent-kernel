@@ -69,11 +69,11 @@ export { generateWeeklyReport } from './ops/weekly-report.js';
 export type {
   BlockedCompletion, ProviderUsageSummary, WeeklyReport, WeeklyReportSummary, WeeklyReportWindow,
 } from './ops/weekly-report.js';
-export { Autopilot, verdictReasons } from './autopilot/autopilot.js';
+export { Autopilot, selectReviewerCandidates, verdictReasons } from './autopilot/autopilot.js';
 export type { AutopilotOptions, AutopilotOrca, AutopilotPassReport } from './autopilot/autopilot.js';
 export { buildReworkMessage, buildWorkerBrief, COMMIT_MARKER } from './autopilot/brief.js';
 export type { WorkerBriefInput } from './autopilot/brief.js';
-export { DEFAULT_AUTOPILOT_PROJECTS, DEFAULT_ROUTES, readAutopilotConfig } from './autopilot/config.js';
+export { DEFAULT_AUTOPILOT_PROJECTS, DEFAULT_REVIEWER_EXCLUDE, DEFAULT_ROUTES, readAutopilotConfig } from './autopilot/config.js';
 export type { AutopilotConfig } from './autopilot/config.js';
 export { createOrcaReviewer, parseReviewReply, REVIEW_MARKER, reviewBrief, waitForDispatchSettlement } from './autopilot/reviewer.js';
 export type { ReviewContext, ReviewOrca } from './autopilot/reviewer.js';

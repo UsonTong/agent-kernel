@@ -8,7 +8,7 @@ import { KernelApiService } from '../src/api/service.js';
 import { readProjectOrigins, syncProjectBaseline } from '../src/autopilot/origin.js';
 import {
   Autopilot, chooseRoute, clearProviderCooldown, createKernelApiServer, OrcaWorkerBlockedError, ProviderBudget, providerCooldownUntil, parseReviewReply, waitForDispatchSettlement, DEFAULT_AUTOPILOT_PROJECTS, Ledger, parseTaskSpec, readAutopilotConfig, recordProviderCooldown,
-  REVIEW_MARKER, type AutopilotOptions, type JsonValue, type AutopilotOrca, type OrcaWorkerEvent, type OrcaWorkerHandle, type WorkerStartRequest,
+  REVIEW_MARKER, selectReviewerCandidates, type AutopilotOptions, type JsonValue, type AutopilotOrca, type OrcaWorkerEvent, type OrcaWorkerHandle, type WorkerStartRequest,
 } from '../src/index.js';
 
 const baseSource = 'export function greet(name) {\n  return `hello ${name}`;\n}\n';
@@ -645,7 +645,7 @@ test('escalates a delivery no other provider can review instead of spending rewo
 });
 
 test('falls through to the next reviewer when one is stuck at an interactive prompt', async (t) => {
-  const f = fixture(t, { reviewerProviders: ['claude', 'grok'] });
+  const f = fixture(t, { reviewerProviders: ['claude', 'antigravity'] });
   f.orca.blockedAgents.add('claude');
   f.enqueue('fallback-review');
   const autopilot = f.make();
@@ -655,10 +655,10 @@ test('falls through to the next reviewer when one is stuck at an interactive pro
   await pass(autopilot);
   assert.deepEqual(f.status('fallback-review'), { status: 'done', reworkCount: 0, verdict: 'verified' });
   const reviews = f.orca.starts.filter((start) => start.taskId.includes('#review#')).map((start) => start.agent);
-  assert.deepEqual(reviews, ['claude', 'grok']);
+  assert.deepEqual(reviews, ['claude', 'antigravity']);
   assert.ok(f.orca.stopped.includes('ctx_2'));
   const completed = f.ledger.queryEvents({ taskId: 'fallback-review' }).find((event) => event.eventType === 'task.completed')!.payload as Record<string, unknown>;
-  assert.equal(completed.reviewer, 'grok');
+  assert.equal(completed.reviewer, 'antigravity');
   const tripped = f.ledger.queryEvents().find((event) => event.eventType === 'circuit.tripped')!;
   assert.equal(tripped.entityId, 'claude');
   assert.equal((tripped.payload as { role: string }).role, 'reviewer');
@@ -666,7 +666,7 @@ test('falls through to the next reviewer when one is stuck at an interactive pro
 });
 
 test('treats a reviewer start escalated as stuck at a startup menu like a blocked start', async (t) => {
-  const f = fixture(t, { reviewerProviders: ['claude', 'grok'] });
+  const f = fixture(t, { reviewerProviders: ['claude', 'antigravity'] });
   f.orca.startupMenuAgents.add('claude');
   f.enqueue('menu');
   const autopilot = f.make();
@@ -676,9 +676,55 @@ test('treats a reviewer start escalated as stuck at a startup menu like a blocke
   await pass(autopilot);
   assert.deepEqual(f.status('menu'), { status: 'done', reworkCount: 0, verdict: 'verified' });
   const completed = f.ledger.queryEvents({ taskId: 'menu' }).find((event) => event.eventType === 'task.completed')!.payload as Record<string, unknown>;
-  assert.equal(completed.reviewer, 'grok');
+  assert.equal(completed.reviewer, 'antigravity');
   assert.ok(f.orca.stopped.includes('ctx_2'));
   assert.notEqual(providerCooldownUntil(f.ledger, 'claude'), null);
+});
+
+const COUNCIL = [{ provider: 'claude', model: 'chair-model', effort: 'high' }, { provider: 'codex', model: 'coder-model' },
+  { provider: 'grok', model: 'redteam-model' }];
+
+test('selects reviewers from the council without excluded providers, then the env backup, one per provider', () => {
+  const all = () => true;
+  const pick = (author: string, available: (provider: string) => boolean, exclude: readonly string[] = ['grok'],
+    fallback: readonly string[] = ['claude', 'antigravity', 'codex']) =>
+    selectReviewerCandidates({ council: COUNCIL, fallback, exclude, author, available });
+  // The council's grok is never chosen; council entries keep their model and the backup adds antigravity once.
+  assert.deepEqual(pick('codex', all), [{ provider: 'claude', model: 'chair-model', effort: 'high' }, { provider: 'antigravity' }]);
+  assert.deepEqual(pick('antigravity', all), [COUNCIL[0], COUNCIL[1]]);
+  // Author claude with codex and grok cooling: the backup's antigravity reviews.
+  assert.deepEqual(pick('claude', (provider) => provider !== 'codex' && provider !== 'grok'), [{ provider: 'antigravity' }]);
+  // Every council candidate is unavailable: fall back to the env list, deduplicated by provider name (agy = antigravity).
+  assert.deepEqual(pick('claude', (provider) => provider === 'agy' || provider === 'antigravity', ['grok'], ['codex', 'agy', 'antigravity']),
+    [{ provider: 'agy' }]);
+  assert.deepEqual(pick('claude', () => false), []);
+  // Exclusion matches provider names case-insensitively.
+  assert.deepEqual(pick('claude', all, ['GROK', 'antigravity']), [COUNCIL[1]]);
+  // An empty exclusion list keeps the old order: council first (grok included), legacy list alone without model settings.
+  assert.deepEqual(pick('claude', (provider) => provider !== 'codex', []), [COUNCIL[2], { provider: 'antigravity' }]);
+  assert.deepEqual(selectReviewerCandidates({ council: [], fallback: ['claude', 'grok', 'codex'], exclude: [], author: 'codex', available: all }),
+    [{ provider: 'claude' }, { provider: 'grok' }]);
+});
+
+test('reviews a claude delivery with antigravity when the council codex is cooling and grok is excluded', async (t) => {
+  const f = fixture(t, { reviewerProviders: ['claude', 'antigravity', 'codex'] });
+  const modelSettingsPath = join(f.root, 'model-config.json');
+  writeFileSync(modelSettingsPath, JSON.stringify({ version: 1, roles: {
+    backend: { agent: 'claude', model: 'author-model' }, frontend: { agent: 'claude', model: 'author-model' },
+    council: COUNCIL.map(({ provider, model, effort }, index) => ({ id: `seat-${index}`, agent: provider, model, ...(effort ? { effort } : {}) })),
+  } }));
+  const autopilot = f.make(f.orca, { modelSettingsPath });
+  f.enqueue('no-grok-review');
+  await pass(autopilot);
+  assert.equal(f.orca.authorStarts()[0]!.agent, 'claude');
+  recordProviderCooldown(f.ledger, 'codex', Date.now() + 3_600_000);
+  f.orca.commit('ctx_1', { 'src/app.mjs': fixedSource });
+  f.orca.post('ctx_1', 'worker_done', 'done');
+  await pass(autopilot);
+  const reviews = f.orca.starts.filter((start) => start.taskId.includes('#review#'));
+  assert.deepEqual(reviews.map((start) => start.agent), ['antigravity']);
+  assert.equal(reviews[0]!.model, undefined);
+  assert.deepEqual(f.status('no-grok-review'), { status: 'done', reworkCount: 0, verdict: 'verified' });
 });
 
 test('sends a worker that gives up on its own unanswered question to the owner and supersedes stale questions', async (t) => {
@@ -908,4 +954,7 @@ test('reads the autopilot switch with proj-e2e-sandbox as the default', () => {
   assert.equal(config.defaultRoutes.frontend?.provider, 'claude');
   assert.throws(() => readAutopilotConfig({ KERNEL_AUTOPILOT_INTERVAL_MS: '5' }));
   assert.throws(() => readAutopilotConfig({ KERNEL_AUTOPILOT_DEFAULT_ROUTES: '{"ops":{"provider":"x"}}' }));
+  assert.deepEqual(readAutopilotConfig({}).reviewerExclude, ['grok']);
+  assert.deepEqual(readAutopilotConfig({ KERNEL_AUTOPILOT_REVIEWER_EXCLUDE: '' }).reviewerExclude, []);
+  assert.deepEqual(readAutopilotConfig({ KERNEL_AUTOPILOT_REVIEWER_EXCLUDE: 'grok, codex' }).reviewerExclude, ['grok', 'codex']);
 });

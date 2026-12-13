@@ -45,7 +45,7 @@ worker 收到的说明由 title、spec 和项目契约拼成，包含目标、�
 
 ### 路由规则
 
-生产内核设置了 `KERNEL_MODEL_SETTINGS_PATH` 时，每次派活和审查都读取插件「模型设置」的最新副本。后端、测试和研究使用 `roles.backend`，前端使用 `roles.frontend`。按项目 ID 查找 `projectOverrides`，覆盖相应角色。任务 spec 的显式字段优先。显式选择配置之外的 agent 时需同时指定 model。跨模型审查按 `roles.council`（或项目覆写的 council）顺序选用与作者不同且可用的 agent 和 model/effort。模型配置缺失或无效时暂停对应派活，并记录 `autopilot.dispatch_blocked`。
+生产内核设置了 `KERNEL_MODEL_SETTINGS_PATH` 时，每次派活和审查都读取插件「模型设置」的最新副本。后端、测试和研究使用 `roles.backend`，前端使用 `roles.frontend`。按项目 ID 查找 `projectOverrides`，覆盖相应角色。任务 spec 的显式字段优先。显式选择配置之外的 agent 时需同时指定 model。跨模型审查的候选为 `roles.council`（或项目覆写的 council）去掉 `KERNEL_AUTOPILOT_REVIEWER_EXCLUDE` 里的 provider，后面接上 `KERNEL_AUTOPILOT_REVIEWERS` 作为后备，按 provider 去重（council 条目保留其 model/effort）；再按顺序选第一个与作者不同且可用的。默认排除 grok：council 里的 grok 只用于模型议会，不做代码审查。模型配置缺失或无效时暂停对应派活，并记录 `autopilot.dispatch_blocked`。
 
 以下路由规则适用于未接入模型设置的本地实例。
 
@@ -60,7 +60,7 @@ worker 收到的说明由 title、spec 和项目契约拼成，包含目标、�
 
 ### 验收关与结案
 
-worker_done 后在任务分支的最新提交上跑 `verifyCommit` 全套：有新提交、敏感路径（`.claude/`、`.vscode/`、`.mcp.json`，含历史提交）、受保护文件 SHA-256 指纹、源码与测试不得同改、源码里不得特判测试、在干净导出上重跑契约验收命令（已知失败只能在基线内）、另一家模型只读审查。审查员按 `KERNEL_AUTOPILOT_REVIEWERS`（默认 `claude,codex`）选第一个与作者不同且不在冷却中的 provider，经 Orca 在同一个任务工作区里起一个只读 worker，正文首行必须是 `REVIEW_DECISION=APPROVE` 或 `REVIEW_DECISION=REJECT`；审查期间任务分支被改动则判未验证。结论（verified / falsified / unverified）和证据写进 `tasks.verdict_evidence_json` 和 `task.verdict_recorded`。
+worker_done 后在任务分支的最新提交上跑 `verifyCommit` 全套：有新提交、敏感路径（`.claude/`、`.vscode/`、`.mcp.json`，含历史提交）、受保护文件 SHA-256 指纹、源码与测试不得同改、源码里不得特判测试、在干净导出上重跑契约验收命令（已知失败只能在基线内）、另一家模型只读审查。审查员按 `KERNEL_AUTOPILOT_REVIEWERS`（默认 `claude,codex`；接入模型设置时排在 council 之后作后备）选第一个与作者不同、不在排除名单（`KERNEL_AUTOPILOT_REVIEWER_EXCLUDE`，默认 `grok`）且不在冷却中的 provider，经 Orca 在同一个任务工作区里起一个只读 worker，正文首行必须是 `REVIEW_DECISION=APPROVE` 或 `REVIEW_DECISION=REJECT`；审查期间任务分支被改动则判未验证。结论（verified / falsified / unverified）和证据写进 `tasks.verdict_evidence_json` 和 `task.verdict_recorded`。
 
 - 通过 → 已接入原仓库的项目先交付验证通过的提交，再转 done 并写 `task.completed`。事件保留任务分支、提交、基线、审查和检查信息，并在 `delivery` 里提供原仓库 `repoPath`、交付分支 `branch` 和完整 `commit`。交付失败进 needs_decision，并写 `task.delivery_failed`、开 `delivery_failed` 卡。主人可重试同一提交的交付，或结案为失败。
 - 不通过且未到 `maxRework` → 有写代码名额时，把具体原因（失败检查、路径、命令输出尾部、审查意见）发回**同一个** worker（`orchestration send --to dispatch:<id> --type handoff`），任务回到 running，`rework_count+1`，写 `task.rework_requested`。名额已满时，释放原 worker，计一次返工并排入 rework_queued，由新 worker 继续原任务分支。
@@ -76,7 +76,8 @@ worker_done 后在任务分支的最新提交上跑 `verifyCommit` 全套：有�
 | `KERNEL_AUTOPILOT_INTERVAL_MS` | `20000` | 循环间隔。 |
 | `KERNEL_AUTOPILOT_LEASE_MS` | `900000` | 自动派活任务的租约。 |
 | `KERNEL_AUTOPILOT_REVIEW_TIMEOUT_MS` | `1200000` | 等审查员回复的上限，超时判未验证。 |
-| `KERNEL_AUTOPILOT_REVIEWERS` | `claude,codex` | 审查员候选顺序。 |
+| `KERNEL_AUTOPILOT_REVIEWERS` | `claude,codex` | 审查员候选顺序；接入模型设置时接在 council 之后作后备。 |
+| `KERNEL_AUTOPILOT_REVIEWER_EXCLUDE` | `grok` | 永不担任审查员的 provider，逗号分隔，同时作用于 council 和后备列表；设为空值则不排除。 |
 | `KERNEL_AUTOPILOT_FALLBACK_PROVIDERS` | `codex,claude` | 换家顺序。 |
 | `KERNEL_AUTOPILOT_DEFAULT_ROUTES` | 见上 | 项目没有路由时的默认路由。 |
 | `KERNEL_AUTOPILOT_MAX_PER_PROVIDER` | `2` | 每家同时运行的写代码 worker 上限（1 或 2）。 |

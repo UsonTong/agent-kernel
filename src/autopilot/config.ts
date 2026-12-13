@@ -3,6 +3,8 @@ import { TASK_KINDS } from './spec.js';
 import type { Route } from '../routing/router.js';
 
 export const DEFAULT_AUTOPILOT_PROJECTS = ['proj-e2e-sandbox'] as const;
+/** Providers never used as code reviewers unless KERNEL_AUTOPILOT_REVIEWER_EXCLUDE overrides the list. */
+export const DEFAULT_REVIEWER_EXCLUDE = ['grok'] as const;
 
 export interface AutopilotConfig {
   projectIds: string[];
@@ -10,6 +12,7 @@ export interface AutopilotConfig {
   leaseDurationMs: number;
   reviewTimeoutMs: number;
   reviewerProviders: string[];
+  reviewerExclude: string[];
   fallbackProviders: string[];
   defaultRoutes: Partial<Record<TaskKind, Route>>;
   maxPerProvider: number;
@@ -59,6 +62,7 @@ export function readAutopilotConfig(env: NodeJS.ProcessEnv): AutopilotConfig {
     leaseDurationMs: milliseconds(env, 'KERNEL_AUTOPILOT_LEASE_MS', 15 * 60_000, 60_000, 24 * 3_600_000),
     reviewTimeoutMs: milliseconds(env, 'KERNEL_AUTOPILOT_REVIEW_TIMEOUT_MS', 20 * 60_000, 60_000, 3 * 3_600_000),
     reviewerProviders: csv(env.KERNEL_AUTOPILOT_REVIEWERS ?? 'claude,codex'),
+    reviewerExclude: csv(env.KERNEL_AUTOPILOT_REVIEWER_EXCLUDE ?? DEFAULT_REVIEWER_EXCLUDE.join(',')),
     fallbackProviders: csv(env.KERNEL_AUTOPILOT_FALLBACK_PROVIDERS ?? 'codex,claude'),
     defaultRoutes, maxPerProvider,
     mailboxWorktree: env.KERNEL_ORCA_MAILBOX_WORKTREE?.trim() || undefined,

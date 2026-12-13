@@ -20,6 +20,7 @@ import { passedCommand } from '../verify/vitest-baseline.js';
 import { buildReworkMessage, buildWorkerBrief } from './brief.js';
 import { projectModels, readModelSettings } from './model-settings.js';
 import { BranchDeliveryError, deliverVerifiedBranch, syncProjectBaseline, type ProjectOrigin } from './origin.js';
+import { DEFAULT_REVIEWER_EXCLUDE } from './config.js';
 import { createOrcaReviewer, type ReviewContext } from './reviewer.js';
 import { parseTaskSpec, type TaskSpec } from './spec.js';
 
@@ -49,8 +50,13 @@ export interface AutopilotOptions {
   router?: Omit<RouterOptions, 'availability'>;
   /** Optional daily and weekly provider budgets; cooldowns always apply. */
   budgets?: BudgetOptions;
-  /** Reviewer providers in preference order; the first one that differs from the author and is available is used. */
+  /**
+   * Reviewer providers in preference order. With model settings they back up the council; without, they are the whole list.
+   * The first one that differs from the author and is available is used.
+   */
   reviewerProviders?: readonly string[];
+  /** Providers never used as reviewers, even when the council or reviewerProviders list them. Defaults to grok. */
+  reviewerExclude?: readonly string[];
   /** Test seam: builds the cross-model reviewer for one verification. */
   reviewerFactory?: (context: ReviewContext) => CrossModelReviewer;
   reviewTimeoutMs?: number;
@@ -103,6 +109,24 @@ function providerName(provider: string): string {
   if (name === 'claude-code') return 'claude';
   if (name === 'codex-app') return 'codex';
   return name;
+}
+
+/**
+ * Reviewer order: the model-settings council, then the configured reviewer providers as a backup, one entry per provider
+ * (a council entry keeps its model and effort). Excluded providers, the author and unavailable providers are dropped.
+ */
+export function selectReviewerCandidates(input: { council: readonly Route[]; fallback: readonly string[]; exclude: readonly string[];
+  author: string; available: (provider: string) => boolean }): Route[] {
+  const excluded = new Set(input.exclude.map(providerName));
+  const seen = new Set<string>([providerName(input.author)]);
+  const candidates: Route[] = [];
+  for (const route of [...input.council, ...input.fallback.map((provider): Route => ({ provider }))]) {
+    const name = providerName(route.provider);
+    if (excluded.has(name) || seen.has(name)) continue;
+    seen.add(name);
+    if (input.available(route.provider)) candidates.push(route);
+  }
+  return candidates;
 }
 
 /** Reasons a verdict did not pass, phrased for the worker. */
@@ -760,11 +784,11 @@ export class Autopilot {
   }
 
   private reviewerCandidates(task: TaskRow, author: string): Route[] {
-    const authorName = providerName(author);
-    const legacy = (this.options.reviewerProviders ?? ['claude', 'codex']).map((provider) => ({ provider }));
-    const candidates = this.options.modelSettingsPath
-      ? projectModels(readModelSettings(this.options.modelSettingsPath), task.projectId).council : legacy;
-    return candidates.filter(({ provider }) => providerName(provider) !== authorName && this.availability(provider).allowed);
+    const council = this.options.modelSettingsPath
+      ? projectModels(readModelSettings(this.options.modelSettingsPath), task.projectId).council : [];
+    return selectReviewerCandidates({ council, fallback: this.options.reviewerProviders ?? ['claude', 'codex'],
+      exclude: this.options.reviewerExclude ?? DEFAULT_REVIEWER_EXCLUDE, author,
+      available: (provider) => this.availability(provider).allowed });
   }
 
   /** Tries reviewer candidates in order; one stuck at an interactive prompt is stopped, cooled down and skipped. */
