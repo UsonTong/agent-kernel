@@ -6,6 +6,7 @@ import { WorktreeBusyError, WorktreeWriterLock } from '../handoff/writer-lock.js
 import { isSquashMerged } from '../merge/squash.js';
 import { TaskStateMachine } from '../state/state-machine.js';
 import type { TaskStatus } from '../state/status.js';
+import { followDispatch } from '../orca/observation.js';
 import type { ObservedWorker, ReconcileOrca } from './orca.js';
 
 export type ReconcileReason = 'periodic' | 'wake_from_sleep' | 'startup';
@@ -37,7 +38,7 @@ export interface ReconcileReport {
 
 type TaskRow = { taskId: string; repoPath: string; defaultBranch: string; status: TaskStatus; verdict: string | null;
   verdictEvidence: string | null; fencingToken: number };
-type ExecutionRow = TaskRow & { executionId: string; dispatchId: string; executionToken: number;
+type ExecutionRow = TaskRow & { executionId: string; dispatchId: string; executionToken: number; runId: string | null;
   worktreePath: string | null; baseCommit: string | null; wipCommit: string | null };
 
 const terminal = new Set<TaskStatus>(['done', 'failed', 'cancelled']);
@@ -127,7 +128,7 @@ export class Reconciler {
     try { inventory = await this.orca.listWorkers(); } catch (error) { reportError('orca_inventory', error); }
     const observations = new Map(inventory.map((worker) => [worker.dispatchId, worker]));
     const known = this.ledger.db.prepare(`
-      SELECT e.id AS executionId,e.dispatch_id AS dispatchId,e.fencing_token AS executionToken,e.worktree_path AS worktreePath,
+      SELECT e.id AS executionId,e.dispatch_id AS dispatchId,e.orca_run_id AS runId,e.fencing_token AS executionToken,e.worktree_path AS worktreePath,
         e.base_commit AS baseCommit,e.wip_commit AS wipCommit,t.id AS taskId,t.verdict,t.verdict_evidence_json AS verdictEvidence,
         t.status,t.fencing_token AS fencingToken,p.repo_path AS repoPath,p.default_branch AS defaultBranch,e.status AS executionStatus,
         json_extract(t.spec_json,'$.kind') AS kind
@@ -146,9 +147,22 @@ export class Reconciler {
       const active = execution.executionStatus === 'starting' || execution.executionStatus === 'running';
       try {
         let worker = observations.get(dispatchId);
-        if (active && (!worker || worker.state === 'unknown')) worker = await this.orca.inspectWorker(dispatchId);
-        if (!worker || worker.dispatchId !== dispatchId) continue;
+        if (active) {
+          const chain = await followDispatch(dispatchId, (id) => this.orca.inspectWorker(id), execution.runId);
+          worker = chain.worker;
+          if (chain.ids.length > 1) {
+            const task = this.state.getTask(taskId);
+            if (task.fencingToken === executionToken && task.leaseOwner) {
+              this.state.followWorker(taskId, executionId, chain.ids, { ownerId: task.leaseOwner,
+                fencingToken: executionToken, nowMs: this.clock() });
+              // Give the mailbox collector a pass before considering an exited successor lost.
+              continue;
+            }
+          }
+        }
+        if (!worker) continue;
         const current = this.state.getTask(taskId);
+        if (current.status === 'verifying' && current.fencingToken === executionToken && execution.runId) continue;
         const probe = execution.kind === 'read_only_probe';
         if (probe && current.fencingToken === executionToken && (current.leaseExpiresAt ?? 0) > now) continue;
         const orphan = terminal.has(current.status) || current.fencingToken > executionToken;

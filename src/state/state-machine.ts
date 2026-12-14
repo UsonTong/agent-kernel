@@ -231,6 +231,54 @@ export class TaskStateMachine {
     });
   }
 
+  dispatchHistory(executionId: string): string[] {
+    return this.ledger.db.prepare(`SELECT json_extract(payload_json,'$.from') AS id FROM events
+      WHERE entity_type='execution' AND entity_id=? AND event_type='execution.handed_on' ORDER BY seq`)
+      .all(executionId).map((row) => String(row.id));
+  }
+
+  followWorker(taskId: string, executionId: string, ids: string[], opts: LeaseWriteOptions): void {
+    writeTransaction(this.ledger.db, () => {
+      const nowMs = timestamp(opts.nowMs);
+      assertLease(this.getTask(taskId), opts, nowMs);
+      const history = new Set(this.dispatchHistory(executionId));
+      for (const [index, to] of ids.entries()) {
+        if (!index) continue;
+        const from = ids[index - 1]!;
+        history.add(from);
+        if (history.has(to) || this.ledger.db.prepare('SELECT 1 FROM executions WHERE dispatch_id=?').get(to)) {
+          throw new ExecutionLeaseConflictError(executionId);
+        }
+        const result = this.ledger.db.prepare(`UPDATE executions SET dispatch_id=?
+          WHERE id=? AND task_id=? AND fencing_token=? AND dispatch_id=? AND status IN ('starting','running')`)
+          .run(to, executionId, taskId, opts.fencingToken, from);
+        if (!result.changes) throw new ExecutionLeaseConflictError(executionId);
+        this.ledger.appendEvent({ entityType: 'execution', entityId: executionId, taskId, ts: nowMs,
+          fencingToken: opts.fencingToken, eventType: 'execution.handed_on', payload: { from, to } });
+      }
+    });
+  }
+
+  /** Compare only successful observations of this live lease. A human wait starts a fresh grace period. */
+  observeWorker(taskId: string, executionId: string, dispatchId: string, fingerprint: string | null, opts: LeaseWriteOptions): number {
+    return writeTransaction(this.ledger.db, () => {
+      const nowMs = timestamp(opts.nowMs);
+      const task = this.getTask(taskId);
+      assertLease(task, opts, nowMs);
+      if (task.status !== 'running' || !this.ledger.db.prepare(`SELECT 1 FROM executions WHERE id=? AND task_id=?
+        AND fencing_token=? AND dispatch_id=? AND status='running'`).get(executionId, taskId, opts.fencingToken, dispatchId)) {
+        throw new ExecutionLeaseConflictError(executionId);
+      }
+      const last = this.ledger.db.prepare(`SELECT ts, json_extract(payload_json,'$.fingerprint') AS fingerprint
+        FROM events WHERE task_id=? AND fencing_token=? AND (event_type='task.rework_requested'
+          OR (event_type='execution.progress' AND entity_id=?)) ORDER BY seq DESC LIMIT 1`).get(taskId, opts.fencingToken, executionId);
+      if (last && last.fingerprint === fingerprint) return fingerprint === null ? 0 : Math.max(0, nowMs - Number(last.ts));
+      this.ledger.appendEvent({ entityType: 'execution', entityId: executionId, taskId, ts: nowMs,
+        fencingToken: opts.fencingToken, eventType: 'execution.progress', payload: { dispatchId, fingerprint } });
+      return 0;
+    });
+  }
+
   /** Kernel-only settlement after the exact dispatch was confirmed missing or exited. */
   reconcileLostExecution(observed: { taskId: string; executionId: string; fencingToken: number; dispatchId: string },
     outcome: 'reconciled_lost' | 'completed', evidence: JsonValue, nowMs: number): boolean {

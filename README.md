@@ -47,16 +47,20 @@ worker 收到的说明由 title、spec 和项目契约拼成，包含目标、�
 
 生产内核设置了 `KERNEL_MODEL_SETTINGS_PATH` 时，每次派活和审查都读取插件「模型设置」的最新副本。后端、测试和研究使用 `roles.backend`，前端使用 `roles.frontend`。按项目 ID 查找 `projectOverrides`，覆盖相应角色。任务 spec 的显式字段优先。显式选择配置之外的 agent 时需同时指定 model。跨模型审查的候选为 `roles.council`（或项目覆写的 council）去掉 `KERNEL_AUTOPILOT_REVIEWER_EXCLUDE` 里的 provider，后面接上 `KERNEL_AUTOPILOT_REVIEWERS` 作为后备，按 provider 去重（council 条目保留其 model/effort）；再按顺序选第一个与作者不同且可用的。默认排除 grok：council 里的 grok 只用于模型议会，不做代码审查。模型配置缺失或无效时暂停对应派活，并记录 `autopilot.dispatch_blocked`。
 
-以下路由规则适用于未接入模型设置的本地实例。
+模型设置和项目路由都是软偏好。只有任务显式给出 `spec.provider` 才固定提供方。初次派活、自动重试和决策卡返工均按当前冷却状态重新选家。换家时写 `routing.provider_switched`，记录 `from`、`to`、`reason` 和跳过的候选。目标在模型设置中有对应角色时使用该角色的模型和推理强度。
+
+未接入模型设置时使用以下基础路由。
 
 1. 基础路由：项目 `routes[kind]`；没有时 `test`/`research`/`frontend` 退到项目 `routes.backend`；项目没有路由时用默认路由 `backend→codex`、`test→codex`、`frontend→claude`、`research→claude`（`KERNEL_AUTOPILOT_DEFAULT_ROUTES` 可改，JSON，如 `{"research":{"provider":"antigravity"}}`）。项目路由可登记 `research` 键。
 2. spec 显式覆写优先：给了 `provider` 时只沿用同一家的 model/effort；只给 `model`/`effort` 时套在基础路由的 provider 上。Orca 要求 `--effort` 必须配 `--model`，没有 model 时不传 effort。
 3. 派活前查额度：provider 处于冷却（账本 `routing.cooldown_set`）就不派。配置了预算（`ProviderBudget`）时同时查日/周预算。被挡时按 `KERNEL_AUTOPILOT_FALLBACK_PROVIDERS`（默认 `codex,claude`）换家，换家时不带原 model/effort，事件记 `fallbackFrom`；spec 显式指定 provider 的任务不换家，等冷却结束。
 4. 失败处理（`failures.ts` 的动作）：
-   - 认证失效（含 `start-blocked`，以及 worker 启动时停在交互界面，例如 CLI 未登录或未完成首次引导）、未知 → `trip_circuit`：停掉并释放停在交互界面的 worker，该 provider 冷却 1 小时，写 `circuit.tripped`，任务转 needs_decision 并开卡，停掉 worker。
+   - 认证失效或未知故障触发 `trip_circuit`，提供方冷却 1 小时，写 `circuit.tripped`。明确的认证拒绝可自动换家。交互式启动阻塞（`start-blocked`）或未知故障仍开卡，选择返工后重新路由。
    - 额度耗尽 → `handoff_or_cooldown`：冷却到报错给的重置时间（没有就 1 小时），任务退回 rework_queued（不计返工），下一轮自动换家，新 worker 从原任务分支继续。
    - 限流、卡死 → `retry_backoff`：冷却 5 分钟后重派。自动重试（不计返工）累计 3 次后开卡。
    - 模型失败 → `fail_or_rework`：未到返工上限就计一次返工、换新 worker 重派，否则开卡。
+
+轮询先跟随 Orca 的 `handedOnTo`（单次最多 8 跳，拒绝环或跨 run 移交），通过 `execution.handed_on` 关联新旧派工并按消息 ID 去重。收到新输出、状态或活动时间变化时写入 `execution.progress` 指纹。等待人工、决策卡待答或观测失败时不会按静默超时终止。超时前复核邮件、活动和租约，确认停止后才释放并按 `stalled` 重试。
 
 ### 验收关与结案
 
@@ -75,6 +79,7 @@ worker_done 后在任务分支的最新提交上跑 `verifyCommit` 全套：有�
 | `KERNEL_AUTOPILOT_PROJECTS` | `proj-e2e-sandbox` | 逗号分隔的项目 ID，只有这些项目会被自动派活。`off`、`none` 或空值关闭。 |
 | `KERNEL_AUTOPILOT_INTERVAL_MS` | `20000` | 循环间隔。 |
 | `KERNEL_AUTOPILOT_LEASE_MS` | `900000` | 自动派活任务的租约。 |
+| `KERNEL_AUTOPILOT_WORKER_STALL_MS` | `1200000` | 编码 worker 无进展阈值，单位毫秒。 |
 | `KERNEL_AUTOPILOT_REVIEW_TIMEOUT_MS` | `1200000` | 等审查员回复的上限，超时判未验证。 |
 | `KERNEL_AUTOPILOT_REVIEWERS` | `claude,codex` | 审查员候选顺序；接入模型设置时接在 council 之后作后备。 |
 | `KERNEL_AUTOPILOT_REVIEWER_EXCLUDE` | `grok` | 永不担任审查员的 provider，逗号分隔，同时作用于 council 和后备列表；设为空值则不排除。 |

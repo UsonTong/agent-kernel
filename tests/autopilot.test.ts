@@ -958,3 +958,251 @@ test('reads the autopilot switch with proj-e2e-sandbox as the default', () => {
   assert.deepEqual(readAutopilotConfig({ KERNEL_AUTOPILOT_REVIEWER_EXCLUDE: '' }).reviewerExclude, []);
   assert.deepEqual(readAutopilotConfig({ KERNEL_AUTOPILOT_REVIEWER_EXCLUDE: 'grok, codex' }).reviewerExclude, ['grok', 'codex']);
 });
+
+function observed(f: ReturnType<typeof fixture>) {
+  const rows = new Map<string, Record<string, unknown>>();
+  let output = 'Connecting';
+  const orca = Object.assign(f.orca, {
+    async showWorker(dispatchId: string) {
+      return { dispatchId, runId: 'run_1', liveness: 'live', state: 'running', ...rows.get(dispatchId) };
+    },
+    async readWorkerOutput() { return { text: output, transcript: undefined }; },
+    async stopWorker(dispatchId: string) { f.orca.stopped.push(dispatchId); return { dispatchId, state: 'stopped' }; },
+  });
+  return { rows, orca, setOutput(text: string) { output = text; } };
+}
+
+test('a stalled worker is fenced, cooled and retried after restart without spending a rework', async (t) => {
+  assert.equal(readAutopilotConfig({}).workerStallMs, 1_200_000);
+  assert.throws(() => readAutopilotConfig({ KERNEL_AUTOPILOT_WORKER_STALL_MS: '0' }));
+  const f = fixture(t, { workerStallMs: 10_000 });
+  const { orca } = observed(f);
+  f.enqueue('stall');
+  const loop = f.make(orca);
+  await pass(loop);
+  await pass(loop);
+  f.advance(11_000);
+  await pass(f.make(orca));
+  assert.deepEqual(orca.stopped, ['ctx_1']);
+  assert.deepEqual(orca.released, ['ctx_1']);
+  assert.deepEqual(orca.authorStarts().map((start) => start.agent), ['codex', 'claude']);
+  assert.equal(f.status('stall').reworkCount, 0);
+  assert.equal(f.ledger.db.prepare("SELECT failure_class FROM executions WHERE dispatch_id='ctx_1'").get()?.failure_class, 'stalled');
+  const change = f.ledger.queryEvents({ taskId: 'stall' }).find((event) => event.eventType === 'routing.provider_switched');
+  assert.equal((change?.payload as { reason: string }).reason, 'stalled');
+});
+
+test('output, activity, human waits and pending answers each protect an otherwise idle worker', async (t) => {
+  const f = fixture(t, { workerStallMs: 10_000 });
+  const { orca, rows, setOutput } = observed(f);
+  const loop = f.make(orca);
+  f.enqueue('live');
+  await pass(loop);
+  await pass(loop);
+  for (const change of [{}, { lastActivityAt: 42 }, { waitingOnHuman: true }, { state: 'waiting_on_human' }, {}]) {
+    if (!rows.size) setOutput('build stage two');
+    rows.set('ctx_1', change);
+    f.advance(12_000);
+    await pass(loop);
+  }
+  const id = orca.post('ctx_1', 'question', 'Proceed?');
+  f.advance(12_000);
+  await pass(loop);
+  f.advance(12_000);
+  await pass(loop);
+  f.service.answerDecision('ask-' + id, { answer: 'yes' });
+  await pass(loop);
+  await pass(loop);
+  assert.equal(orca.replies.length, 1);
+  assert.deepEqual(orca.stopped, []);
+  assert.equal(f.status('live').status, 'running');
+  assert.ok(!JSON.stringify(f.ledger.queryEvents()).includes('build stage two'));
+});
+
+test('a new completion wins over the stall deadline and a failed stop never launches a second writer', async (t) => {
+  const f = fixture(t, { workerStallMs: 10_000 });
+  const { orca } = observed(f);
+  orca.stopWorker = async () => { throw new Error('unconfirmed'); };
+  const loop = f.make(orca);
+  f.enqueue('safe');
+  await pass(loop);
+  await pass(loop);
+  f.advance(12_000);
+  await pass(loop);
+  assert.equal(orca.authorStarts().length, 1);
+  assert.equal(f.status('safe').status, 'running');
+  orca.commit('ctx_1', { 'src/app.mjs': fixedSource });
+  orca.post('ctx_1', 'worker_done', 'finished');
+  await pass(loop);
+  assert.equal(f.status('safe').verdict, 'verified');
+});
+
+function softClaude(f: ReturnType<typeof fixture>) {
+  const modelSettingsPath = join(f.root, 'model-config.json');
+  writeFileSync(modelSettingsPath, JSON.stringify({ roles: {
+    backend: { agent: 'claude', model: 'opus' }, frontend: { agent: 'codex', model: 'astra', effort: 'high' },
+  } }));
+  return f.make(f.orca, { modelSettingsPath, router: { fallbackProviders: ['codex', 'claude', 'antigravity'] } });
+}
+
+test('model-config soft route skips two cooldowns, while explicit provider and an exhausted list wait', async (t) => {
+  const f = fixture(t);
+  const loop = softClaude(f);
+  const now = Date.now();
+  for (const provider of ['codex', 'claude', 'antigravity']) {
+    recordProviderCooldown(f.ledger, provider, now + (provider === 'antigravity' ? 10_000 : 60_000), now);
+  }
+  f.enqueue('soft', 'p1', { model: 'opus' });
+  f.enqueue('hard', 'p2', { provider: 'claude' });
+  await pass(loop);
+  assert.equal(f.orca.starts.length, 0);
+  f.advance(11_000);
+  await pass(loop);
+  assert.equal(f.orca.starts.length, 1);
+  assert.equal(f.orca.starts[0]?.agent, 'antigravity');
+  assert.equal(f.orca.starts[0]?.model, undefined);
+  assert.equal(f.status('hard').status, 'queued');
+});
+
+test('model-config rework after a startup circuit uses the healthy fallback model', async (t) => {
+  const f = fixture(t);
+  const loop = softClaude(f);
+  f.enqueue('circuit');
+  await pass(loop);
+  f.orca.post('ctx_1', 'escalation', 'startup menu', { stopReason: 'start-blocked' });
+  await pass(loop);
+  const [card] = f.service.listDecisions({}) as unknown as { id: string }[];
+  f.service.answerDecision(card!.id, { answer: '再派一轮返工' });
+  await pass(loop);
+  assert.deepEqual(f.orca.authorStarts().map((r) => [r.agent, r.model]), [['claude', 'opus'], ['codex', 'astra']]);
+  assert.equal(f.status('circuit').status, 'running');
+  const change = f.ledger.queryEvents({ taskId: 'circuit' }).find((event) => event.eventType === 'routing.provider_switched');
+  assert.deepEqual(change?.payload, { from: 'claude', to: 'codex', reason: 'auth_invalid',
+    blocked: [{ provider: 'claude', reason: 'auth_invalid' }], routeSource: 'model_settings' });
+});
+
+test('an explicit HTTP 401 failure on a project route switches without an interactive decision', async (t) => {
+  const f = fixture(t);
+  const loop = f.make();
+  f.enqueue('unauthorized', 'p2');
+  await pass(loop);
+  f.orca.post('ctx_1', 'worker_done', 'HTTP 401 Unauthorized', { outcome: 'failed' });
+  await pass(loop);
+  assert.deepEqual(f.orca.authorStarts().map((r) => r.agent), ['codex', 'claude']);
+  assert.deepEqual(f.service.listDecisions({}), []);
+});
+
+test('a live worker reporting a provider 429 with no mail switches on the next poll', async (t) => {
+  const f = fixture(t);
+  const { orca, setOutput } = observed(f);
+  const loop = softClaude(f);
+  f.enqueue('limited');
+  await pass(loop);
+  setOutput('API Error: 429 Too Many Requests');
+  await pass(loop);
+  assert.deepEqual(orca.authorStarts().map((r) => r.agent), ['claude', 'codex']);
+  assert.equal(f.ledger.db.prepare("SELECT failure_class FROM executions WHERE dispatch_id='ctx_1'").get()?.failure_class, 'rate_limited');
+});
+
+test('a rework handoff persists immediately and successor completion verifies exactly once after restart', async (t) => {
+  const f = fixture(t);
+  const { orca, rows } = observed(f);
+  const loop = f.make(orca);
+  f.enqueue('follow');
+  await pass(loop);
+  const send = orca.sendToDispatch.bind(orca);
+  orca.sendToDispatch = async (...args) => {
+    rows.set('ctx_1', { liveness: 'exited', handedOnTo: 'ctx_next' });
+    return send(...args);
+  };
+  orca.commit('ctx_1', { 'src/app.mjs': baseSource + '\n' });
+  orca.post('ctx_1', 'worker_done', 'first');
+  await pass(loop);
+  assert.equal(f.ledger.db.prepare("SELECT dispatch_id FROM executions WHERE task_id='follow'").get()?.dispatch_id, 'ctx_next');
+  orca.commit('ctx_1', { 'src/app.mjs': fixedSource });
+  orca.post('ctx_next', 'worker_done', 'second');
+  const restarted = f.make(orca);
+  await pass(restarted);
+  await pass(restarted);
+  assert.equal(f.status('follow').verdict, 'verified');
+  assert.equal(f.events('follow').filter((s) => s === 'execution.handed_on').length, 1);
+  assert.equal(f.events('follow').filter((s) => s === 'task.completed').length, 1);
+  assert.equal(orca.released.filter((id) => id === 'ctx_next').length, 1);
+});
+
+test('multi-hop handoff handles earlier questions, intermediate replies and successor failure only once', async (t) => {
+  const f = fixture(t);
+  const { orca, rows } = observed(f);
+  const loop = f.make(orca);
+  f.enqueue('chain');
+  await pass(loop);
+  rows.set('ctx_1', { handedOnTo: 'ctx_mid' });
+  rows.set('ctx_mid', { handedOnTo: 'ctx_end' });
+  const first = orca.post('ctx_1', 'question', 'One?');
+  const second = orca.post('ctx_mid', 'question', 'Two?');
+  await pass(loop);
+  for (const id of [first, second]) f.service.answerDecision('ask-' + id, { answer: 'yes' });
+  await pass(loop);
+  assert.deepEqual(orca.replies.map((r) => r.messageId).sort(), [first, second]);
+  orca.post('ctx_end', 'worker_done', 'HTTP 429', { outcome: 'failed' });
+  await pass(loop);
+  await pass(loop);
+  assert.deepEqual(orca.stopped, ['ctx_end']);
+  assert.equal(orca.authorStarts().length, 2);
+  assert.equal(f.events('chain').filter((s) => s === 'execution.handed_on').length, 2);
+  assert.equal(f.events('chain').filter((s) => s === 'autopilot.message_received').length, 3);
+});
+
+test('cyclic, excessive and cross-run handoffs never retarget the execution', async (t) => {
+  const f = fixture(t);
+  const { orca, rows } = observed(f);
+  const loop = f.make(orca);
+  f.enqueue('invalid');
+  await pass(loop);
+  rows.set('ctx_1', { handedOnTo: 'ctx_2' });
+  rows.set('ctx_2', { handedOnTo: 'ctx_1' });
+  await pass(loop);
+  rows.set('ctx_2', { runId: 'other' });
+  await pass(loop);
+  for (let i = 2; i <= 10; i++) rows.set('ctx_' + i, { handedOnTo: 'ctx_' + (i + 1) });
+  await pass(loop);
+  assert.equal(f.ledger.db.prepare("SELECT dispatch_id FROM executions WHERE task_id='invalid'").get()?.dispatch_id, 'ctx_1');
+  assert.deepEqual(orca.stopped, []);
+});
+
+test('reviewer peeks follow a live handoff to the final settlement', async (t) => {
+  const f = fixture(t);
+  const { orca, rows } = observed(f);
+  rows.set('original', { handedOnTo: 'replacement' });
+  orca.post('replacement', 'worker_done', REVIEW_MARKER + 'APPROVE');
+  const event = await waitForDispatchSettlement(orca, 'run_1', 'original', 1000);
+  assert.equal(event?.dispatchId, 'replacement');
+});
+
+test('worker activity changes count as progress but a ticking relative age and old 429 output do not', async (t) => {
+  const f = fixture(t, { workerStallMs: 10_000 });
+  const { rows, orca, setOutput } = observed(f);
+  f.enqueue('ages');
+  const loop = f.make(orca);
+  await pass(loop);
+  setOutput('HTTP 429 Too Many Requests\nCompiling...');
+  rows.set('ctx_1', { activity: 'working', lastActivity: '2026-12-14T10:38:00Z' });
+  await pass(loop);
+  for (const update of [
+    { activity: 'working', lastActivity: '2026-12-14T10:38:12Z' },
+    { activity: 'working', lastActivity: '1m ago' },
+    { activity: 'waiting_on_human', lastActivity: '2m ago' },
+    { activity: 'waiting_on_human', lastActivity: '3m ago' },
+    { activity: 'working', lastActivity: '4m ago' },
+  ]) {
+    rows.set('ctx_1', update);
+    f.advance(12_000);
+    await pass(loop);
+    assert.deepEqual(orca.stopped, []);
+  }
+  rows.set('ctx_1', { activity: 'working', lastActivity: '5m ago' });
+  f.advance(12_000);
+  await pass(loop);
+  assert.deepEqual(orca.stopped, ['ctx_1']);
+  assert.equal(f.ledger.db.prepare("SELECT failure_class FROM executions WHERE dispatch_id='ctx_1'").get()?.failure_class, 'stalled');
+});

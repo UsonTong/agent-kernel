@@ -1,0 +1,64 @@
+import { createHash } from 'node:crypto';
+import type { OrcaWorkerOutput, OrcaWorkerReadOptions } from './adapter.js';
+import { record, string, type OrcaRecord } from './runner.js';
+
+export interface WorkerObserver {
+  showWorker?(dispatchId: string): Promise<OrcaRecord>;
+  readWorkerOutput?(dispatchId: string, options: OrcaWorkerReadOptions): Promise<Pick<OrcaWorkerOutput, 'text' | 'transcript'>>;
+}
+
+export function successor(row: OrcaRecord): string | undefined {
+  return string(row.handedOnTo) ?? string(record(row.handedOnTo)?.dispatchId);
+}
+
+/** Follow only an unbroken, identity-checked chain. Never act on a partial lookup. */
+export async function followDispatch<T extends { dispatchId: string; handedOnTo?: string; runId?: string; followUpOf?: string }>(
+  dispatchId: string, inspect: (id: string) => Promise<T>, runId?: string | null,
+): Promise<{ ids: string[]; worker: T }> {
+  const ids: string[] = [];
+  for (;;) {
+    if (ids.includes(dispatchId) || ids.length > 8) throw new Error('Invalid Orca handoff chain');
+    const worker = await inspect(dispatchId);
+    if (worker.dispatchId !== dispatchId || (runId && worker.runId && worker.runId !== runId)
+      || (ids.length && worker.followUpOf && worker.followUpOf !== ids.at(-1))) throw new Error('Orca handoff identity mismatch');
+    runId ??= worker.runId;
+    ids.push(dispatchId);
+    if (!worker.handedOnTo) return { ids, worker };
+    dispatchId = worker.handedOnTo;
+  }
+}
+
+export async function observeDispatch(orca: WorkerObserver, dispatchId: string, runId: string | null) {
+  return followDispatch(dispatchId, async (id) => {
+    const row = await orca.showWorker!(id);
+    const handedOnTo = successor(row);
+    const run = string(row.runId);
+    const parent = string(row.followUpOf);
+    return { dispatchId: string(row.dispatchId) ?? id, row, ...(handedOnTo ? { handedOnTo } : {}),
+      ...(run ? { runId: run } : {}), ...(parent ? { followUpOf: parent } : {}) };
+  }, runId);
+}
+
+export function waitingForHuman(row: OrcaRecord): boolean {
+  return [row.state, row.stage, row.status, row.activity, row.waitingOnHuman, row.waiting_on_human]
+    .some((value) => value === true || value === 'yes' || value === 'waiting_on_human' || value === 'waiting_for_human');
+}
+
+/** Hash bounded output, never persist terminal text, polling timestamps or opaque page cursors. */
+export async function sampleWorker(orca: WorkerObserver, dispatchId: string, row: OrcaRecord) {
+  const output = await orca.readWorkerOutput?.(dispatchId, { limit: 40 });
+  const messages = record(output?.transcript)?.messages ?? output?.transcript;
+  // The concise CLI can render lastActivity as a changing age ("4m ago"). Only hash absolute timestamps.
+  const activityTime = typeof row.lastActivity === 'number' || /^\d{4}-\d\d-\d\dT/.test(string(row.lastActivity) ?? '')
+    ? row.lastActivity : undefined;
+  const fingerprint = createHash('sha256').update(JSON.stringify([dispatchId, row.state, row.stage, row.status,
+    row.activity, activityTime, row.progressUpdatedAt,
+    row.terminalState, row.lastActivityAt, row.lastActiveAt, row.lastOutputAt, row.updatedAt, output?.text, messages])).digest('hex');
+  // Match a provider diagnostic, never a rate limit mentioned in the task brief or a tool result.
+  const last = Array.isArray(messages) ? record(messages.at(-1)) : undefined;
+  const diagnostic = last?.role === 'assistant' && Array.isArray(last.blocks)
+    ? last.blocks.map((block) => string(record(block)?.text) ?? '').join('\n') : output?.text ?? '';
+  const tail = diagnostic.trim().split(/\r?\n/).at(-1) ?? '';
+  const rateLimited = /^[⎿❯⚠!✻]*\s*(?:API Error:\s*429\b|HTTP(?:\/\d(?:\.\d)?)? 429\b|429 Too Many Requests\b)/i.test(tail);
+  return { fingerprint, rateLimited };
+}

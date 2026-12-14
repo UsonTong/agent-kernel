@@ -52,7 +52,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
       autopilot = new Autopilot(ledger, new OrcaAdapter({ ...orcaOptions, mailboxWorktree, mailboxTitle: 'kernel-autopilot-mailbox' }), {
         projectIds: config.projectIds, projectOrigins, intervalMs: config.intervalMs, leaseDurationMs: config.leaseDurationMs,
         ...(env.KERNEL_MODEL_SETTINGS_PATH ? { modelSettingsPath: env.KERNEL_MODEL_SETTINGS_PATH } : {}),
-        reviewTimeoutMs: config.reviewTimeoutMs, reviewerProviders: config.reviewerProviders,
+        workerStallMs: config.workerStallMs, reviewTimeoutMs: config.reviewTimeoutMs, reviewerProviders: config.reviewerProviders,
         reviewerExclude: config.reviewerExclude, maxPerProvider: config.maxPerProvider,
         router: { defaultRoutes: config.defaultRoutes, fallbackProviders: config.fallbackProviders }, mailboxWorktree, onError,
       });

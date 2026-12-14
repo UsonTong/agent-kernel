@@ -11,6 +11,7 @@ export interface AutopilotConfig {
   intervalMs: number;
   leaseDurationMs: number;
   reviewTimeoutMs: number;
+  workerStallMs: number;
   reviewerProviders: string[];
   reviewerExclude: string[];
   fallbackProviders: string[];
@@ -60,6 +61,7 @@ export function readAutopilotConfig(env: NodeJS.ProcessEnv): AutopilotConfig {
     projectIds,
     intervalMs: milliseconds(env, 'KERNEL_AUTOPILOT_INTERVAL_MS', 20_000, 1000, 3_600_000),
     leaseDurationMs: milliseconds(env, 'KERNEL_AUTOPILOT_LEASE_MS', 15 * 60_000, 60_000, 24 * 3_600_000),
+    workerStallMs: milliseconds(env, 'KERNEL_AUTOPILOT_WORKER_STALL_MS', 20 * 60_000, 1000, 24 * 3_600_000),
     reviewTimeoutMs: milliseconds(env, 'KERNEL_AUTOPILOT_REVIEW_TIMEOUT_MS', 20 * 60_000, 60_000, 3 * 3_600_000),
     reviewerProviders: csv(env.KERNEL_AUTOPILOT_REVIEWERS ?? 'claude,codex'),
     reviewerExclude: csv(env.KERNEL_AUTOPILOT_REVIEWER_EXCLUDE ?? DEFAULT_REVIEWER_EXCLUDE.join(',')),

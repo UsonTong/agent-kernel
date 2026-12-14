@@ -1,11 +1,12 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { observeDispatch, type WorkerObserver } from '../orca/observation.js';
 import type { OrcaWorkerEvent } from '../orca/adapter.js';
 import { OrcaWorkerBlockedError } from '../orca/runner.js';
 import type { OrcaWorkerHandle, WorkerStartRequest } from '../orca/start.js';
 import type { CrossModelReviewer, CrossModelReviewResult } from '../verify/contract.js';
 import type { TaskSpec } from './spec.js';
 
-export interface ReviewOrca {
+export interface ReviewOrca extends WorkerObserver {
   startWorker(request: WorkerStartRequest): Promise<OrcaWorkerHandle>;
   peekRunMessages(runId: string): Promise<OrcaWorkerEvent[]>;
   stopWorker(dispatchId: string): Promise<unknown>;
@@ -32,12 +33,21 @@ export interface ReviewContext {
  * Polls without --wait: the kernel only peeks, so older unread mail would make `check --peek --wait` return at once
  * and spin. Returns the reviewer's worker_done or escalation, or null at the deadline.
  */
-export async function waitForDispatchSettlement(orca: Pick<ReviewOrca, 'peekRunMessages'>, runId: string, dispatchId: string,
-  timeoutMs: number, pollIntervalMs = 5000): Promise<OrcaWorkerEvent | null> {
+export async function waitForDispatchSettlement(orca: Pick<ReviewOrca, 'peekRunMessages' | 'showWorker'>, runId: string, dispatchId: string,
+  timeoutMs: number, pollIntervalMs = 5000, onHandoff?: (id: string) => void): Promise<OrcaWorkerEvent | null> {
+  const ids = new Set([dispatchId]);
   const deadline = performance.now() + timeoutMs;
   for (;;) {
+    if (orca.showWorker) {
+      const chain = await observeDispatch(orca, dispatchId, runId).catch(() => undefined);
+      if (chain && chain.ids.length > 1) {
+        for (const id of chain.ids) ids.add(id);
+        dispatchId = chain.worker.dispatchId;
+        onHandoff?.(dispatchId);
+      }
+    }
     const events = await orca.peekRunMessages(runId);
-    const settled = events.find((event) => event.dispatchId === dispatchId && (event.type === 'worker_done' || event.type === 'escalation'));
+    const settled = events.find((event) => ids.has(event.dispatchId) && (event.type === 'worker_done' || event.type === 'escalation'));
     if (settled) return settled;
     const remaining = deadline - performance.now();
     if (remaining <= 0) return null;
@@ -99,15 +109,17 @@ export function createOrcaReviewer(orca: ReviewOrca, context: ReviewContext): Cr
       startTimeoutMs: 90_000, taskTitle: `Review ${context.taskId}`, spec: reviewBrief(context, request),
     });
     context.onDispatched?.(worker);
+    let target = worker.dispatchId;
     try {
       if (!worker.runId) return { decision: 'unavailable', summary: 'Orca did not return the reviewer run ID' };
-      const reply = await waitForDispatchSettlement(orca, worker.runId, worker.dispatchId, context.timeoutMs, context.pollIntervalMs);
+      const reply = await waitForDispatchSettlement(orca, worker.runId, worker.dispatchId, context.timeoutMs, context.pollIntervalMs,
+        (id) => { target = id; });
       // Orca can accept the start and then report that the agent waits at a startup screen.
-      if (reply && startBlocked(reply)) throw new OrcaWorkerBlockedError(worker.dispatchId, 'start-blocked', reply.body);
+      if (reply && startBlocked(reply)) throw new OrcaWorkerBlockedError(target, 'start-blocked', reply.body);
       return parseReviewReply(reply);
     } finally {
-      await orca.stopWorker(worker.dispatchId).catch(() => undefined);
-      await orca.releaseWorker(worker.dispatchId).catch(() => undefined);
+      await orca.stopWorker(target).catch(() => undefined);
+      await orca.releaseWorker(target).catch(() => undefined);
     }
   };
 }

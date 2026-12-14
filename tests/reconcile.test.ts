@@ -193,3 +193,24 @@ for (const activeOutput of [false, true]) {
     if (activeOutput) assert.match(result.stderr, /heartbeat/);
   });
 }
+
+test('reconciliation follows an exited predecessor through multiple handoffs before settling a lost worker', async (t) => {
+  const f = fixture(t);
+  f.task('chain');
+  const lease = f.state.claimTask('chain', 'owner', 10_000, 0);
+  const opts = { ownerId: 'owner', fencingToken: lease.fencingToken, nowMs: 1 };
+  f.state.transitionTask('chain', 'running', opts);
+  f.state.recordExecution('chain', { id: 'author', provider: 'codex', status: 'running', startedAt: 1,
+    dispatchId: 'one', orcaRunId: 'run' }, opts);
+  const orca = new FixtureOrca();
+  orca.workers.set('one', { dispatchId: 'one', state: 'exited', handedOnTo: 'two' });
+  orca.workers.set('two', { dispatchId: 'two', state: 'exited', handedOnTo: 'three' });
+  orca.workers.set('three', { dispatchId: 'three', state: 'live' });
+  const reconciliation = new Reconciler(f.ledger, orca, { clock: () => 200 });
+  assert.deepEqual((await reconciliation.tick()).settledExecutions, []);
+  assert.deepEqual(f.state.dispatchHistory('author'), ['one', 'two']);
+  assert.equal(f.ledger.db.prepare("SELECT dispatch_id FROM executions WHERE id='author'").get()?.dispatch_id, 'three');
+  assert.equal(f.state.getTask('chain').status, 'running');
+  assert.deepEqual((await reconciliation.tick()).settledExecutions, []);
+  assert.deepEqual(orca.stopped, []);
+});

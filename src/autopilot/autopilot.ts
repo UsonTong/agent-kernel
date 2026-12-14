@@ -2,8 +2,9 @@ import { withKernelGit } from '../handoff/git.js';
 import type { JsonValue } from '../ledger/events.js';
 import type { Ledger } from '../ledger/ledger.js';
 import { writeTransaction } from '../ledger/transaction.js';
+import { observeDispatch, sampleWorker, waitingForHuman, type WorkerObserver } from '../orca/observation.js';
 import type { OrcaWorkerEvent } from '../orca/adapter.js';
-import { OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError } from '../orca/runner.js';
+import { OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError, record, type OrcaRecord } from '../orca/runner.js';
 import type { OrcaWorkerHandle, WorkerStartRequest } from '../orca/start.js';
 import { ProviderBudget, providerCooldownUntil, recordProviderCooldown, type BudgetOptions } from '../routing/budget.js';
 import { classifyFailure, type FailureClassification } from '../routing/failures.js';
@@ -24,7 +25,7 @@ import { DEFAULT_REVIEWER_EXCLUDE } from './config.js';
 import { createOrcaReviewer, type ReviewContext } from './reviewer.js';
 import { parseTaskSpec, type TaskSpec } from './spec.js';
 
-export interface AutopilotOrca {
+export interface AutopilotOrca extends WorkerObserver {
   findRepoId(repoPath: string): Promise<string | undefined>;
   startWorker(request: WorkerStartRequest): Promise<OrcaWorkerHandle>;
   peekRunMessages(runId: string): Promise<OrcaWorkerEvent[]>;
@@ -60,6 +61,7 @@ export interface AutopilotOptions {
   /** Test seam: builds the cross-model reviewer for one verification. */
   reviewerFactory?: (context: ReviewContext) => CrossModelReviewer;
   reviewTimeoutMs?: number;
+  workerStallMs?: number;
   maxAutomaticRetries?: number;
   cooldownMs?: { quota?: number; rateLimit?: number; circuit?: number };
   /** The Orca selector the mailbox terminal lives in, persisted so a restart can reuse the mailbox. */
@@ -158,7 +160,7 @@ export class Autopilot {
   private readonly budget: ProviderBudget | undefined;
   private readonly inflight = new Map<string, Promise<void>>();
   private readonly repoIds = new Map<string, string>();
-  private readonly routeNotes = new Map<string, RouteChoice>();
+  private readonly routeNotes = new Map<string, RouteChoice & { blocked?: { provider: string; reason: string }[] }>();
   private readonly blockedNotes = new Map<string, string>();
   private timer: NodeJS.Timeout | undefined;
   private running: Promise<AutopilotPassReport> | undefined;
@@ -284,7 +286,13 @@ export class Autopilot {
 
   private availability(provider: string): { allowed: boolean; reason: string | null } {
     const now = this.clock();
-    if (providerCooldownUntil(this.ledger, provider, now) !== null) return { allowed: false, reason: 'provider_cooldown' };
+    const until = providerCooldownUntil(this.ledger, provider, now);
+    if (until !== null) {
+      const reason = this.ledger.db.prepare(`SELECT json_extract(payload_json,'$.reason') AS reason FROM events
+        WHERE entity_type='provider' AND entity_id=? AND event_type='routing.cooldown_set'
+          AND json_extract(payload_json,'$.cooldownUntil')=? AND ts<=? ORDER BY seq DESC LIMIT 1`).get(providerName(provider), until, now)?.reason;
+      return { allowed: false, reason: typeof reason === 'string' ? reason : 'provider_cooldown' };
+    }
     if (this.budget && this.options.budgets?.providers[providerName(provider)]) {
       const decision = this.budget.canDispatchProvider(provider, { nowMs: now });
       if (!decision.allowed && decision.reason !== 'live_quota_unavailable') return { allowed: false, reason: decision.reason };
@@ -319,7 +327,13 @@ export class Autopilot {
           this.noteBlocked(taskId, 'model_settings_provider_unmapped', { provider: spec.provider });
           return undefined;
         }
-        decision = chooseRoute(spec, null, { defaultRoutes: { [spec.kind]: selected }, availability });
+        decision = chooseRoute(spec, null, { ...this.options.router, defaultRoutes: { [spec.kind]: selected }, availability });
+        const chosen = decision.route;
+        if (chosen?.fallbackFrom) {
+          const fallback = [models.backend, models.frontend].find((route) =>
+            providerName(route.provider) === providerName(chosen.provider));
+          if (fallback) Object.assign(chosen, fallback);
+        }
         if (decision.route?.source === 'default') decision.route.source = 'model_settings';
       } catch (error) {
         this.noteBlocked(taskId, 'model_settings_unavailable', { error: message(error) });
@@ -332,7 +346,7 @@ export class Autopilot {
       this.noteBlocked(taskId, 'no_available_provider', { blocked: decision.blocked });
       return undefined;
     }
-    this.routeNotes.set(taskId, decision.route);
+    this.routeNotes.set(taskId, { ...decision.route, blocked: decision.blocked });
     return decision.route;
   }
 
@@ -396,13 +410,15 @@ export class Autopilot {
   private async fenceStaleWorkers(): Promise<void> {
     this.state.reclaimExpiredLeases(this.clock());
     const rows = this.ledger.db.prepare(`SELECT e.id AS executionId, e.task_id AS taskId, e.fencing_token AS executionToken,
-        e.dispatch_id AS dispatchId FROM executions e JOIN tasks t ON t.id = e.task_id
+        e.dispatch_id AS dispatchId, e.orca_run_id AS runId FROM executions e JOIN tasks t ON t.id = e.task_id
       WHERE e.status IN ('starting','running') AND e.dispatch_id IS NOT NULL AND t.fencing_token > e.fencing_token
         AND json_extract(e.summary_json, '$.worktreeSelector') IS NOT NULL`).all() as
-      { executionId: string; taskId: string; executionToken: number; dispatchId: string }[];
+      { executionId: string; taskId: string; executionToken: number; dispatchId: string; runId: string | null }[];
     for (const row of rows) {
-      await this.orca.stopWorker(row.dispatchId).catch(() => undefined);
-      await this.orca.releaseWorker(row.dispatchId).catch(() => undefined);
+      const target = this.orca.showWorker
+        ? (await observeDispatch(this.orca, row.dispatchId, row.runId)).worker.dispatchId : row.dispatchId;
+      await this.orca.stopWorker(target).catch(() => undefined);
+      await this.orca.releaseWorker(target).catch(() => undefined);
       this.state.reconcileLostExecution({ taskId: row.taskId, executionId: row.executionId, fencingToken: row.executionToken,
         dispatchId: row.dispatchId }, 'reconciled_lost', { reason: 'fenced_by_newer_lease', stoppedBy: this.ownerId }, this.clock());
     }
@@ -491,7 +507,14 @@ export class Autopilot {
       const baseCommit = baseline?.commit ?? previous?.baseCommit ?? await withKernelGit(this.options.tempRoot, (git) =>
         git.commitOid(task.repoPath, `refs/heads/${task.defaultBranch}`));
       execution.baseCommit = baseCommit;
-      this.state.recordExecution(task.taskId, execution, { ...credentials, nowMs: this.clock() });
+      writeTransaction(this.ledger.db, () => {
+        const nowMs = this.clock();
+        this.state.recordExecution(task.taskId, execution, { ...credentials, nowMs });
+        if (route.fallbackFrom) this.ledger.appendEvent({ ts: nowMs, entityType: 'task', entityId: task.taskId,
+          taskId: task.taskId, fencingToken: credentials.fencingToken, eventType: 'routing.provider_switched',
+          payload: { from: route.fallbackFrom, to: plan.provider, reason: route.blocked?.[0]?.reason ?? 'unavailable',
+            blocked: route.blocked ?? [], routeSource: route.source } });
+      });
       const repoId = await this.repoId(task.repoPath);
       const priorAttempt = this.priorAttemptNote(task.taskId, previous?.branch);
       const brief = buildWorkerBrief({ taskId: task.taskId, title: task.title, spec, projectName: task.projectName,
@@ -546,7 +569,7 @@ export class Autopilot {
       return;
     }
     await this.applyFailure(task, { ...failed, failureClass: classification.category }, plan.provider, classification, credentials, blockedDispatch,
-      `Worker start failed: ${message(error)}`);
+      `Worker start failed: ${message(error)}`, error instanceof OrcaWorkerBlockedError);
   }
 
   private card(task: Pick<TaskRow, 'taskId' | 'projectName' | 'title'>, kind: string, title: string, context: string, question: string,
@@ -650,7 +673,7 @@ export class Autopilot {
 
   /** Applies the failures.ts action for one worker failure. The caller holds a current lease. */
   private async applyFailure(task: TaskRow, execution: ExecutionInput, provider: string, classification: FailureClassification,
-    credentials: LeaseWriteOptions, dispatchId: string | null, detail: string): Promise<void> {
+    credentials: LeaseWriteOptions, dispatchId: string | null, detail: string, interactive = false): Promise<void> {
     const now = credentials.nowMs ?? this.clock();
     const cooldown = { quota: 3_600_000, rateLimit: 300_000, circuit: 3_600_000, ...this.options.cooldownMs };
     const stop = async () => {
@@ -664,6 +687,14 @@ export class Autopilot {
         recordProviderCooldown(this.ledger, provider, now + cooldown.circuit, now, { reason: classification.category });
         this.ledger.appendEvent({ ts: now, entityType: 'provider', entityId: providerName(provider), taskId: task.taskId,
           eventType: 'circuit.tripped', payload: details });
+        // An interactive startup prompt still needs a decision. An explicit auth rejection can switch immediately.
+        if (!interactive && classification.category === 'auth_invalid'
+          && !parseTaskSpec(JSON.parse(task.specJson) as JsonValue, task.title).provider
+          && this.options.router?.fallbackProviders?.some((candidate) => this.availability(candidate).allowed)
+          && this.automaticRetries(task.taskId) < (this.options.maxAutomaticRetries ?? 3)) {
+          this.state.releaseForRetry(task.taskId, { reason: classification.category, countRework: false, execution, details }, credentials);
+          return;
+        }
         this.state.escalateTask(task.taskId, this.card(task, 'circuit_tripped', `熔断：${provider} ${classification.category}`,
           `任务「${task.title}」的 worker 因 ${classification.category} 停止，已熔断 ${provider} 并冷却。\n\n${detail}`,
           '请处理登录或配置后选择：再派一轮（换家或等冷却结束），还是结案为失败？', details), credentials, execution);
@@ -681,17 +712,16 @@ export class Autopilot {
       await stop();
       return;
     }
-    if (this.automaticRetries(task.taskId) >= (this.options.maxAutomaticRetries ?? 3)) {
-      this.state.escalateTask(task.taskId, this.card(task, 'circuit_tripped', `自动重试已达上限：${task.title}`,
-        `worker 多次因 ${classification.category} 中断。\n\n${detail}`, '再派一轮，还是结案为失败？', details), credentials, execution);
-      await stop();
-      return;
-    }
     const until = classification.action === 'handoff_or_cooldown'
       ? (classification.resetAt ? Math.max(Date.parse(classification.resetAt), now + 60_000) : now + cooldown.quota)
       : now + cooldown.rateLimit;
     writeTransaction(this.ledger.db, () => {
       recordProviderCooldown(this.ledger, provider, until, now, { reason: classification.category });
+      if (this.automaticRetries(task.taskId) >= (this.options.maxAutomaticRetries ?? 3)) {
+        this.state.escalateTask(task.taskId, this.card(task, 'circuit_tripped', `自动重试已达上限：${task.title}`,
+          `worker 多次因 ${classification.category} 中断。\n\n${detail}`, '再派一轮，还是结案为失败？', details), credentials, execution);
+        return;
+      }
       this.state.releaseForRetry(task.taskId, { reason: classification.category, countRework: false, execution, details }, credentials);
     });
     await stop();
@@ -702,27 +732,103 @@ export class Autopilot {
       AND event_type='autopilot.message_received' LIMIT 1`).get(messageId));
   }
 
+  private authorDispatches(execution: ExecutionRow): string[] {
+    return [...this.state.dispatchHistory(execution.executionId), execution.dispatchId!];
+  }
+
+  private async followAuthor(execution: ExecutionRow): Promise<OrcaRecord | undefined> {
+    if (!this.orca.showWorker || !execution.dispatchId) return undefined;
+    const { ids, worker } = await observeDispatch(this.orca, execution.dispatchId, execution.runId);
+    if (ids.length > 1) {
+      this.state.followWorker(execution.taskId, execution.executionId, ids, {
+        ownerId: this.ownerId, fencingToken: execution.executionToken, nowMs: this.clock(),
+      });
+      execution.dispatchId = worker.dispatchId;
+    }
+    return worker.row;
+  }
+
   private async collect(): Promise<number> {
     const rows = this.ledger.db.prepare(`SELECT e.id AS executionId, e.task_id AS taskId, e.fencing_token AS executionToken, e.provider, e.model,
         e.dispatch_id AS dispatchId, e.orca_run_id AS runId, e.worktree_path AS worktreePath, e.base_commit AS baseCommit,
         e.status AS executionStatus, e.started_at AS startedAt, e.summary_json AS summaryJson
       FROM executions e JOIN tasks t ON t.id = e.task_id
-      WHERE e.status = 'running' AND e.dispatch_id IS NOT NULL AND e.orca_run_id IS NOT NULL AND t.status = 'running'
+      WHERE e.status = 'running' AND e.dispatch_id IS NOT NULL AND t.status = 'running'
         AND t.fencing_token = e.fencing_token AND t.lease_owner = ?`).all(this.ownerId) as unknown as ExecutionRow[];
-    const byDispatch = new Map(rows.map((row) => [row.dispatchId!, row]));
     let handled = 0;
-    for (const runId of new Set(rows.map((row) => row.runId!))) {
-      const events = await this.orca.peekRunMessages(runId);
-      for (const event of events) {
-        const execution = byDispatch.get(event.dispatchId);
-        if (!execution || this.inflight.has(execution.taskId) || this.processed(event.id)) continue;
-        const task = this.task(execution.taskId);
-        if (task.status !== 'running' || task.fencingToken !== execution.executionToken || task.leaseOwner !== this.ownerId) continue;
-        await this.handleMessage(task, execution, event);
-        handled += 1;
+    const runs = new Map<string, Promise<OrcaWorkerEvent[]>>();
+    for (const execution of rows) {
+      const { taskId, executionToken, runId } = execution;
+      if (this.inflight.has(taskId)) continue;
+      try {
+        const worker = await this.followAuthor(execution).catch((error: unknown) => {
+          this.options.onError?.(error);
+          return undefined;
+        });
+        const ids = this.authorDispatches(execution);
+        if (runId) {
+          if (!runs.has(runId)) runs.set(runId, this.orca.peekRunMessages(runId));
+          for (const event of await runs.get(runId)!) {
+            if (!ids.includes(event.dispatchId) || this.processed(event.id)) continue;
+            const task = this.task(taskId);
+            if (this.inflight.has(taskId) || task.status !== 'running' || task.fencingToken !== executionToken
+              || task.leaseOwner !== this.ownerId) break;
+            await this.handleMessage(task, execution, event);
+            handled += 1;
+          }
+        }
+        if (worker && !this.inflight.has(taskId)) await this.checkProgress(execution, worker);
+      } catch (error) {
+        // One unreachable worker must not starve the other runs.
+        this.options.onError?.(error);
       }
     }
     return handled;
+  }
+
+  private pendingDecision(taskId: string): boolean {
+    return Boolean(this.ledger.db.prepare(`SELECT 1 FROM decision_cards c WHERE task_id=? AND
+      (status='open' OR (status='answered' AND NOT EXISTS (SELECT 1 FROM events WHERE entity_type='decision'
+        AND entity_id=c.id AND event_type='decision.applied'))) LIMIT 1`).get(taskId));
+  }
+
+  private async checkProgress(execution: ExecutionRow, worker: OrcaRecord): Promise<void> {
+    const { taskId, executionId, executionToken, provider, runId } = execution;
+    const dispatchId = execution.dispatchId!;
+    const task = this.task(taskId);
+    if (task.status !== 'running' || task.fencingToken !== executionToken || task.leaseOwner !== this.ownerId) return;
+    if (waitingForHuman(worker) || this.pendingDecision(taskId)) {
+      this.state.observeWorker(taskId, executionId, dispatchId, null, this.credentials(task));
+      return;
+    }
+    if (worker.liveness === 'exited' || worker.stage === 'settled' || worker.terminalState === 'released'
+      || ['succeeded', 'failed', 'stopped', 'cancelled'].includes(String(worker.state))
+      || (worker.liveness !== 'live' && worker.state !== 'running' && worker.stage !== 'running')) return;
+    const sample = await sampleWorker(this.orca, dispatchId, worker);
+    const idle = this.state.observeWorker(taskId, executionId, dispatchId, sample.fingerprint, this.credentials(task));
+    if (idle < (this.options.workerStallMs ?? 20 * 60_000) && !sample.rateLimited) return;
+
+    // Recheck mail, identity, output and the lease immediately before stopping a live writer.
+    const ids = this.authorDispatches(execution);
+    if (runId && (await this.orca.peekRunMessages(runId)).some((e) => ids.includes(e.dispatchId) && !this.processed(e.id))) return;
+    const latest = await this.followAuthor(execution);
+    if (!latest || execution.dispatchId !== dispatchId || waitingForHuman(latest) || latest.liveness === 'exited'
+      || latest.stage === 'settled' || this.pendingDecision(taskId)) return;
+    const check = await sampleWorker(this.orca, dispatchId, latest);
+    this.state.observeWorker(taskId, executionId, dispatchId, check.fingerprint, this.credentials(task));
+    if (check.fingerprint !== sample.fingerprint || this.pendingDecision(taskId)) return;
+    const stopped = record(await this.orca.stopWorker(dispatchId));
+    if (stopped?.dispatchId && stopped.dispatchId !== dispatchId) return;
+    if (stopped?.state !== 'stopped' && stopped?.processAction !== 'closed_agent_terminal') {
+      const confirmed = await this.followAuthor(execution);
+      if (execution.dispatchId !== dispatchId || confirmed?.liveness !== 'exited') return;
+    }
+    await this.orca.releaseWorker(dispatchId).catch((error: unknown) => this.options.onError?.(error));
+    const credentials = this.credentials(task);
+    const failure = classifyFailure(sample.rateLimited ? { provider, httpStatus: 429 } : { provider, watchdog: 'stalled' });
+    await this.applyFailure(task, this.executionInput(execution, { status: 'failed', failureClass: failure.category,
+      finishedAt: credentials.nowMs! }), provider, failure, credentials, null,
+      sample.rateLimited ? 'Worker reported HTTP 429' : `No worker progress for ${idle} ms`);
   }
 
   private receive(task: TaskRow, event: OrcaWorkerEvent): void {
@@ -780,7 +886,8 @@ export class Autopilot {
     }
     this.receive(task, event);
     await this.applyFailure(task, this.executionInput(execution, { status: 'failed', failureClass: effective.category, finishedAt: credentials.nowMs! }),
-      execution.provider, effective, credentials, execution.dispatchId, text);
+      execution.provider, effective, credentials, execution.dispatchId, text,
+      event.stopReason === 'start-blocked' || event.stopReason === 'agent-interactive-prompt');
   }
 
   private reviewerCandidates(task: TaskRow, author: string): Route[] {
@@ -933,14 +1040,17 @@ export class Autopilot {
       return;
     }
     const reasons = verdictReasons(result.evidence);
-    const canResumeAuthor = decision === 'rework' && execution.dispatchId
+    const canResumeAuthor = decision === 'rework' && execution.dispatchId && this.availability(execution.provider).allowed
       && this.scheduler.reserveRework(taskId, current.fencingToken, execution.provider, this.clock());
     if (canResumeAuthor && execution.dispatchId) {
       const attempt = current.reworkCount + 1;
       try {
-        await this.orca.sendToDispatch(execution.dispatchId, `Rework ${attempt}/${current.maxRework}: acceptance ${result.verdict}`,
+        await this.followAuthor(execution);
+        await this.orca.sendToDispatch(execution.dispatchId!, `Rework ${attempt}/${current.maxRework}: acceptance ${result.verdict}`,
           buildReworkMessage({ attempt, maxRework: current.maxRework, verdict: result.verdict, reasons, branch }));
         this.state.requestRework(taskId, { verdict: result.verdict, reasons, headCommit, attempt }, this.credentials(current));
+        // A successful send can start a successor. Transient show errors are retried by collect.
+        await this.followAuthor(execution).catch((error: unknown) => this.options.onError?.(error));
         return;
       } catch (error) {
         reasons.push(`The rework request could not be delivered to the worker: ${message(error)}`);
@@ -1020,7 +1130,7 @@ export class Autopilot {
         AND event_type='decision.opened' LIMIT 1`).get(card.id) as { messageId: string | null; dispatchId: string | null } | undefined;
       const execution = this.execution(card.taskId, task.fencingToken);
       if (!opened?.messageId || task.status === 'done' || task.status === 'failed' || task.status === 'cancelled'
-        || execution?.dispatchId !== opened.dispatchId) {
+        || !execution || !opened.dispatchId || !this.authorDispatches(execution).includes(opened.dispatchId)) {
         record({ action: 'skipped', reason: 'worker_no_longer_active', messageId: opened?.messageId ?? null });
         continue;
       }

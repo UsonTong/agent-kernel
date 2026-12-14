@@ -1,3 +1,4 @@
+import { successor } from '../orca/observation.js';
 import { OrcaAdapter, type OrcaAdapterOptions } from '../orca/adapter.js';
 import { ExecFileOrcaCommandRunner, OrcaCommandError, record, string, type OrcaRecord } from '../orca/runner.js';
 
@@ -5,6 +6,9 @@ export interface ObservedWorker {
   dispatchId: string;
   state: 'live' | 'exited' | 'missing' | 'unknown';
   terminalState?: string;
+  handedOnTo?: string;
+  runId?: string;
+  followUpOf?: string;
 }
 
 export interface ReconcileOrca {
@@ -19,7 +23,11 @@ function worker(row: OrcaRecord, expected?: string): ObservedWorker | undefined 
   if (!dispatchId || (expected && dispatchId !== expected)) return undefined;
   const terminalState = string(row.terminalState);
   const state = row.liveness === 'live' ? 'live' : row.liveness === 'exited' || terminalState === 'released' ? 'exited' : 'unknown';
-  return { dispatchId, state, ...(terminalState ? { terminalState } : {}) };
+  const handedOnTo = successor(row);
+  const runId = string(row.runId);
+  const followUpOf = string(row.followUpOf);
+  return { dispatchId, state, ...(terminalState ? { terminalState } : {}), ...(handedOnTo ? { handedOnTo } : {}),
+    ...(runId ? { runId } : {}), ...(followUpOf ? { followUpOf } : {}) };
 }
 
 export class OrcaReconcileClient implements ReconcileOrca {
