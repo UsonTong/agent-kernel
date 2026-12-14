@@ -52,7 +52,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   const config = readAutopilotConfig(env);
   const projectOrigins = readProjectOrigins(env.KERNEL_PROJECT_ORIGINS);
   const targets = hostTargets(env);
-  const ledger = new ObservableLedger(dbPath);
+  const ledger = new ObservableLedger(dbPath, env.KERNEL_PROJECT_DOCS_DIR);
   const scheduler = new Scheduler(ledger);
   const orcaOptions = { executable: env.KERNEL_ORCA_BIN ?? (process.platform === 'win32' ? 'orca' : 'orca-ide'),
     environment: 'wsl-local' };

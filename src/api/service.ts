@@ -1,3 +1,6 @@
+import { flushMemory, readMemory } from '../planner/memory.js';
+import { migratePlanner } from '../planner/schema.js';
+import { requestEvent, requestFields, requestRow, resumeRequest, statuses } from '../planner/requests.js';
 import { randomUUID } from 'node:crypto';
 import type { JsonValue } from '../ledger/events.js';
 import type { Ledger } from '../ledger/ledger.js';
@@ -160,6 +163,7 @@ export class KernelApiService {
   constructor(private readonly ledger: Ledger, private readonly scheduler = new Scheduler(ledger),
     private readonly notify: () => void = () => {}, private readonly hooks: KernelApiHooks = {},
     autopilotProjects: readonly string[] = []) {
+    migratePlanner(ledger);
     this.state = new TaskStateMachine(ledger);
     this.autopilotProjects = new Set(autopilotProjects);
   }
@@ -174,7 +178,77 @@ export class KernelApiService {
       (SELECT COUNT(*) FROM decision_cards WHERE status='open') AS pendingDecisions`).get();
     const activeProjects = this.ledger.db.prepare("SELECT id, status, execution_environment, orca_repo FROM projects WHERE status = 'active' ORDER BY created_at,id").all();
     const autopilotProjects = activeProjects.filter((project) => this.autopilotEnabled(project)).map((project) => project.id);
-    return { status: 'ok', now: new Date().toISOString(), ...counts, autopilotProjects, projects: activeProjects };
+    const planRequests = Object.fromEntries(statuses.map(status => [status, 0]));
+    for (const { status, count } of this.ledger.db.prepare('SELECT status,count(*) AS count FROM plan_requests GROUP BY status').all()) {
+      planRequests[String(status)] = Number(count);
+    }
+    return { status: 'ok', planRequests, now: new Date().toISOString(), ...counts, autopilotProjects, projects: activeProjects };
+  }
+
+  getProjectMemory(projectId: string) {
+    if (!this.ledger.db.prepare('SELECT 1 FROM projects WHERE id=?').get(projectId)) throw new ApiError(404, 'Project not found');
+    try { return readMemory(this.ledger.docsDir, projectId); }
+    catch { throw new ApiError(404, 'Project memory unavailable'); }
+  }
+
+  submitRequest(data: Record<string, unknown>) {
+    const projectId = stringField(data, 'projectId', 200);
+    const prompt = stringField(data, 'prompt', 16000);
+    const mode = data.mode === undefined ? 'auto' : data.mode;
+    if (mode !== 'auto' && mode !== 'grill') throw new ApiError(400, 'Invalid mode');
+    const maxRounds = integer(data.maxRounds ?? 5, 'maxRounds', mode === 'grill' ? 2 : 1, 20);
+    const id = randomUUID();
+    const now = Date.now();
+    const result = writeTransaction(this.ledger.db, () => {
+      if (!this.ledger.db.prepare("SELECT 1 FROM projects WHERE id=? AND status='active'").get(projectId)) {
+        throw new ApiError(404, 'Active project not found');
+      }
+      this.ledger.db.prepare(`INSERT INTO plan_requests(id,project_id,prompt,mode,max_rounds,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?)`).run(id, projectId, prompt, mode, maxRounds, now, now);
+      requestEvent(this.ledger, id, now, 'request.submitted', { projectId, mode, maxRounds });
+      return this.getRequest(id);
+    });
+    this.notify();
+    this.hooks.taskEnqueued?.();
+    return result;
+  }
+
+  getRequest(id: string) {
+    const row = this.ledger.db.prepare(`SELECT ${requestFields} FROM plan_requests WHERE id=?`).get(id);
+    if (!row) throw new ApiError(404, 'Request not found');
+    return requestRow(row);
+  }
+
+  listRequests(data: Record<string, unknown>) {
+    const project = data.projectId === undefined ? null : stringField(data, 'projectId', 200);
+    const status = data.status === undefined ? null : stringField(data, 'status');
+    if (status && !statuses.includes(status)) throw new ApiError(400, 'Invalid request status');
+    return this.ledger.db.prepare(`SELECT ${requestFields} FROM plan_requests WHERE (? IS NULL OR project_id=?)
+      AND (? IS NULL OR status=?) ORDER BY created_at DESC,rowid DESC LIMIT ?`)
+      .all(project, project, status, status, integer(data.limit ?? 100, 'limit', 1, 1000)).map(requestRow);
+  }
+
+  cancelRequest(id: string) {
+    const now = Date.now();
+    const result = writeTransaction(this.ledger.db, () => {
+      const request = this.getRequest(id);
+      const row = this.ledger.db.prepare(`UPDATE plan_requests SET status='cancelled',lease_owner=NULL,lease_expires_at=NULL,
+        updated_at=? WHERE id=? AND status IN ('queued','planning','needs_clarification') RETURNING decision_card_id`).get(now, id);
+      if (!row) {
+        if (request.status === 'cancelled') return request;
+        throw new ApiError(409, 'Request already settled');
+      }
+      if (row.decision_card_id) {
+        this.ledger.db.prepare("UPDATE decision_cards SET status='superseded' WHERE id=? AND status='open'").run(row.decision_card_id);
+        this.ledger.appendEvent({ ts: now, entityType: 'decision', entityId: String(row.decision_card_id),
+          eventType: 'decision.superseded', payload: { requestId: id, reason: 'request_cancelled' } });
+      }
+      requestEvent(this.ledger, id, now, 'request.cancelled', {});
+      return this.getRequest(id);
+    });
+    this.notify();
+    this.hooks.taskEnqueued?.();
+    return result;
   }
 
   listProjects() {
@@ -268,12 +342,8 @@ export class KernelApiService {
     const result = writeTransaction(this.ledger.db, () => {
       if (!this.ledger.db.prepare('SELECT 1 FROM projects WHERE id=?').get(projectId)) throw new ApiError(404, 'Project not found');
       if (this.ledger.db.prepare('SELECT 1 FROM tasks WHERE id=?').get(id)) throw new ApiError(409, 'Task already exists');
-      const task = this.ledger.db.prepare(`INSERT INTO tasks
-        (id,project_id,title,spec_json,priority,queue_order,max_rework,created_at,updated_at)
-        VALUES (?,?,?,?,?,(SELECT COALESCE(MAX(queue_order),0)+1 FROM tasks),?,?,?) RETURNING ${taskFields}`)
-        .get(id, projectId, title, spec, priority, maxRework, now, now);
-      this.ledger.appendEvent({ ts: now, entityType: 'task', entityId: id, taskId: id, fencingToken: 0,
-        eventType: 'task.enqueued', payload: { projectId, title, priority } });
+      this.state.enqueue({ id, projectId, title, spec, priority, maxRework }, now);
+      const task = this.ledger.db.prepare(`SELECT ${taskFields} FROM tasks WHERE id=?`).get(id);
       return { ...task, spec: jsonColumn(task?.spec), verdictEvidence: null };
     });
     this.notify();
@@ -322,9 +392,13 @@ export class KernelApiService {
         WHERE id=? AND status='open' RETURNING ${cardFields}`).get(answer, now, id);
       this.ledger.appendEvent({ ts: now, entityType: 'decision', entityId: id, taskId: typeof card.taskId === 'string' ? card.taskId : null,
         eventType: 'decision.answered', payload: { answer, projectId: String(card.projectId) } });
+      if (card.kind === 'plan_clarification') resumeRequest(this.ledger, id, answer, now);
       return { ...updated, options: jsonColumn(updated?.options) };
     });
     this.notify();
+    if ('kind' in result && result.kind === 'plan_clarification' && 'projectId' in result) {
+      flushMemory(this.ledger, String(result.projectId));
+    }
     this.hooks.decisionAnswered?.();
     return result;
   }

@@ -132,7 +132,12 @@ export function createKernelApiServer(options: KernelApiOptions) {
       return;
     }
     if (method === 'GET') {
+      const memory = /^\/api\/projects\/([^/]+)\/memory$/.exec(path);
+      if (memory) { json(response, 200, service.getProjectMemory(idFromPath(memory[1]!))); return; }
+      const plan = /^\/api\/requests\/([^/]+)$/.exec(path);
+      if (plan) { json(response, 200, service.getRequest(idFromPath(plan[1]!))); return; }
       switch (path) {
+        case '/api/requests': json(response, 200, service.listRequests(query)); return;
         case '/health': json(response, 200, service.health()); return;
         case '/api/projects': json(response, 200, service.listProjects()); return;
         case '/api/tasks': json(response, 200, service.listTasks(query)); return;
@@ -151,6 +156,9 @@ export function createKernelApiServer(options: KernelApiOptions) {
       return;
     }
     if (method === 'POST') {
+      if (path === '/api/requests') { json(response, 201, service.submitRequest(object(await readBody(request)))); return; }
+      const cancel = /^\/api\/requests\/([^/]+)\/cancel$/.exec(path);
+      if (cancel) { request.resume(); json(response, 200, service.cancelRequest(idFromPath(cancel[1]!))); return; }
       if (path === '/api/projects') { json(response, 201, service.registerProject(object(await readBody(request)))); return; }
       if (path === '/api/tasks') { json(response, 201, service.enqueueTask(object(await readBody(request)))); return; }
       const action = /^\/api\/tasks\/([^/]+)\/(defer|pause|resume|cancel|fail)$/.exec(path);

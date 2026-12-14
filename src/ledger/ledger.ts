@@ -29,7 +29,7 @@ export class Ledger {
   readonly path: string;
   readonly db: DatabaseSync;
 
-  constructor(path: string) {
+  constructor(path: string, readonly docsDir = process.env.KERNEL_PROJECT_DOCS_DIR || '/srv/kernel/projects') {
     this.path = resolve(path);
     try {
       closeSync(openSync(this.path, 'wx', 0o600));

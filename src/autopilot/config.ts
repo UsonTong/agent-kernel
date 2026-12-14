@@ -65,7 +65,7 @@ export function readAutopilotConfig(env: NodeJS.ProcessEnv): AutopilotConfig {
     reviewTimeoutMs: milliseconds(env, 'KERNEL_AUTOPILOT_REVIEW_TIMEOUT_MS', 20 * 60_000, 60_000, 3 * 3_600_000),
     reviewerProviders: csv(env.KERNEL_AUTOPILOT_REVIEWERS ?? 'claude,antigravity,codex'),
     reviewerExclude: csv(env.KERNEL_AUTOPILOT_REVIEWER_EXCLUDE ?? DEFAULT_REVIEWER_EXCLUDE.join(',')),
-    fallbackProviders: csv(env.KERNEL_AUTOPILOT_FALLBACK_PROVIDERS ?? 'codex,claude'),
+    fallbackProviders: csv(env.KERNEL_AUTOPILOT_FALLBACK_PROVIDERS ?? 'codex,claude,antigravity'),
     defaultRoutes, maxPerProvider,
     mailboxWorktree: env.KERNEL_ORCA_MAILBOX_WORKTREE?.trim() || undefined,
   };

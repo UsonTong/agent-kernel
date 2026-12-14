@@ -56,9 +56,11 @@ export async function sampleWorker(orca: WorkerObserver, dispatchId: string, row
     row.terminalState, row.lastActivityAt, row.lastActiveAt, row.lastOutputAt, row.updatedAt, output?.text, messages])).digest('hex');
   // Match a provider diagnostic, never a rate limit mentioned in the task brief or a tool result.
   const last = Array.isArray(messages) ? record(messages.at(-1)) : undefined;
-  const diagnostic = last?.role === 'assistant' && Array.isArray(last.blocks)
+  const diagnostic = (last?.role === 'assistant' || last?.role === 'system') && Array.isArray(last.blocks)
     ? last.blocks.map((block) => string(record(block)?.text) ?? '').join('\n') : output?.text ?? '';
   const tail = diagnostic.trim().split(/\r?\n/).at(-1) ?? '';
   const rateLimited = /^[⎿❯⚠!✻]*\s*(?:API Error:\s*429\b|HTTP(?:\/\d(?:\.\d)?)? 429\b|429 Too Many Requests\b)/i.test(tail);
-  return { fingerprint, rateLimited };
+  // Structured Orca chats surface provider retries as system blocks.
+  const http = /^(?:Last error:\s*)?(?:API Error:\s*|HTTP(?:\/\d(?:\.\d)?)?\s+)(401|403|429|50[0234])\b/i.exec(tail);
+  return { fingerprint, rateLimited: rateLimited || http?.[1] === '429', httpStatus: http ? Number(http[1]) : undefined };
 }

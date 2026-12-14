@@ -1,3 +1,5 @@
+import { Planner } from '../planner/worker.js';
+import { flushMemory } from '../planner/memory.js';
 import type { HostRunner } from '../orca/windows.js';
 import { withKernelGit } from '../handoff/git.js';
 import type { JsonValue } from '../ledger/events.js';
@@ -27,6 +29,7 @@ import { createOrcaReviewer, type ReviewContext } from './reviewer.js';
 import { parseTaskSpec, type TaskSpec } from './spec.js';
 
 export interface AutopilotOrca extends WorkerObserver {
+  removeWorktree?(selector: string, options: { force: boolean; deleteBranch: boolean }): Promise<unknown>;
   worktreeBranch?(selector: string): Promise<string>;
   findRepoId(repoPath: string, selector?: string): Promise<string | undefined>;
   startWorker(request: WorkerStartRequest): Promise<OrcaWorkerHandle>;
@@ -157,6 +160,7 @@ export function verdictReasons(evidence: VerificationEvidence): string[] {
 export class Autopilot {
   readonly ownerId: string;
   private readonly state: TaskStateMachine;
+  private readonly planner: Planner;
   private readonly scheduler: Scheduler;
   private readonly clock: () => number;
   private readonly leaseDurationMs: number;
@@ -182,6 +186,8 @@ export class Autopilot {
     }
     this.state = new TaskStateMachine(ledger);
     this.budget = options.budgets ? new ProviderBudget(ledger, options.budgets) : undefined;
+    this.planner = new Planner(ledger, options, this.clock, env => this.client(env),
+      provider => this.availability(provider), env => this.rememberMailbox(env));
     this.scheduler = new Scheduler(ledger, {
       ownerId: this.ownerId, leaseDurationMs: this.leaseDurationMs, projectIds: options.projectIds,
       ...(options.maxGlobalCoding === undefined ? {} : { maxGlobalCoding: options.maxGlobalCoding }),
@@ -247,6 +253,8 @@ export class Autopilot {
     await guard('fence', () => this.fenceStaleWorkers());
     await guard('collect', async () => { report.messages = await this.collect(); });
     await guard('decisions', async () => { report.relayed = await this.applyDecisions(); });
+    await guard('memory', () => flushMemory(this.ledger));
+    await guard('planner', () => this.planner.tick((key, op) => this.track(key, op)));
     await guard('dispatch', () => { report.dispatched = this.dispatch(); });
     return report;
   }
@@ -699,6 +707,9 @@ export class Autopilot {
         if (pendingDecisionId) throw new BranchDeliveryError({ repoPath: task.repoPath, branch: `kernel/${task.taskId}`, commit: headCommit },
           new Error('No original repository is configured for this project'));
         this.state.completeVerifiedTask(task.taskId, executionResult, summary, this.credentials(task));
+      }
+      if (origin) {
+        try { flushMemory(this.ledger, task.projectId); } catch (error) { this.options.onError?.(error); }
       }
     } catch (error) {
       if (!(error instanceof BranchDeliveryError)) throw error;

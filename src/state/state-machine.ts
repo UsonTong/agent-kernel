@@ -91,6 +91,18 @@ function assertLease(task: TaskLeaseState, opts: TransitionOptions, nowMs: numbe
 export class TaskStateMachine {
   constructor(private readonly ledger: Ledger) {}
 
+  enqueue(input: { id: string; projectId: string; title: string; spec: string; priority: number; maxRework: number }, now: number) {
+    const { id, projectId, title, spec, priority, maxRework } = input;
+    writeTransaction(this.ledger.db, () => {
+      this.ledger.db.prepare(`INSERT INTO tasks
+        (id,project_id,title,spec_json,priority,queue_order,max_rework,created_at,updated_at)
+        VALUES (?,?,?,?,?,(SELECT COALESCE(MAX(queue_order),0)+1 FROM tasks),?,?,?)`)
+        .run(id, projectId, title, spec, priority, maxRework, now, now);
+      this.ledger.appendEvent({ ts: now, entityType: 'task', entityId: id, taskId: id, fencingToken: 0,
+        eventType: 'task.enqueued', payload: { projectId, title, priority } });
+    });
+  }
+
   getTask(taskId: string): TaskLeaseState {
     const task = this.ledger.db.prepare(`SELECT ${taskFields} FROM tasks WHERE id = ?`).get(taskId);
     if (!task) throw new TaskNotFoundError(taskId);

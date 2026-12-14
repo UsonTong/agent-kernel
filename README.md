@@ -4,6 +4,22 @@
 
 方案与任务计划：C:\Users\SC990785\Documents\UT\研究报告\2026-12-11_无头编排内核_最终方案与任务计划.md
 
+## 无头规划与项目档案
+
+为启用的项目准备 `KERNEL_PROJECT_DOCS_DIR/<projectId>/{PROFILE,STATE,DECISIONS}.md`。默认根目录为 `/srv/kernel/projects`，仅服务账号可写。分别写明项目定位、红线与验收基线，当前进度与阻塞，以及按时间追加的决策。缺档时规划失败，避免在缺少约束时派活。HTTP 和 MCP 仅提供读取接口。
+
+| HTTP | MCP | 参数 |
+| --- | --- | --- |
+| GET /api/projects/:id/memory | get_project_memory | projectId |
+| POST /api/requests | submit_request | projectId、prompt，可选 mode（auto 或 grill）、maxRounds（默认 5） |
+| GET /api/requests | list_requests | 可按 projectId、status 过滤，limit 默认 100 |
+| GET /api/requests/:id | get_request | requestId |
+| POST /api/requests/:id/cancel | cancel_request | requestId，仅限未结案请求 |
+
+`kernel_status.planRequests` 按状态计数。`poll_events` 中的 `request.*` 使用请求 ID 作为 entityId。Autopilot 从启用项目中按项目串行派发短命只读工位。优先读取项目覆写的 planner，再读 roles.planner、frontend 和后备提供方。仅允许 codex、claude、antigravity。无健康候选时等待冷却结束。
+
+grill 首轮必须澄清。用 `list_decisions` 查询 `plan_clarification`，向 `answer_decision` 提交 decisionId 和 answer。可填“推荐”、从 1 开始的选项序号、完整选项或自由答复。答案写入 DECISIONS 后自动进入下一轮。只读答复直接 answered，变更计划原子入队并返回 planned 与 enqueuedTaskIds。规划及已验证分支交付自动追加 STATE。已入队任务沿用现有任务接口管理。
+
 ## 自动派活（autopilot）
 
 常驻服务（`serve`）除 API 和对账循环外还启动自动派活循环：定时（默认 20 秒）跑一轮，`enqueue_task` / `POST /api/tasks` 入队和 `answer_decision` 答卡时立即再跑一轮。全程不需要手动命令，也绝不合并到默认分支。
@@ -53,7 +69,7 @@ worker 收到的说明由 title、spec 和项目契约拼成，包含目标、�
 
 1. 基础路由：项目 `routes[kind]`；没有时 `test`/`research`/`frontend` 退到项目 `routes.backend`；项目没有路由时用默认路由 `backend→codex`、`test→codex`、`frontend→claude`、`research→claude`（`KERNEL_AUTOPILOT_DEFAULT_ROUTES` 可改，JSON，如 `{"research":{"provider":"antigravity"}}`）。项目路由可登记 `research` 键。
 2. spec 显式覆写优先：给了 `provider` 时只沿用同一家的 model/effort；只给 `model`/`effort` 时套在基础路由的 provider 上。Orca 要求 `--effort` 必须配 `--model`，没有 model 时不传 effort。
-3. 派活前查额度：provider 处于冷却（账本 `routing.cooldown_set`）就不派。配置了预算（`ProviderBudget`）时同时查日/周预算。被挡时按 `KERNEL_AUTOPILOT_FALLBACK_PROVIDERS`（默认 `codex,claude`）换家，换家时不带原 model/effort，事件记 `fallbackFrom`；spec 显式指定 provider 的任务不换家，等冷却结束。
+3. 派活前查额度：provider 处于冷却（账本 `routing.cooldown_set`）就不派。配置了预算（`ProviderBudget`）时同时查日/周预算。被挡时按 `KERNEL_AUTOPILOT_FALLBACK_PROVIDERS`（默认 `codex,claude,antigravity`）换家，换家时不带原 model/effort，事件记 `fallbackFrom`；spec 显式指定 provider 的任务不换家，等冷却结束。
 4. 失败处理（`failures.ts` 的动作）：
    - 认证失效或未知故障触发 `trip_circuit`，提供方冷却 1 小时，写 `circuit.tripped`。明确的认证拒绝可自动换家。交互式启动阻塞（`start-blocked`）或未知故障仍开卡，选择返工后重新路由。
    - 额度耗尽 → `handoff_or_cooldown`：冷却到报错给的重置时间（没有就 1 小时），任务退回 rework_queued（不计返工），下一轮自动换家，新 worker 从原任务分支继续。
@@ -83,7 +99,7 @@ worker_done 后在任务分支的最新提交上跑 `verifyCommit` 全套：有�
 | `KERNEL_AUTOPILOT_REVIEW_TIMEOUT_MS` | `1200000` | 等审查员回复的上限，超时判未验证。 |
 | `KERNEL_AUTOPILOT_REVIEWERS` | `claude,codex` | 审查员候选顺序；接入模型设置时接在 council 之后作后备。 |
 | `KERNEL_AUTOPILOT_REVIEWER_EXCLUDE` | `grok` | 永不担任审查员的 provider，逗号分隔，同时作用于 council 和后备列表；设为空值则不排除。 |
-| `KERNEL_AUTOPILOT_FALLBACK_PROVIDERS` | `codex,claude` | 换家顺序。 |
+| `KERNEL_AUTOPILOT_FALLBACK_PROVIDERS` | `codex,claude,antigravity` | 换家顺序。 |
 | `KERNEL_AUTOPILOT_DEFAULT_ROUTES` | 见上 | 项目没有路由时的默认路由。 |
 | `KERNEL_AUTOPILOT_MAX_PER_PROVIDER` | `2` | 每家同时运行的写代码 worker 上限（1 或 2）。 |
 | `KERNEL_ORCA_MAILBOX_WORKTREE` | 第一个启用项目的 `path:<repo_path>` | 内核 mailbox 终端所在的 Orca 工作区。 |

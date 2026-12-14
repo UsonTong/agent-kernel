@@ -11,6 +11,13 @@ function tools(service: KernelApiService) {
   }
   return new Map(Object.entries({
     kernel_status: tool('Read kernel health and counts', {}, [], () => service.health()),
+    get_project_memory: tool('Read profile, state and decisions', { projectId: str }, ['projectId'],
+      a => service.getProjectMemory(stringField(a, 'projectId'))),
+    submit_request: tool('Plan a request, optionally clarifying first', { projectId: str, prompt: str,
+      mode: { type: 'string', enum: ['auto','grill'] }, maxRounds: num }, ['projectId','prompt'], a => service.submitRequest(a)),
+    list_requests: tool('List planning requests', { projectId: str, status: str, limit: num }, [], a => service.listRequests(a)),
+    get_request: tool('Read a planning request', { requestId: str }, ['requestId'], a => service.getRequest(stringField(a, 'requestId'))),
+    cancel_request: tool('Cancel an unsettled request', { requestId: str }, ['requestId'], a => service.cancelRequest(stringField(a, 'requestId'))),
     list_projects: tool('List registered projects', {}, [], () => service.listProjects()),
     register_project: tool('Register a project in the ledger', {
       id: str, name: str, repoPath: str, defaultBranch: str, verifyCommand: str, maxConcurrency: num,

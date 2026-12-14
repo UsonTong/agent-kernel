@@ -1,0 +1,259 @@
+import { randomUUID } from 'node:crypto';
+import type { AutopilotOptions, AutopilotOrca } from '../autopilot/autopilot.js';
+import { projectModels, readModelSettings } from '../autopilot/model-settings.js';
+import { syncProjectBaseline } from '../autopilot/origin.js';
+import { parseTaskSpec } from '../autopilot/spec.js';
+import { withKernelGit } from '../handoff/git.js';
+import type { Ledger } from '../ledger/ledger.js';
+import { writeTransaction } from '../ledger/transaction.js';
+import { observeDispatch, sampleWorker, waitingForHuman } from '../orca/observation.js';
+import { OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError } from '../orca/runner.js';
+import { recordProviderCooldown } from '../routing/budget.js';
+import { classifyFailure } from '../routing/failures.js';
+import { chooseRoute, type ProviderAvailability, type Route } from '../routing/router.js';
+import { flushMemory, readMemory } from './memory.js';
+import { parsePlan, plannerBrief } from './protocol.js';
+import { fenced, requestEvent, settleRequest, type RequestLease } from './requests.js';
+import { migratePlanner } from './schema.js';
+
+type Project = { id: string; repo: string; branch: string; target: string; selector: string | null };
+const fields = `id,project_id AS projectId,fencing_token AS token,lease_owner AS owner,round,max_rounds AS maxRounds,
+  mode,prompt,provider,active_environment AS environment,active_dispatch_id AS dispatch,run_id AS run,
+  workspace,base_commit AS base,updated_at AS updatedAt`;
+
+function route(options: AutopilotOptions, projectId: string, available: ProviderAvailability) {
+  const allowed = (name: string) => ['codex','claude','antigravity'].includes(name);
+  const fallbackProviders = (options.router?.fallbackProviders ?? ['codex','claude','antigravity']).filter(allowed);
+  const models = options.modelSettingsPath ? projectModels(readModelSettings(options.modelSettingsPath, fallbackProviders[0] ?? 'codex'), projectId) : undefined;
+  const preferred = models?.planner ?? models?.frontend ?? { provider: fallbackProviders[0] ?? 'codex' };
+  const decision = chooseRoute(parseTaskSpec({ kind: 'research' }, 'Planner'), null, {
+    defaultRoutes: { research: preferred }, fallbackProviders,
+    availability: provider => allowed(provider) ? available(provider) : { allowed: false, reason: 'excluded' },
+  });
+  const chosen = decision.route;
+  if (models && chosen?.fallbackFrom) {
+    const mapped = [models.backend, models.frontend].find(m => m.provider === chosen.provider);
+    if (mapped) Object.assign(chosen, mapped);
+  }
+  return decision;
+}
+
+class Unavailable extends Error {}
+const pathOf = (workspace: string) => workspace.slice(workspace.indexOf('::') + 2);
+
+export class Planner {
+  private readonly owner = randomUUID();
+  private readonly samples = new Map<string, { fingerprint: string; since: number }>();
+  private readonly leaseMs: number;
+  constructor(private ledger: Ledger, private options: AutopilotOptions, private now: () => number,
+    private client: (environment: string) => AutopilotOrca, private available: ProviderAvailability,
+    private remember: (environment: string) => Promise<void>) {
+    migratePlanner(ledger);
+    this.leaseMs = options.leaseDurationMs ?? 900_000;
+  }
+
+  tick(track: (key: string, operation: () => Promise<void>) => void) {
+    const projects = this.ledger.db.prepare(`SELECT id,repo_path AS repo,default_branch AS branch,execution_environment AS target,
+      orca_repo AS selector FROM projects p WHERE EXISTS (SELECT 1 FROM plan_requests r WHERE r.project_id=p.id
+      AND (r.active_dispatch_id IS NOT NULL OR r.status='planning' OR (p.status='active' AND r.status='queued')))`).all() as Project[];
+    for (const project of projects) {
+      if (this.options.projectIds.includes(project.id)) track('planner:' + project.id, () => this.advance(project));
+    }
+  }
+
+  private async advance(project: Project) {
+    const { db } = this.ledger;
+    const now = this.now();
+    const current = db.prepare(`SELECT ${fields},status,lease_expires_at AS expires FROM plan_requests WHERE project_id=?
+      AND (status='planning' OR active_dispatch_id IS NOT NULL) ORDER BY status='planning' LIMIT 1`).get(project.id) as
+        (RequestLease & { status: string; expires: number }) | undefined;
+    if (current) {
+      if (current.status !== 'planning') return this.cleanup(current);
+      if (current.expires <= now) {
+        writeTransaction(db, () => {
+          if (db.prepare(`UPDATE plan_requests SET status='queued',lease_owner=NULL,lease_expires_at=NULL,updated_at=?
+            WHERE id=? AND status='planning' AND fencing_token=? AND lease_expires_at<=?`).run(now, current.id, current.token, now).changes) {
+            requestEvent(this.ledger, current.id, now, 'request.lease_expired', {});
+          }
+        });
+        return;
+      }
+      if (current.owner !== this.owner || !current.dispatch) return;
+      if (!fenced(this.ledger, current, now, () => db.prepare('UPDATE plan_requests SET lease_expires_at=? WHERE id=?')
+        .run(now + this.leaseMs, current.id))) return;
+      return this.collect(current);
+    }
+    flushMemory(this.ledger, project.id);
+    const claim = writeTransaction(db, () => {
+      const row = db.prepare(`SELECT id FROM plan_requests WHERE project_id=? AND status='queued'
+        AND NOT EXISTS (SELECT 1 FROM plan_requests WHERE project_id=? AND (status='planning' OR active_dispatch_id IS NOT NULL))
+        ORDER BY created_at,rowid LIMIT 1`).get(project.id, project.id);
+      if (!row) return;
+      const { route: choice, blocked } = route(this.options, project.id, this.available);
+      if (!choice) return;
+      const r = db.prepare(`UPDATE plan_requests SET status='planning',fencing_token=fencing_token+1,lease_owner=?,
+        lease_expires_at=?,provider=?,model=?,active_environment=?,updated_at=? WHERE id=? RETURNING ${fields}`)
+        .get(this.owner, now + this.leaseMs, choice.provider, choice.model ?? null, project.target, now, row.id!) as RequestLease;
+      if (choice.fallbackFrom) requestEvent(this.ledger, r.id, now, 'routing.provider_switched',
+        { from: choice.fallbackFrom, to: choice.provider, reason: blocked[0]!.reason, blocked, role: 'planner' });
+      requestEvent(this.ledger, r.id, now, 'request.planning_started',
+        { provider: choice.provider, model: choice.model ?? null, environment: project.target, round: r.round });
+      return { r, choice };
+    });
+    if (claim) await this.start(project, claim.r, claim.choice);
+  }
+
+  private async start(project: Project, r: RequestLease, choice: Route) {
+    const { db, docsDir } = this.ledger;
+    const origin = this.options.projectOrigins?.get(project.id);
+    let starting = false;
+    const name = 'plan-' + r.id + '-' + r.token;
+    let repo: string | undefined;
+    try {
+      const orca = this.client(r.environment);
+      const remote = r.environment !== 'wsl-local';
+      if (remote && (!origin || !project.selector)) throw new Error('Missing host origin');
+      const source = remote ? origin!.repoPath : project.repo;
+      repo = await orca.findRepoId(source, project.selector ?? undefined);
+      if (!repo) throw new Error('Planner repository mismatch');
+      const base = origin ? (await syncProjectBaseline(project.repo, project.branch, origin, this.options.tempRoot)).commit
+        : await withKernelGit(this.options.tempRoot, git => git.commitOid(project.repo, 'refs/heads/' + project.branch));
+      const history = db.prepare(`SELECT payload_json FROM events WHERE entity_type='request' AND entity_id=?
+        AND event_type='request.clarification_answered' ORDER BY seq`).all(r.id).map(row => JSON.parse(String(row.payload_json)));
+      const spec = plannerBrief(r, readMemory(docsDir, project.id), history);
+      if (!fenced(this.ledger, r, this.now(), () => true)) return;
+      starting = true;
+      const worker = await orca.startWorker({
+        taskId: 'planner:' + r.id, fencingToken: r.token, agent: choice.provider,
+        ...(choice.model ? { model: choice.model } : {}), ...(choice.effort ? { effort: choice.effort } : {}),
+        worktree: 'new-top-level', repo: 'id:' + repo, baseBranch: base, name,
+        taskTitle: 'Planner ' + r.id, spec, setup: 'skip', startTimeoutMs: 90_000, keepOpen: true,
+      });
+      starting = false;
+      r.dispatch = worker.dispatchId;
+      const workspace = worker.worktree;
+      if (!workspace?.startsWith(repo + '::')
+        || pathOf(workspace).replaceAll('\\','/').toLowerCase() === source.replaceAll('\\','/').toLowerCase()
+        || !/^(\/|[A-Za-z]:[\\/])/.test(pathOf(workspace))) throw new Error('Unsafe Planner workspace');
+      r.workspace = workspace;
+      if (!worker.runId) throw new Error('Missing Planner run');
+      const now = this.now();
+      const saved = fenced(this.ledger, r, now, () => {
+        db.prepare(`UPDATE plan_requests SET active_dispatch_id=?,workspace=?,base_commit=?,run_id=?,updated_at=?
+          WHERE id=?`).run(worker.dispatchId, workspace, base, worker.runId!, now, r.id);
+        requestEvent(this.ledger, r.id, now, 'request.dispatched',
+          { dispatchId: worker.dispatchId, runId: worker.runId!, workspace, base });
+        return true;
+      });
+      if (!saved) await this.cleanup(r);
+      else await this.remember(r.environment).catch(error => this.options.onError?.(error));
+    } catch (error) {
+      if (error instanceof OrcaWorkerBlockedError || error instanceof OrcaStartOutcomeUnknownError) {
+        r.dispatch = error.dispatchId ?? null;
+        // A blocked startup can already own a checkout. Recover its exact
+        // identity before releasing the dispatch, never guess a removal path.
+        if (r.dispatch && repo) {
+          const row = await this.client(r.environment).showWorker?.(r.dispatch).catch(() => undefined);
+          if (typeof row?.workspace === 'string' && row.workspace.startsWith(repo + '::')
+            && row.workspace.replaceAll('\\','/').endsWith('/' + name)) r.workspace = row.workspace;
+        }
+      }
+      this.fail(r, error, starting);
+      if (r.dispatch) await this.cleanup(r);
+    }
+  }
+
+  private async collect(r: RequestLease) {
+    const orca = this.client(r.environment);
+    const { db } = this.ledger;
+    const stall = this.options.workerStallMs ?? 1_200_000;
+    let finished = false;
+    try {
+      const chain = orca.showWorker ? await observeDispatch(orca, r.dispatch!, r.run) : undefined;
+      if (chain && chain.ids.length > 1) {
+        const dispatch = chain.worker.dispatchId;
+        if (!fenced(this.ledger, r, this.now(), () => {
+          requestEvent(this.ledger, r.id, this.now(), 'request.handed_on', { ids: chain.ids });
+          return db.prepare('UPDATE plan_requests SET active_dispatch_id=? WHERE id=?').run(dispatch, r.id);
+        })) return;
+        r.dispatch = dispatch;
+      }
+      const reply = (await orca.peekRunMessages(r.run!)).find(event => event.dispatchId === r.dispatch);
+      if (!reply) {
+        const row = chain?.worker.row ?? {};
+        if (waitingForHuman(row)) throw new Unavailable('start-blocked');
+        const sample = await sampleWorker(orca, r.dispatch!, row);
+        if (sample.httpStatus) throw new Unavailable('HTTP ' + sample.httpStatus);
+        if (sample.rateLimited) throw new Unavailable('HTTP 429');
+        const old = this.samples.get(r.id);
+        const now = this.now();
+        if (old?.fingerprint !== sample.fingerprint) this.samples.set(r.id, { fingerprint: sample.fingerprint, since: now });
+        if ((old?.fingerprint === sample.fingerprint && now - old.since >= stall) || now - r.updatedAt >= 3 * stall) {
+          throw new Unavailable('Planner stalled');
+        }
+        if (['failed','lost','stopped','blocked'].includes(String(row.state))) throw new Unavailable('Planner unavailable');
+        return;
+      }
+      finished = true;
+      await orca.stopWorker(r.dispatch!).catch(() => undefined);
+      const path = pathOf(r.workspace!);
+      const host = this.options.targets?.get(r.environment)?.host;
+      const inspection = host ? await host.inspect(path) : await withKernelGit(this.options.tempRoot, async git => ({
+        clean: await git.isClean(path), head: await git.commitOid(path, 'HEAD'),
+      }));
+      if (!inspection.clean || inspection.head !== r.base) throw new Error('Planner violated read-only workspace');
+      if (!fenced(this.ledger, r, this.now(), () => {
+        requestEvent(this.ledger, r.id, this.now(), 'request.workspace_checked',
+          { dispatchId: r.dispatch, head: inspection.head, clean: true });
+        return true;
+      })) return;
+      if (reply.type !== 'worker_done' || reply.payload.outcome === 'failed') {
+        throw new Unavailable([reply.stopReason, reply.subject, reply.body].join(' '));
+      }
+      const plan = parsePlan(reply.body ?? '');
+      settleRequest(this.ledger, r, this.now(), plan);
+    } catch (error) {
+      if (!finished && !(error instanceof Unavailable) && this.now() - r.updatedAt < stall) throw error;
+      this.fail(r, error, !finished || error instanceof Unavailable);
+      finished = true;
+    } finally {
+      if (finished) await this.cleanup(r);
+    }
+    flushMemory(this.ledger, r.projectId);
+  }
+
+  private fail(r: RequestLease, error: unknown, retry: boolean) {
+    const now = this.now();
+    const { db } = this.ledger;
+    fenced(this.ledger, r, now, () => {
+      const message = error instanceof Error ? error.message : '';
+      const status = /\b(?:HTTP|status|API Error:)\s+(401|403|429|50[0234])\b/i.exec(message)?.[1];
+      const classification = classifyFailure({ provider: r.provider, message,
+        ...(/\b429\b/.test(message) ? { httpStatus: 429 } : {}) }).category;
+      const category = status === '403' ? 'auth_invalid' : classification === 'unknown' ? 'provider_unavailable' : classification;
+      if (retry) {
+        const times = this.options.cooldownMs;
+        const delay = category === 'quota_exhausted' ? times?.quota : category === 'rate_limited' ? times?.rateLimit : times?.circuit;
+        recordProviderCooldown(this.ledger, r.provider, now + (delay ?? 900_000), now, { reason: category, role: 'planner', httpStatus: status ? Number(status) : null });
+      }
+      const detail = retry ? category : /^(Invalid Planner|Planner violated|Clarification round|Missing grill)/.test(message)
+        ? message : 'Planner setup or validation failed';
+      db.prepare(`UPDATE plan_requests SET status=?,lease_owner=NULL,lease_expires_at=NULL,error=?,updated_at=?,
+        active_dispatch_id=?,workspace=?,active_environment=? WHERE id=?`)
+        .run(retry ? 'queued' : 'failed', retry ? null : detail, now, r.dispatch, r.workspace, r.dispatch ? r.environment : null, r.id);
+      requestEvent(this.ledger, r.id, now, retry ? 'request.retry' : 'request.failed', { reason: detail, provider: r.provider });
+    });
+  }
+
+  private async cleanup(r: RequestLease) {
+    const orca = this.client(r.environment);
+    this.samples.delete(r.id);
+    if (r.dispatch) {
+      await orca.stopWorker(r.dispatch).catch(() => undefined);
+      await orca.releaseWorker(r.dispatch).catch(() => undefined);
+    }
+    if (r.workspace) await orca.removeWorktree?.('id:' + r.workspace, { force: true, deleteBranch: true });
+    this.ledger.db.prepare(`UPDATE plan_requests SET active_dispatch_id=NULL,active_environment=NULL,workspace=NULL,
+      base_commit=NULL,run_id=NULL WHERE id=? AND fencing_token=? AND status!='planning'`).run(r.id, r.token);
+  }
+}

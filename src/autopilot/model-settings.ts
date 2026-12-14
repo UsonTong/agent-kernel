@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import type { Route } from '../routing/router.js';
 
 type Role = 'backend' | 'frontend';
-type Roles = Record<Role, Route> & { council: Route[] };
+type Roles = Record<Role, Route> & { planner?: Route; council: Route[] };
 
 export interface ModelSettings {
   roles: Roles;
@@ -30,20 +30,26 @@ function council(value: unknown): Route[] {
   return value.map(route);
 }
 
-export function readModelSettings(path: string): ModelSettings {
+export function readModelSettings(path: string, plannerFallback?: string): ModelSettings {
   const data = object(JSON.parse(readFileSync(path, 'utf8')));
   const roles = object(data.roles);
+  function model(value: unknown): Route {
+    if (value === undefined && plannerFallback) return { provider: plannerFallback };
+    return route(value);
+  }
   const projectOverrides = new Map<string, Partial<Roles>>();
   for (const [projectId, entry] of Object.entries(object(data.projectOverrides ?? {}))) {
     const override = object(entry);
-    const selected = object(override.roles ?? override);
+    const selected = { ...override, ...object(override.roles ?? {}) };
     projectOverrides.set(projectId, {
+      ...(selected.planner === undefined ? {} : { planner: route(selected.planner) }),
       ...(selected.backend === undefined ? {} : { backend: route(selected.backend) }),
       ...(selected.frontend === undefined ? {} : { frontend: route(selected.frontend) }),
       ...(selected.council === undefined ? {} : { council: council(selected.council) }),
     });
   }
-  return { roles: { backend: route(roles.backend), frontend: route(roles.frontend), council: council(roles.council ?? []) }, projectOverrides };
+  return { roles: { ...(roles.planner === undefined ? {} : { planner: route(roles.planner) }),
+    backend: model(roles.backend), frontend: model(roles.frontend), council: council(roles.council ?? []) }, projectOverrides };
 }
 
 export function projectModels(settings: ModelSettings, projectId: string): Roles {
