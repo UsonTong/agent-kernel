@@ -1,3 +1,4 @@
+import type { HostRunner } from '../orca/windows.js';
 import { realpathSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { readSyncedProjectBaseline, type ProjectOrigin } from '../autopilot/origin.js';
@@ -97,7 +98,7 @@ export async function recordPilotBaseline(ledger: Ledger, projectId: string, inp
 
 const ownerId = 'kernel-pilot';
 const leaseDurationMs = 600_000;
-type ProbeOrca = Pick<OrcaAdapter, 'startWorker' | 'waitForWorkerSettlement'>;
+type ProbeOrca = Pick<OrcaAdapter, 'startWorker' | 'waitForWorkerSettlement'> & Partial<Pick<OrcaAdapter, 'findRepoId'>>;
 
 export function rejectUnstartedProbe(ledger: Ledger, taskId: string, detail: string) {
   return writeTransaction(ledger.db, () => {
@@ -119,29 +120,38 @@ export function rejectUnstartedProbe(ledger: Ledger, taskId: string, detail: str
   });
 }
 
-export async function runPilotProbe(ledger: Ledger, orca: ProbeOrca, taskId: string, worktree: string) {
+export async function runPilotProbe(ledger: Ledger, orca: ProbeOrca, taskId: string, worktree: string,
+  host?: HostRunner, origins?: ReadonlyMap<string, ProjectOrigin>) {
   const project = ledger.db.prepare(`
-    SELECT p.id AS projectId, p.repo_path AS repoPath, p.default_branch AS branch FROM projects p JOIN tasks t ON t.project_id=p.id
+    SELECT p.id AS projectId, p.repo_path AS repoPath, p.default_branch AS branch, p.execution_environment AS environment, p.orca_repo AS selector FROM projects p JOIN tasks t ON t.project_id=p.id
     WHERE t.id=? AND p.pilot_since IS NOT NULL AND json_extract(t.spec_json, '$.kind')='read_only_probe'
-  `).get(taskId) as { projectId: string; repoPath: string; branch: string } | undefined;
+  `).get(taskId) as { projectId: string; repoPath: string; branch: string; environment: string; selector: string | null } | undefined;
   if (!project) throw new Error('An enqueued pilot read-only probe is required');
-  const repoPath = realpathSync(project.repoPath);
+  const remote = project.environment !== 'wsl-local';
+  const origin = origins?.get(project.projectId);
+  const repoId = remote && origin && project.selector ? await orca.findRepoId?.(origin.repoPath, project.selector) : undefined;
+  if (remote && (!host || !origin || !repoId || worktree !== 'id:' + repoId + '::' + origin.repoPath)) {
+    throw new Error('Select the exact registered host checkout and configured runner');
+  }
+  const repoPath = remote ? origin!.repoPath : realpathSync(project.repoPath);
   if (!worktree.startsWith('id:') || worktree.split('::').at(-1) !== repoPath) {
     throw new Error('Select the registered pilot checkout by its exact Orca worktree ID');
   }
   return withKernelGit(undefined, async (git) => {
-    const baseCommit = await git.commitOid(repoPath, 'HEAD');
-    const branchHead = await git.commitOid(repoPath, `refs/heads/${project.branch}`);
+    const before = remote ? await host!.inspect(repoPath) : undefined;
+    const baseCommit = before?.head ?? await git.commitOid(repoPath, 'HEAD');
+    const branchHead = remote ? (await readSyncedProjectBaseline(project.repoPath, project.branch, origin!)).commit
+      : await git.commitOid(repoPath, `refs/heads/${project.branch}`);
     const baseline = ledger.db.prepare(`
       SELECT seq, json_extract(payload_json, '$.ok') AS ok FROM events WHERE entity_id=? AND entity_type='project'
       AND event_type='pilot.baseline_checked' AND json_extract(payload_json, '$.commit')=? ORDER BY seq DESC LIMIT 1
     `).get(project.projectId, baseCommit);
     const clean = async () => !(await git.run(repoPath, ['--no-optional-locks', 'status', '--porcelain=v1', '-z',
       '--untracked-files=all', '--ignored']));
-    if (branchHead !== baseCommit || !baseline || !(await clean())) {
+    if (branchHead !== baseCommit || !baseline || (before ? !before.clean || before.branch !== project.branch || baseline.ok !== 1 : !(await clean()))) {
       throw new Error('The clean pilot checkout must match a recorded integration-branch baseline');
     }
-    const files = (await git.run(repoPath, ['ls-files', '-z'])).split('\0').length - 1;
+    const files = before?.files ?? (await git.run(repoPath, ['ls-files', '-z'])).split('\0').length - 1;
     const state = new TaskStateMachine(ledger);
     const startedAt = Date.now();
     const { plan, execution, credentials } = writeTransaction(ledger.db, () => {
@@ -153,7 +163,7 @@ export async function runPilotProbe(ledger: Ledger, orca: ProbeOrca, taskId: str
       if (!plan) throw new Error(`Probe was not admitted (${tick.blockedReason ?? tick.skipped[0]?.reason ?? 'task ineligible'})`);
       const credentials = { ownerId, fencingToken: plan.task.fencingToken };
       const execution: ExecutionInput = { id: `${taskId}/${plan.task.fencingToken}`, provider: plan.provider, model: plan.model ?? null,
-        status: 'starting', worktreePath: repoPath, baseCommit, startedAt };
+        status: 'starting', executionEnvironment: project.environment, worktreePath: repoPath, baseCommit, startedAt };
       state.recordExecution(taskId, execution, { ...credentials, nowMs: startedAt });
       return { plan, execution, credentials };
     });
@@ -161,8 +171,9 @@ export async function runPilotProbe(ledger: Ledger, orca: ProbeOrca, taskId: str
       const worker = await orca.startWorker({
         taskId, fencingToken: credentials.fencingToken, agent: plan.provider, worktree,
         ...(plan.model ? { model: plan.model } : {}), ...(plan.effort ? { effort: plan.effort } : {}),
-        spec: 'Read-only smoke probe. Run git ls-files | wc -l and send worker_done with a sentence containing TRACKED_FILES=<integer>. Do not write, install, commit, or use external services.',
-        keepOpen: true,
+        spec: remote ? 'Read-only Windows probe. Only count files with (git ls-files | Measure-Object).Count and send worker_done with TRACKED_FILES=<integer>. No edits, builds, devices, ADB, network, or other repo operations.'
+          : 'Read-only smoke probe. Run git ls-files | wc -l and send worker_done with a sentence containing TRACKED_FILES=<integer>. Do not write, install, commit, or use external services.',
+        keepOpen: !remote,
       });
       execution.dispatchId = worker.dispatchId;
       execution.orcaRunId = worker.runId ?? null;
@@ -182,8 +193,10 @@ export async function runPilotProbe(ledger: Ledger, orca: ProbeOrca, taskId: str
     if (!receipt || receipt.type !== 'worker_done') throw new Error(`No worker_done for ${execution.dispatchId}`);
     const count = /\bTRACKED_FILES=(\d+)\b/.exec(receipt.body ?? '')?.[1];
     const reported = count === undefined ? null : Number(count);
+    const after = remote ? await host!.inspect(repoPath) : undefined;
     const passed = receipt.payload.outcome === 'succeeded' && reported === files
-      && await git.commitOid(repoPath, 'HEAD') === baseCommit && await clean();
+      && (after ? after.clean && after.branch === project.branch && after.head === baseCommit && after.files === files
+        : await git.commitOid(repoPath, 'HEAD') === baseCommit && await clean());
     const task = state.settleReadOnlyProbe(taskId, { ...execution, finishedAt: Date.now() }, { id: receipt.id, count: reported },
       passed, credentials);
     return { taskId, status: task.status, passed, baselinePassed: baseline.ok === 1,

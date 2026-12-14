@@ -14,8 +14,11 @@ function tools(service: KernelApiService) {
     list_projects: tool('List registered projects', {}, [], () => service.listProjects()),
     register_project: tool('Register a project in the ledger', {
       id: str, name: str, repoPath: str, defaultBranch: str, verifyCommand: str, maxConcurrency: num,
-      contract: obj, routes: obj, pilotSince: str,
+      contract: obj, routes: obj, pilotSince: str, execution_environment: str, orca_repo: str,
     }, ['name', 'repoPath', 'verifyCommand'], (a) => service.registerProject(a)),
+    update_project_target: tool('Set the execution environment for future dispatches', {
+      projectId: str, execution_environment: str, orca_repo: str,
+    }, ['projectId', 'execution_environment'], (a) => service.updateProjectTarget(stringField(a, 'projectId'), a)),
     list_tasks: tool('List tasks by project and status', { projectId: str, status: str }, [], (a) => service.listTasks(a)),
     enqueue_task: tool('Enqueue a task in a registered project', {
       id: str, projectId: str, title: str, spec: obj, priority: num, maxRework: num,

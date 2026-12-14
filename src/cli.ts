@@ -12,6 +12,8 @@ import { createKernelApiServer } from './api/server.js';
 import { acceptanceContract, object, stringField } from './api/service.js';
 import type { JsonValue } from './ledger/events.js';
 import { Ledger } from './ledger/ledger.js';
+import { WindowsRunner, type WindowsConfig } from './orca/windows.js';
+import { ExecFileOrcaCommandRunner } from './orca/runner.js';
 import { OrcaAdapter } from './orca/adapter.js';
 import { initializePilotSuites, recordPilotBaseline, rejectUnstartedProbe, runPilotProbe } from './ops/pilot.js';
 import { runDailySmoke, type DailySmokeReport } from './ops/smoke.js';
@@ -28,6 +30,18 @@ function required(env: NodeJS.ProcessEnv, key: string): string {
   return value;
 }
 
+function hostTargets(env: NodeJS.ProcessEnv) {
+  const config = JSON.parse(env.KERNEL_WINDOWS_TARGETS ?? '{}') as Record<string, WindowsConfig>;
+  const executable = env.KERNEL_ORCA_BIN ?? 'orca-ide';
+  return new Map(Object.entries(config).map(([environment, settings]) => {
+    if (environment === 'wsl-local' || !settings.mailboxWorktree) throw new Error('Invalid Windows target');
+    const { mailboxWorktree } = settings;
+    const host = new WindowsRunner(settings, new ExecFileOrcaCommandRunner(executable), environment);
+    return [environment, { host, mailboxWorktree, orca: new OrcaAdapter({ executable, environment,
+      mailboxWorktree, mailboxTitle: 'kernel-autopilot-mailbox' }) }] as const;
+  }));
+}
+
 export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   const dbPath = resolve(required(env, 'KERNEL_DB_PATH'));
   const token = required(env, 'KERNEL_TOKEN');
@@ -37,20 +51,23 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   const onError = (error: unknown): void => { process.stderr.write(`Agent kernel: ${error instanceof Error ? error.message : String(error)}\n`); };
   const config = readAutopilotConfig(env);
   const projectOrigins = readProjectOrigins(env.KERNEL_PROJECT_ORIGINS);
+  const targets = hostTargets(env);
   const ledger = new ObservableLedger(dbPath);
   const scheduler = new Scheduler(ledger);
   const orcaOptions = { executable: env.KERNEL_ORCA_BIN ?? (process.platform === 'win32' ? 'orca' : 'orca-ide'),
-    ...(env.KERNEL_ORCA_ENVIRONMENT ? { environment: env.KERNEL_ORCA_ENVIRONMENT } : {}) };
+    environment: 'wsl-local' };
   const orca = new OrcaReconcileClient(orcaOptions);
-  const reconciler = new Reconciler(ledger, orca, { onError });
+  const reconciler = new Reconciler(ledger, orca, { onError,
+    targets: new Map([...targets].map(([environment, { host }]) =>
+      [environment, { host, orca: new OrcaReconcileClient({ ...orcaOptions, environment }) }])) });
   let autopilot: Autopilot | undefined;
   if (config.projectIds.length) {
     const first = ledger.db.prepare(`SELECT repo_path AS repoPath FROM projects WHERE id IN (${config.projectIds.map(() => '?').join(',')})
-      ORDER BY created_at, id LIMIT 1`).get(...config.projectIds) as { repoPath: string } | undefined;
+      ORDER BY execution_environment='wsl-local' DESC, created_at, id LIMIT 1`).get(...config.projectIds) as { repoPath: string } | undefined;
     const mailboxWorktree = config.mailboxWorktree ?? (first ? `path:${first.repoPath}` : undefined);
     if (mailboxWorktree) {
       autopilot = new Autopilot(ledger, new OrcaAdapter({ ...orcaOptions, mailboxWorktree, mailboxTitle: 'kernel-autopilot-mailbox' }), {
-        projectIds: config.projectIds, projectOrigins, intervalMs: config.intervalMs, leaseDurationMs: config.leaseDurationMs,
+        projectIds: config.projectIds, projectOrigins, targets, intervalMs: config.intervalMs, leaseDurationMs: config.leaseDurationMs,
         ...(env.KERNEL_MODEL_SETTINGS_PATH ? { modelSettingsPath: env.KERNEL_MODEL_SETTINGS_PATH } : {}),
         workerStallMs: config.workerStallMs, reviewTimeoutMs: config.reviewTimeoutMs, reviewerProviders: config.reviewerProviders,
         reviewerExclude: config.reviewerExclude, maxPerProvider: config.maxPerProvider,
@@ -119,7 +136,7 @@ async function smoke(args: string[]): Promise<void> {
       ...(values['node-version'] ? { versions: [{ name: 'node', executable: process.execPath, expectedVersion: values['node-version'] }] } : {}),
       orcaOptions: {
         ...(env.KERNEL_ORCA_BIN ? { executable: env.KERNEL_ORCA_BIN } : {}),
-        ...(env.KERNEL_ORCA_ENVIRONMENT ? { environment: env.KERNEL_ORCA_ENVIRONMENT } : {}),
+        environment: 'wsl-local',
         ...(env.KERNEL_ORCA_EXPECTED_VERSION ? { expectedVersion: env.KERNEL_ORCA_EXPECTED_VERSION } : {}),
       },
     });
@@ -196,11 +213,15 @@ async function pilot(command: string, args: string[]): Promise<void> {
     } else if (command === 'pilot-reject-unstarted') {
       print(rejectUnstartedProbe(ledger, need('task'), need('detail')));
     } else {
+      const row = ledger.db.prepare(`SELECT p.execution_environment FROM projects p JOIN tasks t ON t.project_id=p.id
+        WHERE t.id=?`).get(need('task'));
+      if (!row) throw new Error('Unknown probe task');
+      const environment = String(row.execution_environment);
+      const target = hostTargets(process.env).get(environment);
       const orca = new OrcaAdapter({ executable: process.env.KERNEL_ORCA_BIN ?? (process.platform === 'win32' ? 'orca' : 'orca-ide'),
-        ...(process.env.KERNEL_ORCA_ENVIRONMENT ? { environment: process.env.KERNEL_ORCA_ENVIRONMENT } : {}),
-        mailboxWorktree: need('worktree') });
+        environment, mailboxWorktree: target?.mailboxWorktree ?? need('worktree') });
       try {
-        const report = await runPilotProbe(ledger, orca, need('task'), need('worktree'));
+        const report = await runPilotProbe(ledger, orca, need('task'), need('worktree'), target?.host, readProjectOrigins(process.env.KERNEL_PROJECT_ORIGINS));
         print(report);
         process.exitCode = report.passed ? 0 : 1;
       } finally { await orca.closeMailboxTerminal(); }

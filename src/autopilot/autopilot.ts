@@ -1,3 +1,4 @@
+import type { HostRunner } from '../orca/windows.js';
 import { withKernelGit } from '../handoff/git.js';
 import type { JsonValue } from '../ledger/events.js';
 import type { Ledger } from '../ledger/ledger.js';
@@ -20,13 +21,14 @@ import { verifyCommit } from '../verify/runner.js';
 import { passedCommand } from '../verify/vitest-baseline.js';
 import { buildReworkMessage, buildWorkerBrief } from './brief.js';
 import { projectModels, readModelSettings } from './model-settings.js';
-import { BranchDeliveryError, deliverVerifiedBranch, syncProjectBaseline, type ProjectOrigin } from './origin.js';
+import { BranchDeliveryError, deliverVerifiedBranch, importHostBranch, syncProjectBaseline, type ProjectOrigin } from './origin.js';
 import { DEFAULT_REVIEWER_EXCLUDE } from './config.js';
 import { createOrcaReviewer, type ReviewContext } from './reviewer.js';
 import { parseTaskSpec, type TaskSpec } from './spec.js';
 
 export interface AutopilotOrca extends WorkerObserver {
-  findRepoId(repoPath: string): Promise<string | undefined>;
+  worktreeBranch?(selector: string): Promise<string>;
+  findRepoId(repoPath: string, selector?: string): Promise<string | undefined>;
   startWorker(request: WorkerStartRequest): Promise<OrcaWorkerHandle>;
   peekRunMessages(runId: string): Promise<OrcaWorkerEvent[]>;
   sendToDispatch(dispatchId: string, subject: string, body: string): Promise<unknown>;
@@ -40,6 +42,7 @@ export interface AutopilotOrca extends WorkerObserver {
 export interface AutopilotOptions {
   /** Only these projects are dispatched automatically. */
   projectIds: readonly string[];
+  targets?: ReadonlyMap<string, { orca: AutopilotOrca; host: HostRunner; mailboxWorktree: string }>;
   projectOrigins?: ReadonlyMap<string, ProjectOrigin>;
   modelSettingsPath?: string;
   ownerId?: string;
@@ -81,10 +84,11 @@ export interface AutopilotPassReport {
 type TaskRow = {
   taskId: string; projectId: string; title: string; specJson: string; status: string; fencingToken: number;
   leaseOwner: string | null; leaseExpiresAt: number | null; reworkCount: number; maxRework: number;
-  projectName: string; repoPath: string; defaultBranch: string;
+  executionEnvironment: string; orcaRepo: string | null; projectName: string; repoPath: string; defaultBranch: string;
 };
 
 type ExecutionRow = {
+  executionEnvironment: string;
   executionId: string; taskId: string; executionToken: number; provider: string; model: string | null; dispatchId: string | null;
   runId: string | null; worktreePath: string | null; baseCommit: string | null; executionStatus: string; startedAt: number;
   summaryJson: string | null;
@@ -258,11 +262,11 @@ export class Autopilot {
     return this.ledger.db.prepare(`SELECT t.id AS taskId, t.project_id AS projectId, t.title, t.spec_json AS specJson, t.status,
       t.fencing_token AS fencingToken, t.lease_owner AS leaseOwner, t.lease_expires_at AS leaseExpiresAt,
       t.rework_count AS reworkCount, t.max_rework AS maxRework, p.name AS projectName, p.repo_path AS repoPath,
-      p.default_branch AS defaultBranch FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.id = ?`).get(taskId) as unknown as TaskRow;
+      p.execution_environment AS executionEnvironment, p.orca_repo AS orcaRepo, p.default_branch AS defaultBranch FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.id = ?`).get(taskId) as unknown as TaskRow;
   }
 
   private execution(taskId: string, fencingToken: number): ExecutionRow | undefined {
-    return this.ledger.db.prepare(`SELECT id AS executionId, task_id AS taskId, fencing_token AS executionToken, provider, model,
+    return this.ledger.db.prepare(`SELECT execution_environment AS executionEnvironment, id AS executionId, task_id AS taskId, fencing_token AS executionToken, provider, model,
       dispatch_id AS dispatchId, orca_run_id AS runId, worktree_path AS worktreePath, base_commit AS baseCommit,
       status AS executionStatus, started_at AS startedAt, summary_json AS summaryJson
       FROM executions WHERE task_id = ? AND fencing_token = ? ORDER BY started_at DESC LIMIT 1`).get(taskId, fencingToken) as unknown as ExecutionRow | undefined;
@@ -274,10 +278,17 @@ export class Autopilot {
 
   private executionInput(row: ExecutionRow, patch: Partial<ExecutionInput>): ExecutionInput {
     return {
-      id: row.executionId, provider: row.provider, model: row.model, dispatchId: row.dispatchId, orcaRunId: row.runId,
+      id: row.executionId, executionEnvironment: row.executionEnvironment, provider: row.provider, model: row.model, dispatchId: row.dispatchId, orcaRunId: row.runId,
       worktreePath: row.worktreePath, baseCommit: row.baseCommit, status: row.executionStatus, startedAt: row.startedAt,
       summary: row.summaryJson === null ? null : JSON.parse(row.summaryJson) as JsonValue, ...patch,
     };
+  }
+
+  private client(environment = 'wsl-local'): AutopilotOrca {
+    if (environment === 'wsl-local') return this.orca;
+    const target = this.options.targets?.get(environment);
+    if (!target) throw new Error('Unconfigured execution environment: ' + environment);
+    return target.orca;
   }
 
   private enabled(projectId: string): boolean {
@@ -351,26 +362,38 @@ export class Autopilot {
   }
 
   private async restoreMailbox(): Promise<void> {
-    if (this.mailboxChecked || !this.orca.adoptMailboxTerminal || !this.options.mailboxWorktree) return;
+    if (this.mailboxChecked) return;
     this.mailboxChecked = true;
+    await Promise.all(['wsl-local', ...(this.options.targets?.keys() ?? [])].map((environment) =>
+      this.adoptMailbox(environment).catch((error: unknown) => this.options.onError?.(error))));
+  }
+
+  private async adoptMailbox(environment: string): Promise<void> {
+    const orca = this.client(environment);
+    const key = environment === 'wsl-local' ? this.ownerId : this.ownerId + '/' + environment;
+    const worktree = this.options.targets?.get(environment)?.mailboxWorktree ?? this.options.mailboxWorktree;
+    if (!orca.adoptMailboxTerminal || !worktree) return;
     const last = this.ledger.db.prepare(`SELECT json_extract(payload_json,'$.handle') AS handle, json_extract(payload_json,'$.worktree') AS worktree
       FROM events WHERE entity_type='kernel' AND entity_id=? AND event_type='autopilot.mailbox_opened' ORDER BY seq DESC LIMIT 1`)
-      .get(this.ownerId) as { handle: string | null; worktree: string | null } | undefined;
-    if (last?.handle && last.worktree === this.options.mailboxWorktree) {
-      const adopted = await this.orca.adoptMailboxTerminal(last.worktree, last.handle);
-      this.ledger.appendEvent({ ts: this.clock(), entityType: 'kernel', entityId: this.ownerId,
+      .get(key) as { handle: string | null; worktree: string | null } | undefined;
+    if (last?.handle && last.worktree === worktree) {
+      const adopted = await orca.adoptMailboxTerminal(last.worktree, last.handle);
+      this.ledger.appendEvent({ ts: this.clock(), entityType: 'kernel', entityId: key,
         eventType: adopted ? 'autopilot.mailbox_adopted' : 'autopilot.mailbox_lost', payload: { handle: last.handle } });
     }
   }
 
-  private async rememberMailbox(): Promise<void> {
-    if (!this.orca.mailboxTerminalHandle || !this.options.mailboxWorktree) return;
-    const handle = await this.orca.mailboxTerminalHandle();
+  private async rememberMailbox(environment: string): Promise<void> {
+    const orca = this.client(environment);
+    const key = environment === 'wsl-local' ? this.ownerId : this.ownerId + '/' + environment;
+    const worktree = this.options.targets?.get(environment)?.mailboxWorktree ?? this.options.mailboxWorktree;
+    if (!orca.mailboxTerminalHandle || !worktree) return;
+    const handle = await orca.mailboxTerminalHandle();
     const last = this.ledger.db.prepare(`SELECT json_extract(payload_json,'$.handle') AS handle FROM events WHERE entity_type='kernel'
-      AND entity_id=? AND event_type IN ('autopilot.mailbox_opened','autopilot.mailbox_adopted') ORDER BY seq DESC LIMIT 1`).get(this.ownerId);
+      AND entity_id=? AND event_type IN ('autopilot.mailbox_opened','autopilot.mailbox_adopted') ORDER BY seq DESC LIMIT 1`).get(key);
     if (last?.handle === handle) return;
-    this.ledger.appendEvent({ ts: this.clock(), entityType: 'kernel', entityId: this.ownerId, eventType: 'autopilot.mailbox_opened',
-      payload: { handle, worktree: this.options.mailboxWorktree } });
+    this.ledger.appendEvent({ ts: this.clock(), entityType: 'kernel', entityId: key, eventType: 'autopilot.mailbox_opened',
+      payload: { handle, worktree: worktree } });
   }
 
   private heartbeat(): void {
@@ -409,16 +432,17 @@ export class Autopilot {
   /** Stops autopilot workers whose lease was reclaimed and settles their executions so they stop counting as active. */
   private async fenceStaleWorkers(): Promise<void> {
     this.state.reclaimExpiredLeases(this.clock());
-    const rows = this.ledger.db.prepare(`SELECT e.id AS executionId, e.task_id AS taskId, e.fencing_token AS executionToken,
+    const rows = this.ledger.db.prepare(`SELECT e.execution_environment AS executionEnvironment, e.id AS executionId, e.task_id AS taskId, e.fencing_token AS executionToken,
         e.dispatch_id AS dispatchId, e.orca_run_id AS runId FROM executions e JOIN tasks t ON t.id = e.task_id
       WHERE e.status IN ('starting','running') AND e.dispatch_id IS NOT NULL AND t.fencing_token > e.fencing_token
         AND json_extract(e.summary_json, '$.worktreeSelector') IS NOT NULL`).all() as
-      { executionId: string; taskId: string; executionToken: number; dispatchId: string; runId: string | null }[];
+      { executionEnvironment: string; executionId: string; taskId: string; executionToken: number; dispatchId: string; runId: string | null }[];
     for (const row of rows) {
-      const target = this.orca.showWorker
-        ? (await observeDispatch(this.orca, row.dispatchId, row.runId)).worker.dispatchId : row.dispatchId;
-      await this.orca.stopWorker(target).catch(() => undefined);
-      await this.orca.releaseWorker(target).catch(() => undefined);
+      const orca = this.client(row.executionEnvironment);
+      const target = orca.showWorker
+        ? (await observeDispatch(orca, row.dispatchId, row.runId)).worker.dispatchId : row.dispatchId;
+      await orca.stopWorker(target).catch(() => undefined);
+      await orca.releaseWorker(target).catch(() => undefined);
       this.state.reconcileLostExecution({ taskId: row.taskId, executionId: row.executionId, fencingToken: row.executionToken,
         dispatchId: row.dispatchId }, 'reconciled_lost', { reason: 'fenced_by_newer_lease', stoppedBy: this.ownerId }, this.clock());
     }
@@ -479,20 +503,23 @@ export class Autopilot {
     const name = `ak-${slug(task.taskId)}-${plan.task.fencingToken}`;
     let baseBranch = previous?.branch ?? task.defaultBranch;
     const startedAt = this.clock();
-    const execution: ExecutionInput = { id: `${task.taskId}/${plan.task.fencingToken}`, provider: plan.provider, model: plan.model ?? null,
+    const execution: ExecutionInput = { id: `${task.taskId}/${plan.task.fencingToken}`, executionEnvironment: task.executionEnvironment, provider: plan.provider, model: plan.model ?? null,
       status: 'starting', startedAt, summary: { route: route.source, ...(route.fallbackFrom ? { fallbackFrom: route.fallbackFrom } : {}) } };
     const origin = this.options.projectOrigins?.get(task.projectId);
+    const remote = task.executionEnvironment !== 'wsl-local';
     let baseline: Awaited<ReturnType<typeof syncProjectBaseline>> | undefined;
     if (origin) {
       try {
         const synced = await syncProjectBaseline(task.repoPath, task.defaultBranch, origin, this.options.tempRoot);
         baseline = synced;
         if (previous) {
+          const prior = remote ? await importHostBranch(task.repoPath, origin, previous.branch, this.options.tempRoot)
+            : 'refs/heads/' + previous.branch;
           const containsBaseline = await withKernelGit(this.options.tempRoot, (git) =>
-            git.isAncestor(task.repoPath, synced.commit, `refs/heads/${previous.branch}`));
+            git.isAncestor(task.repoPath, synced.commit, prior));
           if (!containsBaseline) throw new Error(`Prior attempt ${previous.branch} does not contain integration commit ${baseline.commit}`);
         } else {
-          baseBranch = baseline.branch;
+          baseBranch = remote ? baseline.commit : baseline.branch;
         }
       } catch (error) {
         const payload = { repoPath: origin.repoPath, integrationBranch: task.defaultBranch, error: message(error), baseline: baseline ?? null };
@@ -515,21 +542,34 @@ export class Autopilot {
           payload: { from: route.fallbackFrom, to: plan.provider, reason: route.blocked?.[0]?.reason ?? 'unavailable',
             blocked: route.blocked ?? [], routeSource: route.source } });
       });
-      const repoId = await this.repoId(task.repoPath);
+      const orca = this.client(task.executionEnvironment);
+      if (remote && (!origin || !task.orcaRepo || !orca.worktreeBranch)) throw new Error('Missing host origin or Orca repo');
+      let repo = task.orcaRepo;
+      if (remote && origin && repo) {
+        const actual = await orca.findRepoId(origin.repoPath, repo);
+        if (!actual || (task.orcaRepo?.startsWith('id:') && task.orcaRepo !== 'id:' + actual)) throw new Error('Host repo mismatch');
+        repo = 'id:' + actual;
+      }
+      repo ??= 'id:' + await this.repoId(task.repoPath);
       const priorAttempt = this.priorAttemptNote(task.taskId, previous?.branch);
       const brief = buildWorkerBrief({ taskId: task.taskId, title: task.title, spec, projectName: task.projectName,
         defaultBranch: task.defaultBranch, branch: name, contract, ...(priorAttempt ? { priorAttempt } : {}) });
-      const worker = await this.orca.startWorker({
+      const worker = await orca.startWorker({
         taskId: task.taskId, fencingToken: plan.task.fencingToken, agent: plan.provider,
         ...(plan.model ? { model: plan.model } : {}), ...(plan.effort ? { effort: plan.effort } : {}),
-        repo: `id:${repoId}`, worktree: 'new-top-level', name, baseBranch, setup: 'skip',
+        repo, worktree: 'new-top-level', name, baseBranch, setup: 'skip',
         taskTitle: `${task.title} [${task.taskId}]`.slice(0, 200), spec: brief, keepOpen: true,
       });
-      await this.rememberMailbox().catch((error: unknown) => this.options.onError?.(error));
+      await this.rememberMailbox(task.executionEnvironment).catch((error: unknown) => this.options.onError?.(error));
+      execution.dispatchId = worker.dispatchId;
+      execution.orcaRunId = worker.runId ?? null;
       const workspace = worker.worktree ?? '';
+      if (remote && (!workspace.startsWith(repo.slice(3) + '::') || workspace.endsWith('::' + origin!.repoPath))) {
+        throw new Error('Orca did not create an isolated host worktree');
+      }
       const worktreePath = workspace.includes('::') ? workspace.slice(workspace.indexOf('::') + 2) : workspace;
       if (!worktreePath.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(worktreePath)) throw new Error('Orca did not report the worker worktree path');
-      const branch = await withKernelGit(this.options.tempRoot, async (git) =>
+      const branch = remote ? await orca.worktreeBranch!('id:' + workspace) : await withKernelGit(this.options.tempRoot, async (git) =>
         (await git.run(worktreePath, ['symbolic-ref', '--short', 'HEAD'])).trim()).catch(() => name);
       const summary: ExecutionSummary = { branch, worktreeSelector: `id:${workspace}`, baseBranch, effort: plan.effort ?? null, attempt };
       writeTransaction(this.ledger.db, () => {
@@ -540,7 +580,7 @@ export class Autopilot {
         this.ledger.appendEvent({ ts: nowMs, entityType: 'task', entityId: task.taskId, taskId: task.taskId, fencingToken: running.fencingToken,
           eventType: 'task.dispatched', payload: { dispatchId: worker.dispatchId, runId: worker.runId ?? null, provider: plan.provider,
             model: plan.model ?? null, effort: plan.effort ?? null, routeSource: route.source, fallbackFrom: route.fallbackFrom ?? null,
-            kind: spec.kind, branch, worktreePath, baseBranch, baseCommit, attempt, ...(baseline ? { baseline } : {}) } });
+            executionEnvironment: task.executionEnvironment, kind: spec.kind, branch, worktreePath, baseBranch, baseCommit, attempt, ...(baseline ? { baseline } : {}) } });
       });
     } catch (error) {
       await this.startFailed(task, plan, execution, error);
@@ -549,6 +589,11 @@ export class Autopilot {
 
   private async startFailed(task: TaskRow, plan: DispatchPlan, execution: ExecutionInput, error: unknown): Promise<void> {
     const credentials = { ownerId: this.ownerId, fencingToken: plan.task.fencingToken, nowMs: this.clock() };
+    if (execution.dispatchId) {
+      const orca = this.client(task.executionEnvironment);
+      await orca.stopWorker(execution.dispatchId).catch(() => undefined);
+      await orca.releaseWorker(execution.dispatchId).catch(() => undefined);
+    }
     if (error instanceof OrcaStartOutcomeUnknownError) {
       // The worker may exist. Keep the lease; the reconciler settles it by dispatch ID or the lease expires.
       this.state.recordExecution(task.taskId, { ...execution, dispatchId: error.dispatchId ?? null, orcaRunId: error.runId ?? null,
@@ -556,7 +601,7 @@ export class Autopilot {
       return;
     }
     // A start blocked at an interactive prompt leaves a live worker behind; record and stop it.
-    const blockedDispatch = error instanceof OrcaWorkerBlockedError ? error.dispatchId ?? null : null;
+    const blockedDispatch = error instanceof OrcaWorkerBlockedError ? error.dispatchId ?? null : execution.dispatchId ?? null;
     const failed = { ...execution, status: 'failed', finishedAt: credentials.nowMs, dispatchId: blockedDispatch,
       summary: { startError: message(error), ...(error instanceof OrcaWorkerBlockedError && error.screen ? { screen: error.screen.slice(-1500) } : {}) } };
     const classification = error instanceof OrcaWorkerBlockedError
@@ -582,7 +627,7 @@ export class Autopilot {
   /** Reruns acceptance, including review, on the recorded branch without counting a rework round. */
   private rereview(taskId: string, decisionId: string, now: number,
     action: 'rereview' | 'redeliver' | 'deliver_external_pending', verificationOnly = false): boolean {
-    const previous = this.ledger.db.prepare(`SELECT id AS executionId, task_id AS taskId, fencing_token AS executionToken, provider, model,
+    const previous = this.ledger.db.prepare(`SELECT execution_environment AS executionEnvironment, id AS executionId, task_id AS taskId, fencing_token AS executionToken, provider, model,
       dispatch_id AS dispatchId, orca_run_id AS runId, worktree_path AS worktreePath, base_commit AS baseCommit, status AS executionStatus,
       started_at AS startedAt, summary_json AS summaryJson, wip_commit AS wipCommit FROM executions WHERE task_id = ? AND worktree_path IS NOT NULL
       AND base_commit IS NOT NULL AND json_extract(summary_json, '$.branch') IS NOT NULL ORDER BY fencing_token DESC, started_at DESC LIMIT 1`)
@@ -605,7 +650,7 @@ export class Autopilot {
       const credentials = { ownerId: this.ownerId, fencingToken: reopened.fencingToken, nowMs: now };
       // The author worker was released when the card opened, so this execution has no dispatch of its own.
       this.state.recordExecution(taskId, { id: `${taskId}/${reopened.fencingToken}`, provider: previous.provider, model: previous.model,
-        worktreePath: previous.worktreePath, baseCommit: previous.baseCommit, wipCommit: previous.wipCommit, status: 'reverifying', startedAt: now,
+        executionEnvironment: previous.executionEnvironment, worktreePath: previous.worktreePath, baseCommit: previous.baseCommit, wipCommit: previous.wipCommit, status: 'reverifying', startedAt: now,
         summary: { ...summary, reverifyOf: previous.executionId,
           ...(previous.wipCommit ? { expectedCommit: previous.wipCommit } : {}),
           ...(verificationOnly ? { verificationOnly: true } : {}) } }, credentials);
@@ -663,7 +708,7 @@ export class Autopilot {
         '处理原仓库访问或分支冲突后，重试交付同一提交，或结案为失败。', payload, [OPTION_REDELIVER, OPTION_FAIL]),
       this.credentials(task), { ...executionResult, failureClass: 'delivery_failed' }, { type: 'task.delivery_failed', payload });
     }
-    if (execution.dispatchId) await this.orca.releaseWorker(execution.dispatchId).catch(() => undefined);
+    if (execution.dispatchId) await this.client(execution.executionEnvironment).releaseWorker(execution.dispatchId).catch(() => undefined);
   }
 
   private automaticRetries(taskId: string): number {
@@ -678,8 +723,8 @@ export class Autopilot {
     const cooldown = { quota: 3_600_000, rateLimit: 300_000, circuit: 3_600_000, ...this.options.cooldownMs };
     const stop = async () => {
       if (!dispatchId) return;
-      await this.orca.stopWorker(dispatchId).catch(() => undefined);
-      await this.orca.releaseWorker(dispatchId).catch(() => undefined);
+      await this.client(execution.executionEnvironment).stopWorker(dispatchId).catch(() => undefined);
+      await this.client(execution.executionEnvironment).releaseWorker(dispatchId).catch(() => undefined);
     };
     const details = { category: classification.category, action: classification.action, provider, detail: detail.slice(0, 2000) };
     if (classification.action === 'trip_circuit') {
@@ -727,9 +772,9 @@ export class Autopilot {
     await stop();
   }
 
-  private processed(messageId: string): boolean {
+  private processed(messageId: string, taskId: string): boolean {
     return Boolean(this.ledger.db.prepare(`SELECT 1 FROM events WHERE entity_type='orca_message' AND entity_id=?
-      AND event_type='autopilot.message_received' LIMIT 1`).get(messageId));
+      AND task_id=? AND event_type='autopilot.message_received' LIMIT 1`).get(messageId, taskId));
   }
 
   private authorDispatches(execution: ExecutionRow): string[] {
@@ -737,8 +782,9 @@ export class Autopilot {
   }
 
   private async followAuthor(execution: ExecutionRow): Promise<OrcaRecord | undefined> {
-    if (!this.orca.showWorker || !execution.dispatchId) return undefined;
-    const { ids, worker } = await observeDispatch(this.orca, execution.dispatchId, execution.runId);
+    const orca = this.client(execution.executionEnvironment);
+    if (!orca.showWorker || !execution.dispatchId) return undefined;
+    const { ids, worker } = await observeDispatch(orca, execution.dispatchId, execution.runId);
     if (ids.length > 1) {
       this.state.followWorker(execution.taskId, execution.executionId, ids, {
         ownerId: this.ownerId, fencingToken: execution.executionToken, nowMs: this.clock(),
@@ -749,7 +795,7 @@ export class Autopilot {
   }
 
   private async collect(): Promise<number> {
-    const rows = this.ledger.db.prepare(`SELECT e.id AS executionId, e.task_id AS taskId, e.fencing_token AS executionToken, e.provider, e.model,
+    const rows = this.ledger.db.prepare(`SELECT e.execution_environment AS executionEnvironment, e.id AS executionId, e.task_id AS taskId, e.fencing_token AS executionToken, e.provider, e.model,
         e.dispatch_id AS dispatchId, e.orca_run_id AS runId, e.worktree_path AS worktreePath, e.base_commit AS baseCommit,
         e.status AS executionStatus, e.started_at AS startedAt, e.summary_json AS summaryJson
       FROM executions e JOIN tasks t ON t.id = e.task_id
@@ -767,9 +813,10 @@ export class Autopilot {
         });
         const ids = this.authorDispatches(execution);
         if (runId) {
-          if (!runs.has(runId)) runs.set(runId, this.orca.peekRunMessages(runId));
-          for (const event of await runs.get(runId)!) {
-            if (!ids.includes(event.dispatchId) || this.processed(event.id)) continue;
+          const key = execution.executionEnvironment + "/" + runId;
+          if (!runs.has(key)) runs.set(key, this.client(execution.executionEnvironment).peekRunMessages(runId));
+          for (const event of await runs.get(key)!) {
+            if (!ids.includes(event.dispatchId) || this.processed(event.id, taskId)) continue;
             const task = this.task(taskId);
             if (this.inflight.has(taskId) || task.status !== 'running' || task.fencingToken !== executionToken
               || task.leaseOwner !== this.ownerId) break;
@@ -804,26 +851,27 @@ export class Autopilot {
     if (worker.liveness === 'exited' || worker.stage === 'settled' || worker.terminalState === 'released'
       || ['succeeded', 'failed', 'stopped', 'cancelled'].includes(String(worker.state))
       || (worker.liveness !== 'live' && worker.state !== 'running' && worker.stage !== 'running')) return;
-    const sample = await sampleWorker(this.orca, dispatchId, worker);
+    const orca = this.client(execution.executionEnvironment);
+    const sample = await sampleWorker(orca, dispatchId, worker);
     const idle = this.state.observeWorker(taskId, executionId, dispatchId, sample.fingerprint, this.credentials(task));
     if (idle < (this.options.workerStallMs ?? 20 * 60_000) && !sample.rateLimited) return;
 
     // Recheck mail, identity, output and the lease immediately before stopping a live writer.
     const ids = this.authorDispatches(execution);
-    if (runId && (await this.orca.peekRunMessages(runId)).some((e) => ids.includes(e.dispatchId) && !this.processed(e.id))) return;
+    if (runId && (await orca.peekRunMessages(runId)).some((e) => ids.includes(e.dispatchId) && !this.processed(e.id, taskId))) return;
     const latest = await this.followAuthor(execution);
     if (!latest || execution.dispatchId !== dispatchId || waitingForHuman(latest) || latest.liveness === 'exited'
       || latest.stage === 'settled' || this.pendingDecision(taskId)) return;
-    const check = await sampleWorker(this.orca, dispatchId, latest);
+    const check = await sampleWorker(orca, dispatchId, latest);
     this.state.observeWorker(taskId, executionId, dispatchId, check.fingerprint, this.credentials(task));
     if (check.fingerprint !== sample.fingerprint || this.pendingDecision(taskId)) return;
-    const stopped = record(await this.orca.stopWorker(dispatchId));
+    const stopped = record(await orca.stopWorker(dispatchId));
     if (stopped?.dispatchId && stopped.dispatchId !== dispatchId) return;
     if (stopped?.state !== 'stopped' && stopped?.processAction !== 'closed_agent_terminal') {
       const confirmed = await this.followAuthor(execution);
       if (execution.dispatchId !== dispatchId || confirmed?.liveness !== 'exited') return;
     }
-    await this.orca.releaseWorker(dispatchId).catch((error: unknown) => this.options.onError?.(error));
+    await orca.releaseWorker(dispatchId).catch((error: unknown) => this.options.onError?.(error));
     const credentials = this.credentials(task);
     const failure = classifyFailure(sample.rateLimited ? { provider, httpStatus: 429 } : { provider, watchdog: 'stalled' });
     await this.applyFailure(task, this.executionInput(execution, { status: 'failed', failureClass: failure.category,
@@ -879,8 +927,8 @@ export class Autopilot {
         this.executionInput(execution, { status: 'failed', failureClass: effective.category, finishedAt: credentials.nowMs! }));
       });
       if (execution.dispatchId) {
-        await this.orca.stopWorker(execution.dispatchId).catch(() => undefined);
-        await this.orca.releaseWorker(execution.dispatchId).catch(() => undefined);
+        await this.client(execution.executionEnvironment).stopWorker(execution.dispatchId).catch(() => undefined);
+        await this.client(execution.executionEnvironment).releaseWorker(execution.dispatchId).catch(() => undefined);
       }
       return;
     }
@@ -893,32 +941,43 @@ export class Autopilot {
   private reviewerCandidates(task: TaskRow, author: string): Route[] {
     const council = this.options.modelSettingsPath
       ? projectModels(readModelSettings(this.options.modelSettingsPath), task.projectId).council : [];
-    return selectReviewerCandidates({ council, fallback: this.options.reviewerProviders ?? ['claude', 'codex'],
+    const order = ['claude', 'antigravity', 'codex'];
+    const rank = (provider: string) => order.indexOf(providerName(provider));
+    return selectReviewerCandidates({ council, fallback: this.options.reviewerProviders ?? order,
       exclude: this.options.reviewerExclude ?? DEFAULT_REVIEWER_EXCLUDE, author,
-      available: (provider) => this.availability(provider).allowed });
+      available: (provider) => this.availability(provider).allowed })
+      .filter(({ provider }) => order.includes(providerName(provider)))
+      .sort((a, b) => rank(a.provider) - rank(b.provider));
   }
 
   /** Tries reviewer candidates in order; one stuck at an interactive prompt is stopped, cooled down and skipped. */
   private reviewerChain(task: TaskRow, candidates: readonly Route[], base: Omit<ReviewContext, 'onDispatched'>, headCommit: string,
-    used: { provider: string }): CrossModelReviewer {
-    const make = this.options.reviewerFactory ?? ((ctx: ReviewContext) => createOrcaReviewer(this.orca, ctx));
+    used: { provider: string }, environment: string): CrossModelReviewer {
+    const orca = this.client(environment);
+    const make = this.options.reviewerFactory ?? ((ctx: ReviewContext) => createOrcaReviewer(orca, ctx));
     return async (request) => {
       const blocked: string[] = [];
       for (const { provider: candidate, model, effort } of candidates) {
         const reviewer = make({ ...base, ...(model ? { model } : {}), ...(effort ? { effort } : {}),
           onDispatched: (worker) => this.ledger.appendEvent({ ts: this.clock(), entityType: 'task',
           entityId: task.taskId, taskId: task.taskId, fencingToken: task.fencingToken, eventType: 'verify.review_dispatched',
-          payload: { reviewer: candidate, model: model ?? null, effort: effort ?? null, dispatchId: worker.dispatchId, runId: worker.runId ?? null, headCommit } }) });
+          payload: { reviewer: candidate, environment, model: model ?? null, effort: effort ?? null, dispatchId: worker.dispatchId, runId: worker.runId ?? null, headCommit } }) });
         try {
           const result = await reviewer({ ...request, reviewerProvider: candidate });
+          if (result.decision === 'unavailable' && candidate !== candidates.at(-1)?.provider) {
+            this.ledger.appendEvent({ ts: this.clock(), entityType: 'task', entityId: task.taskId, taskId: task.taskId,
+              fencingToken: task.fencingToken, eventType: 'verify.reviewer_unavailable',
+              payload: { reviewer: candidate, environment, headCommit } });
+            continue;
+          }
           used.provider = candidate;
           return result;
         } catch (error) {
           if (!(error instanceof OrcaWorkerBlockedError)) throw error;
           blocked.push(`${candidate}: ${error.blockedReason}`);
           if (error.dispatchId) {
-            await this.orca.stopWorker(error.dispatchId).catch(() => undefined);
-            await this.orca.releaseWorker(error.dispatchId).catch(() => undefined);
+            await orca.stopWorker(error.dispatchId).catch(() => undefined);
+            await orca.releaseWorker(error.dispatchId).catch(() => undefined);
           }
           const now = this.clock();
           writeTransaction(this.ledger.db, () => {
@@ -956,7 +1015,10 @@ export class Autopilot {
     const spec = parseTaskSpec(JSON.parse(task.specJson) as JsonValue, task.title);
     const worktreePath = execution.worktreePath;
     const baseCommit = execution.baseCommit;
-    const readHead = () => withKernelGit(this.options.tempRoot, (git) => git.commitOid(worktreePath, `refs/heads/${branch}`));
+    const host = this.options.targets?.get(execution.executionEnvironment)?.host;
+    const origin = this.options.projectOrigins?.get(task.projectId);
+    if (execution.executionEnvironment !== 'wsl-local' && (!host || !origin)) throw new Error('Host runner unavailable');
+    const readHead = () => host && origin ? importHostBranch(task.repoPath, origin, branch, this.options.tempRoot) : withKernelGit(this.options.tempRoot, (git) => git.commitOid(worktreePath, `refs/heads/${branch}`));
     const headCommit = branch ? await readHead().catch(() => null) : null;
     this.ledger.appendEvent({ ts: this.clock(), entityType: 'task', entityId: taskId, taskId, fencingToken: task.fencingToken,
       eventType: 'task.verification_started', payload: { branch, headCommit, baseCommit, dispatchId: execution.dispatchId } });
@@ -979,8 +1041,16 @@ export class Autopilot {
     } else {
       const context = { taskId, fencingToken: task.fencingToken, title: task.title, spec, branch,
         worktreeSelector: summary.worktreeSelector ?? `path:${worktreePath}`, timeoutMs: this.options.reviewTimeoutMs ?? 20 * 60_000 };
-      const reviewer = candidates.length ? this.reviewerChain(task, candidates, context, headCommit, used) : undefined;
-      result = await verifyCommit({ repoPath: worktreePath, baseCommit, headCommit, contract,
+      const reviewer = candidates.length ? this.reviewerChain(task, candidates, context, headCommit, used, execution.executionEnvironment) : undefined;
+      result = await verifyCommit({ repoPath: host ? task.repoPath : worktreePath, baseCommit, headCommit, contract,
+        ...(host ? { executeClean: async (commit, commands, tests) => {
+          try { return await host.accept(worktreePath, commit, commands, tests); }
+          catch (error) {
+            const first = commands[0]!;
+            return [{ file: first.file, args: [...(first.args ?? [])], cwd: first.cwd ?? '.', timedOut: false,
+              exitCode: null, error: message(error), stdoutTail: '', stderrTail: '' }];
+          }
+        } } : {}),
         authorProvider: execution.provider, reviewerProvider, ...(reviewer ? { reviewer } : {}),
         ...(this.options.tempRoot ? { tempRoot: this.options.tempRoot } : {}) });
       result.evidence.review.reviewerProvider = used.provider;
@@ -1006,7 +1076,7 @@ export class Autopilot {
         this.executionInput(execution, { status: 'failed', failureClass: pendingExternalCard, finishedAt: credentials.nowMs!, wipCommit: headCommit }),
         { type: 'task.verification_external_pending', payload: details });
       });
-      if (execution.dispatchId) await this.orca.releaseWorker(execution.dispatchId).catch(() => undefined);
+      if (execution.dispatchId) await this.client(execution.executionEnvironment).releaseWorker(execution.dispatchId).catch(() => undefined);
       return;
     }
     const failedCommand = result.evidence.commands.find((command) => !passedCommand(command));
@@ -1022,8 +1092,8 @@ export class Autopilot {
         { type: 'task.verification_environment_failed', payload: details });
       });
       if (execution.dispatchId) {
-        await this.orca.stopWorker(execution.dispatchId).catch(() => undefined);
-        await this.orca.releaseWorker(execution.dispatchId).catch(() => undefined);
+        await this.client(execution.executionEnvironment).stopWorker(execution.dispatchId).catch(() => undefined);
+        await this.client(execution.executionEnvironment).releaseWorker(execution.dispatchId).catch(() => undefined);
       }
       return;
     }
@@ -1046,7 +1116,7 @@ export class Autopilot {
       const attempt = current.reworkCount + 1;
       try {
         await this.followAuthor(execution);
-        await this.orca.sendToDispatch(execution.dispatchId!, `Rework ${attempt}/${current.maxRework}: acceptance ${result.verdict}`,
+        await this.client(execution.executionEnvironment).sendToDispatch(execution.dispatchId!, `Rework ${attempt}/${current.maxRework}: acceptance ${result.verdict}`,
           buildReworkMessage({ attempt, maxRework: current.maxRework, verdict: result.verdict, reasons, branch }));
         this.state.requestRework(taskId, { verdict: result.verdict, reasons, headCommit, attempt }, this.credentials(current));
         // A successful send can start a successor. Transient show errors are retried by collect.
@@ -1065,8 +1135,8 @@ export class Autopilot {
         execution: this.executionInput(execution, { status: 'failed', failureClass: 'model_failure', finishedAt: this.clock(), wipCommit: headCommit }) },
       this.credentials(current));
       if (execution.dispatchId) {
-        await this.orca.stopWorker(execution.dispatchId).catch(() => undefined);
-        await this.orca.releaseWorker(execution.dispatchId).catch(() => undefined);
+        await this.client(execution.executionEnvironment).stopWorker(execution.dispatchId).catch(() => undefined);
+        await this.client(execution.executionEnvironment).releaseWorker(execution.dispatchId).catch(() => undefined);
       }
       return;
     }
@@ -1079,8 +1149,8 @@ export class Autopilot {
     this.credentials(current), this.executionInput(execution, { status: 'failed', failureClass: 'model_failure', finishedAt: this.clock(),
       wipCommit: summary.expectedCommit ?? headCommit }));
     if (execution.dispatchId) {
-      await this.orca.stopWorker(execution.dispatchId).catch(() => undefined);
-      await this.orca.releaseWorker(execution.dispatchId).catch(() => undefined);
+      await this.client(execution.executionEnvironment).stopWorker(execution.dispatchId).catch(() => undefined);
+      await this.client(execution.executionEnvironment).releaseWorker(execution.dispatchId).catch(() => undefined);
     }
   }
 
@@ -1134,7 +1204,7 @@ export class Autopilot {
         record({ action: 'skipped', reason: 'worker_no_longer_active', messageId: opened?.messageId ?? null });
         continue;
       }
-      await this.orca.replyToMessage(opened.messageId, card.answer);
+      await this.client(execution.executionEnvironment).replyToMessage(opened.messageId, card.answer);
       record({ action: 'relayed', messageId: opened.messageId, dispatchId: opened.dispatchId });
       applied.push(card.id);
     }

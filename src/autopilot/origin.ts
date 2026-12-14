@@ -69,6 +69,19 @@ function createBranch(git: KernelGit, target: string, gitOptions: readonly strin
   }
 }
 
+/** Import the Windows worktree branch by immutable OID, never checking out the host repository. */
+export async function importHostBranch(repo: string, origin: ProjectOrigin, branch: string, tempRoot?: string) {
+  return withKernelGit(tempRoot, async (git) => {
+    const ref = 'refs/heads/' + branch;
+    await git.run(repo, ['check-ref-format', ref]);
+    const refs = await git.run(repo, ['ls-remote', '--refs', '--', origin.gitDir, ref], true);
+    const commit = refs.trim().split('\t')[0]!;
+    if (refs.trim() !== commit + '\t' + ref) throw new Error('Missing host branch');
+    await fetchCommit(git, repo, [], origin.gitDir, commit);
+    return commit;
+  });
+}
+
 async function projectBaseline(git: KernelGit, repo: string, integrationBranch: string, origin: ProjectOrigin) {
   const primary = `refs/heads/${integrationBranch}`;
   const refs = origin.fallbackRef ? [primary, origin.fallbackRef] : [primary];

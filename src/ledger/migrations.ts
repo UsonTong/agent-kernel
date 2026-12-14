@@ -157,5 +157,15 @@ export function migrate(database: DatabaseSync): void {
       database.exec(migration.sql);
       recordVersion.run(migration.version, Date.now());
     }
+    // Additive extensions to the v2 schema. Detect each independently for upgrades
+    // from existing v2 databases and keep DDL inside the migration write lock.
+    for (const table of ['projects', 'executions']) {
+      const columns = database.prepare(`PRAGMA table_info(${table})`).all().map((column) => column.name);
+      if (!columns.includes('execution_environment')) {
+        database.exec(`ALTER TABLE ${table} ADD COLUMN execution_environment TEXT NOT NULL DEFAULT 'wsl-local'
+          CHECK(length(trim(execution_environment)) > 0)`);
+      }
+      if (table === 'projects' && !columns.includes('orca_repo')) database.exec('ALTER TABLE projects ADD COLUMN orca_repo TEXT');
+    }
   });
 }

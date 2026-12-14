@@ -317,3 +317,26 @@ test('persists callback retry across a server restart and reuses the idempotency
   assert.deepEqual(attempts.map(({ attempt }) => attempt), [1, 2]);
   assert.equal(attempts[0]?.key, attempts[1]?.key);
 });
+
+test('HTTP and MCP expose and update project targets without leaking mirror paths into selectors', async (t) => {
+  const { port } = await fixture(t);
+  const body = { id: 'win', name: 'Windows', repoPath: '/srv/mirror', verifyCommand: 'node --test',
+    execution_environment: 'win-local', orca_repo: 'id:host' };
+  const registered = await http(port, '/api/projects', { method: 'POST', headers: auth, body });
+  assert.equal(registered.status, 201);
+  assert.equal(registered.body.execution_environment, 'win-local');
+  assert.equal((await http(port, '/api/projects', { headers: auth })).body[0].orca_repo, 'id:host');
+  const call = async (name: string, args = {}) => {
+    const result = await http(port, '/mcp', { method: 'POST', headers: auth,
+      body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } } });
+    return JSON.parse(result.body.result.content[0].text);
+  };
+  assert.equal((await call('kernel_status')).projects[0].execution_environment, 'win-local');
+  assert.equal((await call('list_projects'))[0].orca_repo, 'id:host');
+  assert.equal((await http(port, '/api/projects/win/target', { method: 'PUT', headers: auth,
+    body: { execution_environment: 'win-local', orca_repo: '/srv/mirror' } })).status, 400);
+  assert.equal((await http(port, '/api/projects/win/target', { method: 'PUT', headers: auth,
+    body: { execution_environment: 'wsl-local' } })).body.orca_repo, null);
+  assert.equal((await call('update_project_target', { projectId: 'win', execution_environment: 'win-local',
+    orca_repo: 'name:host' })).execution_environment, 'win-local');
+});

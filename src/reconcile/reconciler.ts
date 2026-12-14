@@ -1,3 +1,4 @@
+import type { HostRunner } from '../orca/windows.js';
 import { realpathSync } from 'node:fs';
 import type { JsonValue } from '../ledger/events.js';
 import type { Ledger } from '../ledger/ledger.js';
@@ -19,6 +20,7 @@ export interface RecoveredCommitRequest {
 }
 
 export interface ReconcilerOptions {
+  targets?: ReadonlyMap<string, { orca: ReconcileOrca; host: HostRunner }>;
   intervalMs?: number;
   wakeThresholdMs?: number;
   clock?: () => number;
@@ -38,7 +40,7 @@ export interface ReconcileReport {
 
 type TaskRow = { taskId: string; repoPath: string; defaultBranch: string; status: TaskStatus; verdict: string | null;
   verdictEvidence: string | null; fencingToken: number };
-type ExecutionRow = TaskRow & { executionId: string; dispatchId: string; executionToken: number; runId: string | null;
+type ExecutionRow = TaskRow & { executionEnvironment: string; executionId: string; dispatchId: string; executionToken: number; runId: string | null;
   worktreePath: string | null; baseCommit: string | null; wipCommit: string | null };
 
 const terminal = new Set<TaskStatus>(['done', 'failed', 'cancelled']);
@@ -124,31 +126,38 @@ export class Reconciler {
       }
     }
 
-    let inventory: ObservedWorker[] = [];
-    try { inventory = await this.orca.listWorkers(); } catch (error) { reportError('orca_inventory', error); }
-    const observations = new Map(inventory.map((worker) => [worker.dispatchId, worker]));
     const known = this.ledger.db.prepare(`
-      SELECT e.id AS executionId,e.dispatch_id AS dispatchId,e.orca_run_id AS runId,e.fencing_token AS executionToken,e.worktree_path AS worktreePath,
+      SELECT e.execution_environment AS executionEnvironment,e.id AS executionId,e.dispatch_id AS dispatchId,e.orca_run_id AS runId,e.fencing_token AS executionToken,e.worktree_path AS worktreePath,
         e.base_commit AS baseCommit,e.wip_commit AS wipCommit,t.id AS taskId,t.verdict,t.verdict_evidence_json AS verdictEvidence,
         t.status,t.fencing_token AS fencingToken,p.repo_path AS repoPath,p.default_branch AS defaultBranch,e.status AS executionStatus,
         json_extract(t.spec_json,'$.kind') AS kind
       FROM executions e JOIN tasks t ON t.id=e.task_id JOIN projects p ON p.id=t.project_id
       WHERE e.dispatch_id IS NOT NULL ORDER BY e.started_at,e.id
     `).all() as unknown as (ExecutionRow & { executionStatus: string; kind: string | null })[];
+    const inventories = new Map<string, Map<string, ObservedWorker>>();
+    const environments = new Set(['wsl-local', ...known.map((row) => row.executionEnvironment)]);
+    await Promise.all([...environments].map(async (environment) => {
+      try {
+        const client = this.client(environment);
+        inventories.set(environment, new Map((await client.listWorkers()).map((worker) => [worker.dispatchId, worker])));
+      } catch (error) { reportError(environment === 'wsl-local' ? 'orca_inventory' : 'orca_inventory/' + environment, error); }
+    }));
     const duplicates = new Set<string>();
     const ids = new Set<string>();
-    for (const { dispatchId } of known) {
-      if (ids.has(dispatchId)) duplicates.add(dispatchId);
-      ids.add(dispatchId);
+    for (const { dispatchId, executionEnvironment } of known) {
+      const key = executionEnvironment + '/' + dispatchId;
+      if (ids.has(key)) duplicates.add(key);
+      ids.add(key);
     }
     for (const execution of known) {
       const { dispatchId, executionId, taskId, executionToken } = execution;
-      if (duplicates.has(dispatchId)) continue;
+      if (duplicates.has(execution.executionEnvironment + '/' + dispatchId)) continue;
       const active = execution.executionStatus === 'starting' || execution.executionStatus === 'running';
       try {
-        let worker = observations.get(dispatchId);
+        const orca = this.client(execution.executionEnvironment);
+        let worker = inventories.get(execution.executionEnvironment)?.get(dispatchId);
         if (active) {
-          const chain = await followDispatch(dispatchId, (id) => this.orca.inspectWorker(id), execution.runId);
+          const chain = await followDispatch(dispatchId, (id) => orca.inspectWorker(id), execution.runId);
           worker = chain.worker;
           if (chain.ids.length > 1) {
             const task = this.state.getTask(taskId);
@@ -185,12 +194,19 @@ export class Reconciler {
     return report;
   }
 
+  private client(environment: string) {
+    if (environment === 'wsl-local') return this.orca;
+    const target = this.options.targets?.get(environment);
+    if (!target) throw new Error('Unconfigured reconciliation environment: ' + environment);
+    return target.orca;
+  }
+
   private async cleanOrphan(execution: ExecutionRow, worker: ObservedWorker): Promise<boolean> {
     const recorded = this.ledger.db.prepare(`SELECT 1 FROM events WHERE entity_type='dispatch' AND entity_id=?
-      AND event_type='reconcile.orphan_worker_cleaned' LIMIT 1`).get(worker.dispatchId);
+      AND task_id=? AND event_type='reconcile.orphan_worker_cleaned' LIMIT 1`).get(worker.dispatchId, execution.taskId);
     if (recorded) return false;
-    if (worker.state === 'live' && !(await this.orca.stopWorker(worker.dispatchId))) return false;
-    if (!(await this.orca.releaseWorker(worker.dispatchId))) return false;
+    if (worker.state === 'live' && !(await this.client(execution.executionEnvironment).stopWorker(worker.dispatchId))) return false;
+    if (!(await this.client(execution.executionEnvironment).releaseWorker(worker.dispatchId))) return false;
     this.ledger.appendEvent({ entityType: 'dispatch', entityId: worker.dispatchId, taskId: execution.taskId,
       fencingToken: execution.executionToken, ts: this.clock(), eventType: 'reconcile.orphan_worker_cleaned',
       payload: { executionId: execution.executionId, dispatchId: worker.dispatchId } });
@@ -202,8 +218,9 @@ export class Reconciler {
     try {
       return await withKernelGit(this.options.tempRoot, async (git) => {
         const path = execution.worktreePath!;
-        const head = await git.commitOid(path, 'HEAD');
-        const clean = await git.isClean(path);
+        const remote = await this.options.targets?.get(execution.executionEnvironment)?.host.inspect(path);
+        const head = remote?.head ?? await git.commitOid(path, 'HEAD');
+        const clean = remote?.clean ?? await git.isClean(path);
         const completed = clean && head !== execution.baseCommit && (head === verifiedHead(execution)
           || Boolean(await this.options.verifyRecoveredCommit?.({ taskId: execution.taskId, repoPath: path,
             commit: head, baseCommit: execution.baseCommit })));

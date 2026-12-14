@@ -14,6 +14,7 @@ export { Scheduler, TaskNotDeferrableError } from './scheduler/scheduler.js';
 export type {
   CandidateSkip, DispatchPlan, SchedulerOptions, SchedulingBlock, SchedulingCandidate, TickResult,
 } from './scheduler/scheduler.js';
+export { WindowsRunner, type WindowsConfig, type HostRunner } from './orca/windows.js';
 export { OrcaAdapter } from './orca/adapter.js';
 export type {
   OrcaAdapterOptions, OrcaCapabilities, OrcaWorkerEvent, OrcaWorkerOutput, OrcaWorkerReadOptions,

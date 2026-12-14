@@ -1206,3 +1206,46 @@ test('worker activity changes count as progress but a ticking relative age and o
   assert.deepEqual(orca.stopped, ['ctx_1']);
   assert.equal(f.ledger.db.prepare("SELECT failure_class FROM executions WHERE dispatch_id='ctx_1'").get()?.failure_class, 'stalled');
 });
+
+for (const tamper of [false, true]) {
+  test('host worktree ' + (tamper ? 'blocks old test changes before acceptance' : 'keeps routing after a project move and delivers the verified OID'), async (t) => {
+    const f = fixture(t);
+    const original = join(f.root, 'host');
+    git(f.root, 'clone', '--quiet', f.repo, original);
+    const remote = Object.assign(new FakeOrca(original, f.root), {
+      async worktreeBranch(selector: string) { return git(selector.split('::')[1]!, 'branch', '--show-current'); },
+    });
+    let checks = 0;
+    const pilot = f.make(f.orca, {
+      targets: new Map([['win-local', { orca: remote, mailboxWorktree: 'id:mail', host: {
+        async inspect(): Promise<never> { throw new Error('unexpected inspection'); },
+        async accept(repo, commit, commands) {
+          checks++;
+          assert.equal(git(repo, 'rev-parse', 'HEAD'), commit);
+          return commands.map((c) => ({ file: c.file, args: [...c.args!], cwd: '.', exitCode: 0, timedOut: false,
+            stdoutTail: '', stderrTail: '' }));
+        },
+      } }]]),
+      projectOrigins: new Map([['p1', { repoPath: original, gitDir: join(original, '.git') }]]),
+      reviewerProviders: ['grok', 'antigravity', 'claude'], reviewerExclude: [],
+    });
+    f.service.updateProjectTarget('p1', { execution_environment: 'win-local', orca_repo: 'id:repo-1' });
+    f.enqueue('host', 'p1', { provider: 'codex' }, 0);
+    await pass(pilot);
+    assert.equal(remote.starts[0]?.baseBranch, f.baseCommit);
+    assert.equal(remote.starts[0]?.repo, 'id:repo-1');
+    f.service.updateProjectTarget('p1', { execution_environment: 'wsl-local' });
+    const commit = remote.commit('ctx_1', { 'src/app.mjs': fixedSource, ...(tamper ? { 'tests/app.test.mjs': '' } : {}) });
+    remote.post('ctx_1', 'worker_done', 'COMMIT=' + commit);
+    await pass(pilot);
+    assert.equal(checks, tamper ? 0 : 1);
+    assert.equal(f.status('host').verdict, tamper ? 'falsified' : 'verified');
+    assert.equal(f.orca.starts.length, 0);
+    assert.equal(git(original, 'rev-parse', 'main'), f.baseCommit);
+    assert.equal(git(original, 'status', '--porcelain'), '');
+    if (!tamper) {
+      assert.equal(remote.starts[1]?.agent, 'claude');
+      assert.equal(git(original, 'rev-parse', 'kernel/host'), commit);
+    }
+  });
+}

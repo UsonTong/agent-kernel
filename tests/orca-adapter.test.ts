@@ -335,3 +335,19 @@ test('falls back from worker_identity_changed to the exact terminal and wraps gu
   assert.equal((await adapter.removeWorktree('id:repo::/worker', { force: true, deleteBranch: true })).removed, true);
   runner.assertFinished();
 });
+
+test('resolves Windows display names against the host path and reads the prefixed workspace branch', async () => {
+  const path = 'C:/Repos/app';
+  const id = 'r2::C:/Worktrees/app';
+  const repos = [{ id: 'r1', displayName: 'app', path: 'C:/Other' }, { id: 'r2', displayName: 'app', path }];
+  const { adapter, runner } = adapterFor([
+    { command: 'repo list', reply: { repos } },
+    { command: 'repo list', reply: { repos } },
+    { command: 'worktree show', reply: { worktree: { id, branch: 'refs/heads/user/ak-1' } } },
+  ], { environment: 'win-local' });
+  assert.equal(await adapter.findRepoId(path, 'name:app'), 'r2');
+  assert.equal(await adapter.findRepoId(path, 'id:r1'), undefined);
+  assert.equal(await adapter.worktreeBranch('id:' + id), 'user/ak-1');
+  assert.ok(runner.calls.every((args) => argument(args, '--environment') === 'win-local'));
+  runner.assertFinished();
+});

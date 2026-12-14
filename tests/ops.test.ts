@@ -390,3 +390,17 @@ test('Node suite approval matches a complete native run, rejects missing files, 
   commit(false);
   assert.equal((await check()).ok, false);
 });
+
+test('smoke reports an unreachable Windows target independently of the WSL runtime', async (t) => {
+  const { root, ledger } = fixture(t);
+  new KernelApiService(ledger).updateProjectTarget('p', { execution_environment: 'win-local', orca_repo: 'id:test' });
+  const result = await runDailySmoke({ ledger, tempRoot: root, probeOrca: true,
+    orcaOptions: { environment: 'wsl-local', runner: { async run(args) {
+      if (args.includes('win-local')) throw new Error('unreachable');
+      assert.ok(args.includes('wsl-local'));
+      return { runtime: { state: 'ready', reachable: true } };
+    } } } });
+  assert.equal(result.ok, false);
+  assert.equal(result.checks.find((c) => c.name === 'orca.capabilities')?.ok, true);
+  assert.match(result.checks.find((c) => c.name === 'orca.win-local')!.detail, /WSL NAT gateway/);
+});

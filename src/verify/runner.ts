@@ -39,6 +39,12 @@ function tail(output: string): string {
 function commandEnv(scratch: string, hooks: string): NodeJS.ProcessEnv {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
     /^(?:PATH|PATHEXT|SYSTEMROOT|WINDIR|SYSTEMDRIVE|COMSPEC|LANG|LC_\w+|TZ)$/i.test(name)));
+  if (process.platform === 'win32') {
+    for (const name of ['JAVA_HOME', 'ANDROID_HOME', 'GRADLE_USER_HOME']) {
+      if (process.env[name]) env[name] = process.env[name];
+    }
+    env.HOST = '127.0.0.1';
+  }
   return {
     ...env, HOME: scratch, USERPROFILE: scratch, TMPDIR: scratch, TEMP: scratch, TMP: scratch,
     GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: hooks,
@@ -71,8 +77,11 @@ async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.
       childEnv.TMPDIR = childEnv.TMP = childEnv.TEMP = temporary;
     }
     const argv = vitest ? args.map((arg) => arg === vitestReporterArg ? `--reporter=${vitest.reporter}` : arg) : args;
+    // Node cannot exec a .bat directly. Never interpolate arbitrary arguments into cmd.
+    const gradle = process.platform === 'win32' && check.file === 'gradlew.bat';
+    if (gradle && argv.some((arg) => !/^[a-zA-Z0-9_.=-]+$/.test(arg))) throw new Error('Invalid Gradle argument');
     const result = await new Promise<CommandEvidence>((complete) => {
-      execFile(check.file, argv, { cwd: directory, env: childEnv, windowsHide: true, timeout, maxBuffer: 16 * 1024 * 1024 },
+      execFile(gradle ? process.env.ComSpec! : check.file, gradle ? ['/d', '/c', '.\\gradlew.bat', ...argv] : argv, { cwd: directory, env: childEnv, windowsHide: true, timeout, maxBuffer: 16 * 1024 * 1024 },
         (error, stdout, stderr) => complete({
           ...base, exitCode: error ? typeof error.code === 'number' ? error.code : null : 0,
           timedOut: error?.killed === true, stdoutTail: tail(stdout), stderrTail: tail(stderr),
@@ -207,7 +216,14 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
 
     current = 'clean_commands';
     if (!contract.commands.length) return finish('unverified', 'No trusted acceptance commands were configured');
-    await runCleanCommands(git, headTree, contract.commands, directory, hooks, evidence.commands, new Set(protectedFiles.addedTests));
+    if (request.executeClean) {
+      evidence.commands = await request.executeClean(head, contract.commands, protectedFiles.addedTests);
+      if (evidence.commands.length !== contract.commands.length && evidence.commands.every(passedCommand)) {
+        return finish('unverified', 'Incomplete acceptance evidence from target');
+      }
+    } else {
+      await runCleanCommands(git, headTree, contract.commands, directory, hooks, evidence.commands, new Set(protectedFiles.addedTests));
+    }
     const failure = evidence.commands.find((command) => !passedCommand(command));
     if (failure?.timedOut) return finish('unverified', 'Acceptance command timed out');
     if (failure?.exitCode === null) return finish('unverified', `Acceptance command could not complete (${failure.error ?? 'process error'})`);

@@ -214,3 +214,28 @@ test('reconciliation follows an exited predecessor through multiple handoffs bef
   assert.deepEqual((await reconciliation.tick()).settledExecutions, []);
   assert.deepEqual(orca.stopped, []);
 });
+
+test('execution snapshots survive project moves and route reconciliation to the original host', async (t) => {
+  const f = fixture(t);
+  f.task('host');
+  f.ledger.db.exec("UPDATE projects SET execution_environment='win-local'");
+  const lease = f.state.claimTask('host', 'worker', 1000, 0);
+  const opts = { ownerId: 'worker', fencingToken: lease.fencingToken, nowMs: 2 };
+  f.state.transitionTask('host', 'running', opts);
+  const execution = { id: 'run', provider: 'codex', dispatchId: 'ctx_host', startedAt: 1 };
+  f.state.recordExecution('host', { ...execution, status: 'starting' }, opts);
+  f.ledger.db.exec("UPDATE projects SET execution_environment='wsl-local'");
+  f.state.recordExecution('host', { ...execution, status: 'running' }, opts);
+  const local = new FixtureOrca();
+  const remote = new FixtureOrca();
+  remote.workers.set('ctx_host', { dispatchId: 'ctx_host', state: 'live', handedOnTo: 'ctx_next' });
+  remote.workers.set('ctx_next', { dispatchId: 'ctx_next', state: 'live', followUpOf: 'ctx_host' });
+  const host = { async inspect(): Promise<never> { throw new Error(); }, async accept() { return []; } };
+  const loop = new Reconciler(f.ledger, local, { clock: () => 10,
+    targets: new Map([['win-local', { orca: remote, host }]]) });
+  await loop.tick();
+  assert.deepEqual(remote.lookedUp, ['ctx_host', 'ctx_next']);
+  assert.deepEqual(local.lookedUp, []);
+  assert.deepEqual({ ...f.ledger.db.prepare('SELECT execution_environment,dispatch_id FROM executions').get() },
+    { execution_environment: 'win-local', dispatch_id: 'ctx_next' });
+});

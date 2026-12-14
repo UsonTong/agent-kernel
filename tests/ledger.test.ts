@@ -284,3 +284,22 @@ if (!isMainThread) {
     }
   });
 }
+
+if (isMainThread) test('upgrades populated v2 projects and historical executions in place exactly once', (t) => {
+  const { ledger } = openFixture(t);
+  seedTask(ledger);
+  const state = new TaskStateMachine(ledger);
+  const { fencingToken } = state.claimTask('task', 'owner', 5000, 1001);
+  state.recordExecution('task', { id: 'legacy', provider: 'codex', status: 'starting', startedAt: 1002 },
+    { ownerId: 'owner', fencingToken, nowMs: 1002 });
+  const history = ledger.queryEvents();
+  ledger.db.exec('ALTER TABLE projects DROP COLUMN execution_environment; ALTER TABLE projects DROP COLUMN orca_repo; ALTER TABLE executions DROP COLUMN execution_environment;');
+  for (let i = 0; i < 2; i++) {
+    const upgraded = new Ledger(ledger.path);
+    try {
+      assert.equal(upgraded.db.prepare('SELECT execution_environment FROM projects').get()?.execution_environment, 'wsl-local');
+      assert.equal(upgraded.db.prepare('SELECT execution_environment FROM executions').get()?.execution_environment, 'wsl-local');
+      assert.deepEqual(upgraded.queryEvents(), history);
+    } finally { upgraded.close(); }
+  }
+});

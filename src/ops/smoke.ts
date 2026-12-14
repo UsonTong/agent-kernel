@@ -108,6 +108,22 @@ export async function runDailySmoke(options: DailySmokeOptions): Promise<DailySm
           if (result.length !== 1 || result[0] !== 'ok') throw new Error(`SQLite integrity_check failed (${result.length} findings)`);
           return 'PRAGMA integrity_check passed';
         });
+        if (options.probeOrca && database && integrity) {
+          const targets = database.prepare("SELECT DISTINCT execution_environment FROM projects WHERE status='active'").all();
+          for (const row of targets) {
+            const environment = String(row.execution_environment);
+            if (environment === (options.orcaOptions?.environment ?? 'wsl-local')) continue;
+            await check(`orca.${environment}`, async () => {
+              try {
+                const adapter = new OrcaAdapter({ executable: 'orca-ide', ...options.orcaOptions, environment });
+                await adapter.probeCapabilities();
+                return `${environment} ready and reachable`;
+              } catch {
+                throw new Error(`${environment} unreachable. Check the paired endpoint against the current WSL NAT gateway.`);
+              }
+            });
+          }
+        }
         const wal = await check('ledger.wal', () => {
           if (!database) throw new Error('Ledger could not be opened');
           const mode = database.prepare('PRAGMA journal_mode').get()?.journal_mode;

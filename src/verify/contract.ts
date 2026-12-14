@@ -105,6 +105,7 @@ export interface VerifyCommitRequest {
   authorProvider: string;
   reviewerProvider: string;
   reviewer?: CrossModelReviewer;
+  executeClean?: (head: string, commands: readonly VerificationCommand[], addedTests: readonly string[]) => Promise<CommandEvidence[]>;
   tempRoot?: string;
 }
 

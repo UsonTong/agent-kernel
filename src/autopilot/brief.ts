@@ -54,7 +54,7 @@ export function buildWorkerBrief(input: WorkerBriefInput): string {
       : 'Test baseline: no failing tests are tolerated.',
     ...(input.priorAttempt ? [`## Previous attempt\n${input.priorAttempt}`] : []),
     `## Fixed rules
-1. Work only in this worktree and commit only on branch \`${input.branch}\`. Do not switch branches.
+1. Work only in this worktree and commit only on branch \`${input.branch}\` (if Orca added a username prefix, use that exact prefixed branch in this worktree). Do not switch branches.
 2. Do not merge, rebase onto, or push to \`${input.defaultBranch}\` or any other branch, and do not push to any remote.
 3. Preserve baseline tests and other protected files. The only additions allowed under protected paths are new test files in protected test directories, subject to the acceptance rule above. A commit that touches \`.claude/\`, \`.vscode/\` or \`.mcp.json\` is rejected outright.
 4. Do not special-case tests in production code or weaken assertions.

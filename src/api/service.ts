@@ -46,7 +46,7 @@ function jsonColumn(value: unknown): JsonValue {
   return typeof value === 'string' ? JSON.parse(value) as JsonValue : null;
 }
 
-const projectFields = 'id,name,repo_path AS repoPath,default_branch AS defaultBranch,verify_command AS verifyCommand,max_concurrency AS maxConcurrency,status,created_at AS createdAt,updated_at AS updatedAt,contract_json AS contract,routes_json AS routes,pilot_since AS pilotSince';
+const projectFields = 'id,name,repo_path AS repoPath,default_branch AS defaultBranch,verify_command AS verifyCommand,max_concurrency AS maxConcurrency,status,created_at AS createdAt,updated_at AS updatedAt,contract_json AS contract,routes_json AS routes,pilot_since AS pilotSince,execution_environment,orca_repo';
 const taskFields = 'id,project_id AS projectId,title,spec_json AS spec,status,priority,queue_order AS queueOrder,defer_count AS deferCount,rework_count AS reworkCount,max_rework AS maxRework,verdict,verdict_evidence_json AS verdictEvidence,created_at AS createdAt,updated_at AS updatedAt';
 const cardFields = 'id,project_id AS projectId,task_id AS taskId,kind,title,context_md AS contextMd,question,options_json AS options,recommended_option AS recommendedOption,status,answer_text AS answerText,answered_at AS answeredAt,created_at AS createdAt';
 
@@ -134,6 +134,16 @@ function projectRoutes(input: unknown) {
   }));
 }
 
+function target(data: Record<string, unknown>) {
+  const environment = stringField(data, 'execution_environment', 100);
+  const repo = data.orca_repo == null ? null : stringField(data, 'orca_repo', 500);
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(environment)
+    || (repo && !/^(id|name):[^\r\n\0]+$/.test(repo)) || (environment !== 'wsl-local' && !repo)) {
+    throw new ApiError(400, 'A remote target requires an environment and an id: or name: Orca repository selector');
+  }
+  return { environment, repo };
+}
+
 function projectRow(row: Record<string, unknown>) {
   return { ...row, contract: jsonColumn(row.contract), routes: jsonColumn(row.routes) };
 }
@@ -162,9 +172,9 @@ export class KernelApiService {
     const counts = this.ledger.db.prepare(`SELECT
       (SELECT COUNT(*) FROM tasks WHERE status IN ('claimed','running','verifying','merging')) AS activeTasks,
       (SELECT COUNT(*) FROM decision_cards WHERE status='open') AS pendingDecisions`).get();
-    const activeProjects = this.ledger.db.prepare("SELECT id, status FROM projects WHERE status = 'active' ORDER BY created_at,id").all();
+    const activeProjects = this.ledger.db.prepare("SELECT id, status, execution_environment, orca_repo FROM projects WHERE status = 'active' ORDER BY created_at,id").all();
     const autopilotProjects = activeProjects.filter((project) => this.autopilotEnabled(project)).map((project) => project.id);
-    return { status: 'ok', now: new Date().toISOString(), ...counts, autopilotProjects };
+    return { status: 'ok', now: new Date().toISOString(), ...counts, autopilotProjects, projects: activeProjects };
   }
 
   listProjects() {
@@ -183,16 +193,32 @@ export class KernelApiService {
     const pilotSince = data.pilotSince === undefined ? null : stringField(data, 'pilotSince', 10);
     if (pilotSince !== null && (!/^\d{4}-\d{2}-\d{2}$/.test(pilotSince) || !Number.isFinite(Date.parse(pilotSince))
       || new Date(pilotSince).toISOString().slice(0, 10) !== pilotSince)) throw new ApiError(400, 'Invalid pilotSince date');
+    const { environment, repo } = target({ execution_environment: 'wsl-local', ...data });
     const maxConcurrency = integer(data.maxConcurrency ?? 1, 'maxConcurrency', 1);
     const now = Date.now();
     const result = writeTransaction(this.ledger.db, () => {
       if (this.ledger.db.prepare('SELECT 1 FROM projects WHERE id=?').get(id)) throw new ApiError(409, 'Project already exists');
       const project = this.ledger.db.prepare(`INSERT INTO projects
-        (id,name,repo_path,default_branch,verify_command,max_concurrency,created_at,updated_at,contract_json,routes_json,pilot_since)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING ${projectFields}`).get(id, name, repoPath, defaultBranch, verifyCommand, maxConcurrency,
-          now, now, contract, routes, pilotSince)!;
-      this.ledger.appendEvent({ ts: now, entityType: 'project', entityId: id, eventType: 'project.registered', payload: { name } });
+        (id,name,repo_path,default_branch,verify_command,max_concurrency,created_at,updated_at,contract_json,routes_json,pilot_since,execution_environment,orca_repo)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING ${projectFields}`).get(id, name, repoPath, defaultBranch, verifyCommand, maxConcurrency,
+          now, now, contract, routes, pilotSince, environment, repo)!;
+      this.ledger.appendEvent({ ts: now, entityType: 'project', entityId: id, eventType: 'project.registered', payload: { name, execution_environment: environment, orca_repo: repo } });
       return projectRow(project);
+    });
+    this.notify();
+    return result;
+  }
+
+  updateProjectTarget(id: string, data: Record<string, unknown>) {
+    const { environment, repo } = target(data);
+    const result = writeTransaction(this.ledger.db, () => {
+      const now = Date.now();
+      const row = this.ledger.db.prepare(`UPDATE projects SET execution_environment=?,orca_repo=?,updated_at=? WHERE id=?
+        RETURNING ${projectFields}`).get(environment, repo, now, id);
+      if (!row) throw new ApiError(404, 'Project not found');
+      this.ledger.appendEvent({ ts: now, entityType: 'project', entityId: id, eventType: 'project.target_updated',
+        payload: { execution_environment: environment, orca_repo: repo } });
+      return projectRow(row);
     });
     this.notify();
     return result;

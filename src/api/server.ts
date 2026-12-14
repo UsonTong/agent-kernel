@@ -140,6 +140,11 @@ export function createKernelApiServer(options: KernelApiOptions) {
         case '/api/events': json(response, 200, service.pollEvents(query)); return;
       }
     }
+    const projectTarget = method === 'PUT' ? /^\/api\/projects\/([^/]+)\/target$/.exec(path) : null;
+    if (projectTarget) {
+      json(response, 200, service.updateProjectTarget(idFromPath(projectTarget[1]!), object(await readBody(request))));
+      return;
+    }
     const projectContract = method === 'PUT' ? /^\/api\/projects\/([^/]+)\/contract$/.exec(path) : null;
     if (projectContract) {
       json(response, 200, service.updateProjectContract(idFromPath(projectContract[1]!), object(await readBody(request))));

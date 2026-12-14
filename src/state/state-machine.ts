@@ -30,6 +30,7 @@ export interface TransitionOptions {
 }
 
 export interface ExecutionInput {
+  executionEnvironment?: string;
   id: string;
   provider: string;
   model?: string | null;
@@ -208,8 +209,10 @@ export class TaskStateMachine {
       const result = this.ledger.db.prepare(`
         INSERT INTO executions (
           id, task_id, fencing_token, provider, model, dispatch_id, orca_run_id, worktree_path,
-          base_commit, wip_commit, status, failure_class, started_at, finished_at, summary_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          base_commit, wip_commit, status, failure_class, started_at, finished_at, summary_json, execution_environment
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, (
+          SELECT p.execution_environment FROM projects p JOIN tasks t ON t.project_id=p.id WHERE t.id=?
+        )))
         ON CONFLICT(id) DO UPDATE SET
           provider = excluded.provider, model = excluded.model, dispatch_id = excluded.dispatch_id,
           orca_run_id = excluded.orca_run_id, worktree_path = excluded.worktree_path,
@@ -220,7 +223,7 @@ export class TaskStateMachine {
       `).run(execution.id, taskId, opts.fencingToken, execution.provider, execution.model ?? null,
         execution.dispatchId ?? null, execution.orcaRunId ?? null, execution.worktreePath ?? null,
         execution.baseCommit ?? null, execution.wipCommit ?? null, execution.status, execution.failureClass ?? null,
-        execution.startedAt, execution.finishedAt ?? null, JSON.stringify(execution.summary ?? null));
+        execution.startedAt, execution.finishedAt ?? null, JSON.stringify(execution.summary ?? null), execution.executionEnvironment ?? null, taskId);
       if (result.changes === 0) throw new ExecutionLeaseConflictError(execution.id);
 
       this.ledger.appendEvent({
@@ -246,7 +249,8 @@ export class TaskStateMachine {
         if (!index) continue;
         const from = ids[index - 1]!;
         history.add(from);
-        if (history.has(to) || this.ledger.db.prepare('SELECT 1 FROM executions WHERE dispatch_id=?').get(to)) {
+        if (history.has(to) || this.ledger.db.prepare(`SELECT 1 FROM executions WHERE dispatch_id=?
+          AND execution_environment=(SELECT execution_environment FROM executions WHERE id=?)`).get(to, executionId)) {
           throw new ExecutionLeaseConflictError(executionId);
         }
         const result = this.ledger.db.prepare(`UPDATE executions SET dispatch_id=?

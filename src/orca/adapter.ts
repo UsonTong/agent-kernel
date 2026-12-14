@@ -262,12 +262,20 @@ export class OrcaAdapter {
     return this.command(['orchestration', 'reply', '--from', mailbox, '--id', messageId, '--body', body]);
   }
 
-  async findRepoId(repoPath: string): Promise<string | undefined> {
+  async worktreeBranch(selector: string): Promise<string> {
+    const tree = record((await this.command(['worktree', 'show', '--worktree', selector])).worktree);
+    const branch = string(tree?.branch);
+    if (!branch?.startsWith('refs/heads/') || selector !== 'id:' + tree?.id) throw new Error('Unexpected Orca worktree');
+    return branch.slice('refs/heads/'.length);
+  }
+
+  async findRepoId(repoPath: string, selector?: string): Promise<string | undefined> {
     const result = await this.command(['repo', 'list']);
     const repos = Array.isArray(result.repos) ? result.repos : [];
     for (const row of repos) {
       const repo = record(row);
-      if (repo?.path === repoPath && string(repo.id)) return string(repo.id);
+      if (repo?.path === repoPath && string(repo.id)
+        && (!selector || selector === 'id:' + repo.id || selector === 'name:' + (repo.displayName ?? repo.name))) return string(repo.id);
     }
     return undefined;
   }
