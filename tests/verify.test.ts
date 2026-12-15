@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync,
+  statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { decideRework, verifyCommit, type VerificationCheckId, type VerifyCommitRequest } from '../src/index.js';
@@ -399,7 +400,151 @@ test('does not allow a test-like name to bypass fixture, helper or configuration
 
 const offline = (script: string) => ({ file: 'unshare', args: ['-Urn', 'bash', '--noprofile', '--norc', '-euc', script] });
 
+function prismaFixture(t: TestContext) {
+  const f = gitFixture(t);
+  const head = f.commit({ 'src/greet.cjs': legalSource });
+  const cache = join(dirname(f.scratch), 'prisma');
+  mkdirSync(cache);
+  const previous = process.env.KERNEL_VERIFY_PRISMA_CACHE;
+  t.after(() => {
+    if (previous === undefined) delete process.env.KERNEL_VERIFY_PRISMA_CACHE;
+    else process.env.KERNEL_VERIFY_PRISMA_CACHE = previous;
+  });
+  const run = (source: string | undefined, command: { file: string; args: string[] }) => {
+    if (source === undefined) delete process.env.KERNEL_VERIFY_PRISMA_CACHE;
+    else process.env.KERNEL_VERIFY_PRISMA_CACHE = source;
+    return verifyCommit(f.request(head, { contract: { commands: [command] } }));
+  };
+  return { cache, scratch: f.scratch, run };
+}
+
+test('unset and empty Prisma cache leave the scratch home unseeded', async t => {
+  const { run } = prismaFixture(t);
+  for (const source of [undefined, '']) {
+    const result = await run(source, { file: process.execPath, args: ['-e',
+      "require('assert')(!require('fs').existsSync(require('path').join(process.env.HOME, '.cache')))"] });
+    assert.equal(result.verdict, 'verified');
+  }
+});
+
+test('invalid Prisma roots stop verification before acceptance commands', async t => {
+  const { cache, scratch, run } = prismaFixture(t);
+  const file = join(cache, 'file');
+  writeFileSync(file, 'not a directory');
+  for (const source of ['.', join(cache, 'missing'), file]) {
+    const result = await run(source, { file: process.execPath, args: ['--version'] });
+    assert.equal(result.verdict, 'unverified');
+    assert.deepEqual(result.evidence.commands, []);
+    assert.deepEqual(readdirSync(scratch), []);
+  }
+});
+
 if (process.platform === 'linux') {
+  test('only direct locked script-free installs receive their own pnpm store or npm cache', async t => {
+    const f = gitFixture(t);
+    const head = f.commit({ 'src/greet.cjs': legalSource });
+    const bin = join(dirname(f.scratch), 'bin');
+    const store = join(dirname(f.scratch), 'store');
+    const cache = join(dirname(f.scratch), 'npm-cache');
+    mkdirSync(bin);
+    mkdirSync(store);
+    mkdirSync(cache);
+    for (const file of ['pnpm', 'npm']) {
+      writeFileSync(join(bin, file), '#!/bin/sh\nenv | grep -E "^(KERNEL_VERIFY_|npm_config_)" || true\n', { mode: 0o755 });
+    }
+    const previous = process.env.KERNEL_VERIFY_PNPM_STORE;
+    const previousNpm = process.env.KERNEL_VERIFY_NPM_CACHE;
+    const path = process.env.PATH!;
+    t.after(() => {
+      process.env.PATH = path;
+      if (previous === undefined) delete process.env.KERNEL_VERIFY_PNPM_STORE;
+      else process.env.KERNEL_VERIFY_PNPM_STORE = previous;
+      if (previousNpm === undefined) delete process.env.KERNEL_VERIFY_NPM_CACHE;
+      else process.env.KERNEL_VERIFY_NPM_CACHE = previousNpm;
+    });
+    process.env.PATH = bin + ':' + path;
+    const install = { file: 'pnpm', args: ['install', '--frozen-lockfile', '--ignore-scripts'] };
+    const ci = { file: 'npm', args: ['--prefix', 'apps/director-desk', 'ci', '--ignore-scripts'] };
+    const run = (commands: typeof install[]) => verifyCommit(f.request(head, { contract: { commands } }));
+    process.env.KERNEL_VERIFY_PNPM_STORE = store;
+    process.env.KERNEL_VERIFY_NPM_CACHE = cache;
+    const result = await run([install, ci, { file: 'npm', args: ['ci', '--offline', '--ignore-scripts'] },
+      ...['run build', 'run test', 'run prisma:generate', 'install --frozen-lockfile', 'install --ignore-scripts',
+        'install --ignore-scripts --frozen-lockfile --ignore-scripts=false'].map(args => ({ file: 'pnpm', args: args.split(' ') })),
+      ...['run build', 'run test', 'ci', 'run ci --ignore-scripts', 'ci --ignore-scripts --ignore-scripts=false']
+        .map(args => ({ file: 'npm', args: args.split(' ') })),
+      offline('pnpm install --frozen-lockfile --ignore-scripts'), offline('npm ci --ignore-scripts')]);
+    assert.equal(result.verdict, 'verified', JSON.stringify(result.evidence));
+    const [pnpm, npm, offlineCi, ...others] = result.evidence.commands.map(c => c.stdoutTail);
+    const retry = ['npm_config_fetch_retries=5', 'npm_config_fetch_retry_mintimeout=2000',
+      'npm_config_fetch_retry_maxtimeout=15000'];
+    assert.deepEqual(pnpm!.split('\n').sort(), [...retry, 'npm_config_store_dir=' + store,
+      'npm_config_verify_store_integrity=true', 'npm_config_ignore_pnpmfile=true', 'npm_config_network_concurrency=6',
+      'npm_config_package_import_method=clone-or-copy'].sort());
+    for (const output of [npm, offlineCi]) {
+      assert.deepEqual(output!.split('\n').sort(), [...retry, 'npm_config_cache=' + cache].sort());
+    }
+    for (const output of others) assert.equal(output, '');
+
+    delete process.env.KERNEL_VERIFY_PNPM_STORE;
+    delete process.env.KERNEL_VERIFY_NPM_CACHE;
+    const unconfigured = await run([install, ci]);
+    assert.equal(unconfigured.verdict, 'verified');
+    for (const command of unconfigured.evidence.commands) assert.equal(command.stdoutTail, '');
+    symlinkSync(store, store + '-link');
+    for (const invalid of ['.', store + '-missing', join(bin, 'pnpm'), store + '-link']) {
+      process.env.KERNEL_VERIFY_PNPM_STORE = invalid;
+      process.env.KERNEL_VERIFY_NPM_CACHE = invalid;
+      for (const command of [install, ci]) {
+        const invalidResult = await run([command]);
+        assert.equal(invalidResult.verdict, 'unverified');
+        assert.equal(invalidResult.evidence.commands[0]?.exitCode, null);
+        assert.match(invalidResult.evidence.commands[0]?.error ?? '', /KERNEL_VERIFY_(PNPM_STORE|NPM_CACHE)|ENOENT/);
+      }
+    }
+  });
+
+  test('three offline verifications get independent writable Prisma engines and no host setting', async t => {
+    const { cache, scratch, run } = prismaFixture(t);
+    const path = 'master/abcdef/debian-openssl-3.0.x/schema-engine';
+    const engine = join(cache, path);
+    mkdirSync(dirname(engine), { recursive: true });
+    const script = '#!/bin/sh\necho cached\n';
+    writeFileSync(engine, script);
+    chmodSync(engine, 0o555);
+    writeFileSync(engine + '.sha256', 'original', { mode: 0o444 });
+    const results = await Promise.all([1, 2, 3].map(i => run(cache, offline(`
+      test ! -v KERNEL_VERIFY_PRISMA_CACHE
+      engine="$HOME/.cache/prisma/${path}"
+      test "$("$engine")" = cached
+      test "$(cat "$engine.sha256")" = original
+      echo ${i} > "$engine.sha256"
+      echo changed > "$engine"
+      echo "$HOME"
+    `))));
+    for (const result of results) assert.equal(result.verdict, 'verified', JSON.stringify(result.evidence));
+    assert.equal(new Set(results.map(r => r.evidence.commands[0]?.stdoutTail)).size, 3);
+    assert.equal(readFileSync(engine, 'utf8'), script);
+    assert.equal(statSync(engine).mode & 0o777, 0o555);
+    assert.equal(readFileSync(engine + '.sha256', 'utf8'), 'original');
+    assert.deepEqual(readdirSync(scratch), []);
+  });
+
+  test('Prisma cache rejects symlinks at the root and inside the cache before commands run', async t => {
+    const { cache, scratch, run } = prismaFixture(t);
+    const outside = join(dirname(cache), 'outside');
+    writeFileSync(outside, 'private');
+    symlinkSync(cache, cache + '-link');
+    for (const source of [cache + '-link', cache]) {
+      if (source === cache) symlinkSync(outside, join(cache, 'engine'));
+      const result = await run(source, offline('cat "$HOME/.cache/prisma/engine"'));
+      assert.equal(result.verdict, 'unverified');
+      assert.match(result.evidence.checks.find(c => c.id === 'clean_commands')!.detail, /KERNEL_VERIFY_PRISMA_CACHE/);
+      assert.deepEqual(result.evidence.commands, []);
+      assert.deepEqual(readdirSync(scratch), []);
+    }
+  });
+
   test('real offline pnpm filter binds a typed Node test to the executing package only', async t => {
     const f = gitFixture(t);
     const path = 'src/utils/vehicle-category-core.test.ts';

@@ -63,6 +63,10 @@ worker 收到的说明由 title、spec 和项目契约拼成，包含目标、�
 
 基线中的测试、共享夹具、辅助文件和验证配置按指纹保护，不能修改、删除或改名。受保护的测试目录允许新增测试文件，也允许它们和生产代码一起提交。内核只认验收命令在干净副本上生成的、能够对应到新增文件的通过记录。未被发现、跳过或缺少通过记录的新增测试不能通过验收。
 
+可将服务环境变量 `KERNEL_VERIFY_PRISMA_CACHE` 设为受信任的只读 Prisma 缓存目录的绝对真实路径（目录下包含 `master/<引擎版本>/<平台>/`）。每次干净验收前，内核将其中的常规目录和文件复制到独立的 `$HOME/.cache/prisma`，保留执行位并允许属主写入副本。验收命令不继承该变量，副本随临时目录清理。路径无效、包含符号链接或特殊文件时终止本次验收。未设置或值为空时不创建缓存。
+
+`KERNEL_VERIFY_PNPM_STORE` 和 `KERNEL_VERIFY_NPM_CACHE` 可分别指向服务账号独占的可写目录（绝对真实路径，权限 `0700`）。前者仅用于直接执行的 `pnpm install --frozen-lockfile --ignore-scripts`，校验包完整性、禁用 pnpmfile 钩子并使用独立副本。后者仅用于直接执行的 `npm ci --ignore-scripts`，支持在 `ci` 前指定 `--prefix <目录>` 和在其后添加 `--offline`。配置缓存后对应安装命令启用网络重试。其他命令（包括 `unshare` 包装命令）不继承这些设置。未配置时保留默认安装行为。
+
 有新增测试时，内核可在 `unshare`、shell、pnpm 或 npm 包装下采集 Node、Vitest、pytest 和 unittest 的结构化结果。以框架提供的实际源文件路径相对于干净导出根目录进行精确匹配。命令文本和控制台输出不能证明某个文件通过。包装脚本需保留报告器的环境变量（Node 的 `NODE_OPTIONS`，Python 的 `PYTHONPATH` 和 `PYTEST_PLUGINS`）。已有的已知失败基线仍走专用报告器。Gradle 继续使用 `junitTestReport`，其 `directory` 和 `sourceDirectories` 相对仓库根目录，按 Java/Kotlin 包路径和测试类名匹配。
 
 Linux 测试需要可用的 `unshare -Urn` 和 Python 3。将 Vitest CLI 和装有 pytest 的 `python` 放入 PATH 后，运行 `KERNEL_FRAMEWORK_TESTS=1 pnpm test` 可一并验证这两个框架的真实离线执行。

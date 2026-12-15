@@ -2,7 +2,7 @@
 // Copyright (c) 2026 enderfga. See THIRD_PARTY_NOTICES.md.
 
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { chmod, constants, copyFile, lstat, mkdir, mkdtemp, open, readdir, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import type { Verdict } from '../state/state-machine.js';
@@ -53,6 +53,39 @@ function commandEnv(scratch: string, hooks: string): NodeJS.ProcessEnv {
   };
 }
 
+async function cacheDirectory(name: string, source: string, scratch: string): Promise<string> {
+  const path = resolve(source);
+  if (!isAbsolute(source) || await realpath(source) !== path || !(await lstat(path)).isDirectory()
+    || isInside(path, await realpath(scratch))) {
+    throw new Error(`${name} must be an absolute real directory separate from the scratch home`);
+  }
+  return path;
+}
+
+async function installEnv(file: string, args: string[], scratch: string): Promise<NodeJS.ProcessEnv> {
+  if (!args.includes('--ignore-scripts')) return {};
+  const retry = {
+    npm_config_fetch_retries: '5', npm_config_fetch_retry_mintimeout: '2000',
+    npm_config_fetch_retry_maxtimeout: '15000',
+  };
+  if (file === 'npm') {
+    const cache = process.env.KERNEL_VERIFY_NPM_CACHE;
+    const command = args[0] === '--prefix' && args[1] && !args[1].startsWith('-') ? args.slice(2) : args;
+    if (!cache || command[0] !== 'ci' || !command.includes('--ignore-scripts')
+      || command.slice(1).some(arg => arg !== '--ignore-scripts' && arg !== '--offline')) return {};
+    return { ...retry, npm_config_cache: await cacheDirectory('KERNEL_VERIFY_NPM_CACHE', cache, scratch) };
+  }
+  // Match only the locked install. Extra options could override either safety flag.
+  const source = process.env.KERNEL_VERIFY_PNPM_STORE;
+  if (!source || file !== 'pnpm' || args.length !== 3 || args[0] !== 'install' || !args.includes('--frozen-lockfile')) return {};
+  return {
+    ...retry, npm_config_store_dir: await cacheDirectory('KERNEL_VERIFY_PNPM_STORE', source, scratch),
+    npm_config_verify_store_integrity: 'true', npm_config_network_concurrency: '6',
+    // --ignore-scripts alone still permits .pnpmfile hooks. Avoid hard links to shared content.
+    npm_config_ignore_pnpmfile: 'true', npm_config_package_import_method: 'clone-or-copy',
+  };
+}
+
 async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.ProcessEnv, sequence: number,
   newTests: ReadonlySet<string>): Promise<CommandEvidence> {
   const cwd = check.cwd ?? '.';
@@ -70,7 +103,7 @@ async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.
       ? await prepareNodeReporter(env.HOME!, tree, sequence, check.nodeTestBaseline, newTests) : undefined;
     const junit = check.junitTestReport && newTests.size
       ? await prepareJUnitReport(tree, check.junitTestReport, newTests) : undefined;
-    const childEnv = { ...env };
+    const childEnv = { ...env, ...await installEnv(check.file, args, env.HOME!) };
     if (node) childEnv.NODE_OPTIONS = node.nodeOptions;
     if (vitest && check.vitestTmpfs) {
       temporary = await mkdtemp('/dev/shm/agent-kernel-vitest-');
@@ -110,6 +143,38 @@ async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.
   }
 }
 
+async function copyPrismaEntry(source: string, destination: string): Promise<void> {
+  const stat = await lstat(source);
+  if (!stat.isFile() && !stat.isDirectory()) {
+    throw new Error('KERNEL_VERIFY_PRISMA_CACHE rejects symlinks and special files');
+  }
+  // Pin each Linux directory while descending so replacing a parent with a link
+  // cannot redirect later reads. Never open a link in place of a regular file.
+  const linux = process.platform === 'linux';
+  const handle = linux ? await open(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+    | (stat.isDirectory() ? constants.O_DIRECTORY : 0)) : undefined;
+  try {
+    const path = handle ? `/proc/self/fd/${handle.fd}` : source;
+    if (handle) {
+      const opened = await handle.stat();
+      if (opened.dev !== stat.dev || opened.ino !== stat.ino) throw new Error('Prisma cache changed during copy');
+    } else if (await realpath(path) !== path) {
+      throw new Error('KERNEL_VERIFY_PRISMA_CACHE rejects symlinks');
+    }
+    if (stat.isDirectory()) {
+      await mkdir(destination, { mode: 0o700 });
+      for (const name of await readdir(path)) {
+        await copyPrismaEntry(join(path, name), join(destination, name));
+      }
+    } else {
+      await copyFile(path, destination, constants.COPYFILE_EXCL);
+      await chmod(destination, (stat.mode & 0o777) | 0o200);
+    }
+  } finally {
+    await handle?.close();
+  }
+}
+
 export async function runCleanCommands(
   git: VerificationGit, entries: ReadonlyMap<string, TreeEntry>, commands: readonly VerificationCommand[],
   directory: string, hooks: string, results: CommandEvidence[], newTests: ReadonlySet<string> = new Set(),
@@ -117,13 +182,23 @@ export async function runCleanCommands(
   const tree = join(directory, 'tree');
   // A unique home avoids matching common source terms in repository privacy checks.
   const scratch = await mkdtemp(join(directory, 'home-'));
-  await mkdir(tree);
-  await git.exportTree(entries, tree);
-  const env = commandEnv(scratch, hooks);
-  for (const command of commands) {
-    const result = await runCommand(command, tree, env, results.length, newTests);
-    results.push(result);
-    if (!passedCommand(result) && !command.continueAfterFailure) break;
+  const cache = process.env.KERNEL_VERIFY_PRISMA_CACHE;
+  try {
+    if (cache) {
+      const source = await cacheDirectory('KERNEL_VERIFY_PRISMA_CACHE', cache, scratch);
+      await mkdir(join(scratch, '.cache'), { mode: 0o700 });
+      await copyPrismaEntry(source, join(scratch, '.cache', 'prisma'));
+    }
+    await mkdir(tree);
+    await git.exportTree(entries, tree);
+    const env = commandEnv(scratch, hooks);
+    for (const command of commands) {
+      const result = await runCommand(command, tree, env, results.length, newTests);
+      results.push(result);
+      if (!passedCommand(result) && !command.continueAfterFailure) break;
+    }
+  } finally {
+    if (cache) await rm(scratch, { recursive: true, force: true, maxRetries: 3 });
   }
 }
 
