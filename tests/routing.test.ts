@@ -39,6 +39,9 @@ test('classifies the six failure classes and keeps Claude API-key throttling sep
     [{ provider: 'codex', watchdog: 'no_output' }, { category: 'stalled', action: 'retry_backoff' }],
     [{ provider: 'codex', message: 'total runtime timeout' }, { category: 'stalled', action: 'retry_backoff' }],
     [{ provider: 'codex', message: 'Tool error' }, { category: 'model_failure', action: 'fail_or_rework' }],
+    [{ provider: 'codex', message: 'You hit your usage limit. Resets at 2026-12-22T08:00:00Z', nowMs },
+      { category: 'quota_exhausted', action: 'handoff_or_cooldown', resetAt: '2026-12-22T08:00:00.000Z' }],
+    [{ provider: 'codex', message: 'insufficient_quota', nowMs }, { category: 'quota_exhausted', action: 'handoff_or_cooldown' }],
     [{ provider: 'grok', exitCode: 137, stderr: 'Unknown termination reason' }, { category: 'unknown', action: 'trip_circuit' }],
   ];
   for (const [signal, expected] of cases) assert.deepEqual(classifyFailure(signal), expected, JSON.stringify(signal));

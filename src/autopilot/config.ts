@@ -14,6 +14,7 @@ export interface AutopilotConfig {
   workerStallMs: number;
   reviewerProviders: string[];
   reviewerExclude: string[];
+  allowSameProviderReviewFallback: boolean;
   fallbackProviders: string[];
   defaultRoutes: Partial<Record<TaskKind, Route>>;
   maxPerProvider: number;
@@ -33,6 +34,11 @@ function milliseconds(env: NodeJS.ProcessEnv, key: string, fallback: number, min
   if (raw === undefined || raw === '') return fallback;
   if (!/^\d+$/.test(raw) || Number(raw) < min || Number(raw) > max) throw new Error(`Invalid ${key}`);
   return Number(raw);
+}
+
+function booleanFlag(env: NodeJS.ProcessEnv, key: string): boolean {
+  const raw = env[key]?.trim().toLowerCase();
+  return raw === '1' || raw === 'true';
 }
 
 /**
@@ -65,6 +71,7 @@ export function readAutopilotConfig(env: NodeJS.ProcessEnv): AutopilotConfig {
     reviewTimeoutMs: milliseconds(env, 'KERNEL_AUTOPILOT_REVIEW_TIMEOUT_MS', 20 * 60_000, 60_000, 3 * 3_600_000),
     reviewerProviders: csv(env.KERNEL_AUTOPILOT_REVIEWERS ?? 'claude,antigravity,codex'),
     reviewerExclude: csv(env.KERNEL_AUTOPILOT_REVIEWER_EXCLUDE ?? DEFAULT_REVIEWER_EXCLUDE.join(',')),
+    allowSameProviderReviewFallback: booleanFlag(env, 'KERNEL_AUTOPILOT_ALLOW_SAME_PROVIDER_REVIEW_FALLBACK'),
     fallbackProviders: csv(env.KERNEL_AUTOPILOT_FALLBACK_PROVIDERS ?? 'codex,claude,antigravity'),
     defaultRoutes, maxPerProvider,
     mailboxWorktree: env.KERNEL_ORCA_MAILBOX_WORKTREE?.trim() || undefined,

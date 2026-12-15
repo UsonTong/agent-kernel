@@ -41,16 +41,18 @@ function clockHours(hours: string, amPm: string): number {
 export function parseResetTime(text: string, nowMs = Date.now()): string | undefined {
   const epoch = /limit reached\|(\d{10,13})\b/i.exec(text);
   if (epoch) return resetTimestamp(epoch[1]);
-  const iso = /\b(?:resets?|reset_at|resets_at|until|again at)\b[^0-9]{0,8}(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)/i.exec(text);
+  const iso = /\b(?:resets?|reset_at|resets_at|until|again at)\b[^0-9]{0,8}(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)/i.exec(text);
   if (iso) return resetTimestamp(iso[1]);
-  const dated = /try again at ([a-z]{3})[a-z]* (\d{1,2})(?:st|nd|rd|th)?,? (\d{4}),? (\d{1,2}):(\d{2})\s*([ap]m)/i.exec(text);
+  const dated = /(?:try again|resets?) at ([a-z]{3})[a-z]* (\d{1,2})(?:st|nd|rd|th)?(?:,? (\d{4}))?,? (\d{1,2}):(\d{2})\s*([ap]m)/i.exec(text);
   if (dated) {
     const [, month = '', day, year, hours = '', minutes, amPm = ''] = dated;
     const index = months.indexOf(month.toLowerCase());
-    const at = new Date(Number(year), index, Number(day), clockHours(hours, amPm), Number(minutes));
+    const baseYear = year ? Number(year) : new Date(nowMs).getFullYear();
+    const at = new Date(baseYear, index, Number(day), clockHours(hours, amPm), Number(minutes));
+    if (!year && at.getTime() <= nowMs) at.setFullYear(baseYear + 1);
     if (index >= 0 && Number.isFinite(at.getTime())) return at.toISOString();
   }
-  const timed = /try again at (\d{1,2}):(\d{2})\s*([ap]m)/i.exec(text);
+  const timed = /(?:try again|resets?) at (\d{1,2}):(\d{2})\s*([ap]m)/i.exec(text);
   if (timed) {
     const [, hours = '', minutes, amPm = ''] = timed;
     const at = new Date(nowMs);

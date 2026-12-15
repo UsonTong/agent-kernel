@@ -25,7 +25,7 @@ import { buildReworkMessage, buildWorkerBrief } from './brief.js';
 import { projectModels, readModelSettings } from './model-settings.js';
 import { BranchDeliveryError, deliverVerifiedBranch, importHostBranch, syncProjectBaseline, type ProjectOrigin } from './origin.js';
 import { DEFAULT_REVIEWER_EXCLUDE } from './config.js';
-import { createOrcaReviewer, type ReviewContext } from './reviewer.js';
+import { applySameProviderNotice, createOrcaReviewer, type ReviewContext } from './reviewer.js';
 import { parseTaskSpec, type TaskSpec } from './spec.js';
 
 export interface AutopilotOrca extends WorkerObserver {
@@ -64,6 +64,8 @@ export interface AutopilotOptions {
   reviewerProviders?: readonly string[];
   /** Providers never used as reviewers, even when the council or reviewerProviders list them. Defaults to grok. */
   reviewerExclude?: readonly string[];
+  /** Opt-in emergency fallback to a fresh isolated same-provider read-only review only when all cross-model reviewers are unavailable. Defaults to false. */
+  allowSameProviderReviewFallback?: boolean;
   /** Test seam: builds the cross-model reviewer for one verification. */
   reviewerFactory?: (context: ReviewContext) => CrossModelReviewer;
   reviewTimeoutMs?: number;
@@ -103,6 +105,9 @@ type ExecutionSummary = { branch: string; worktreeSelector: string; baseBranch: 
 
 type SubmissionEvidence = VerificationEvidence & { branch: string; dispatchId: string | null };
 type RecordedVerdict = { verdict: VerificationResult['verdict']; evidence: SubmissionEvidence };
+type ReviewerCandidate = Route & { sameProviderFallback?: boolean };
+const REVIEWER_POOL = ['claude', 'antigravity', 'codex'] as const;
+const REVIEWER_UPSTREAM_UNAVAILABLE_RE = /\b(?:HTTP(?:\/\d(?:\.\d)?)?|status(?: code)?|API Error)\s*[:=]?\s*(50[234]|529)\b|\b(?:api_error|overloaded_error|bad gateway|service unavailable|gateway timeout)\b|\b50[234]\s+(?:bad gateway|service unavailable|gateway timeout)\b/i;
 const kinds = ['worker_question', 'worker_escalation', ...choiceDecisionKinds];
 
 function message(error: unknown): string {
@@ -950,37 +955,91 @@ export class Autopilot {
       event.stopReason === 'start-blocked' || event.stopReason === 'agent-interactive-prompt');
   }
 
-  private reviewerCandidates(task: TaskRow, author: string): Route[] {
+  private reviewerCandidates(task: TaskRow, author: string): ReviewerCandidate[] {
     const council = this.options.modelSettingsPath
       ? projectModels(readModelSettings(this.options.modelSettingsPath), task.projectId).council : [];
-    const order = ['claude', 'antigravity', 'codex'];
-    const rank = (provider: string) => order.indexOf(providerName(provider));
-    return selectReviewerCandidates({ council, fallback: this.options.reviewerProviders ?? order,
-      exclude: this.options.reviewerExclude ?? DEFAULT_REVIEWER_EXCLUDE, author,
+    const exclude = this.options.reviewerExclude ?? DEFAULT_REVIEWER_EXCLUDE;
+    const rank = (provider: string) => REVIEWER_POOL.indexOf(providerName(provider) as (typeof REVIEWER_POOL)[number]);
+    const crossModel: ReviewerCandidate[] = selectReviewerCandidates({ council, fallback: this.options.reviewerProviders ?? REVIEWER_POOL,
+      exclude, author,
       available: (provider) => this.availability(provider).allowed })
-      .filter(({ provider }) => order.includes(providerName(provider)))
-      .sort((a, b) => rank(a.provider) - rank(b.provider));
+      .filter(({ provider }) => REVIEWER_POOL.includes(providerName(provider) as (typeof REVIEWER_POOL)[number]))
+      .sort((a, b) => rank(a.provider) - rank(b.provider))
+      .map((route) => ({ ...route, sameProviderFallback: false }));
+    if (!this.options.allowSameProviderReviewFallback) return crossModel;
+    const authorCanonical = providerName(author);
+    const excluded = new Set(exclude.map(providerName));
+    if (!REVIEWER_POOL.includes(authorCanonical as (typeof REVIEWER_POOL)[number])
+      || excluded.has(authorCanonical)
+      || !this.availability(authorCanonical).allowed) {
+      return crossModel;
+    }
+    const councilAuthor = council.find((route) => providerName(route.provider) === authorCanonical);
+    return [...crossModel, councilAuthor
+      ? { ...councilAuthor, provider: authorCanonical, sameProviderFallback: true }
+      : { provider: authorCanonical, sameProviderFallback: true }];
+  }
+
+  private recordReviewerUnavailableCooldown(provider: string, summary: string | undefined, taskId: string): { category: string; until: number } | undefined {
+    if (!summary) return undefined;
+    const now = this.clock();
+    const classification = classifyFailure({ provider, message: summary, nowMs: now });
+    const cooldown = { quota: 3_600_000, rateLimit: 300_000, circuit: 3_600_000, ...this.options.cooldownMs };
+    let category: string | undefined;
+    let until: number | undefined;
+    if (classification.category === 'quota_exhausted') {
+      const parsedReset = classification.resetAt ? Date.parse(classification.resetAt) : NaN;
+      category = 'quota_exhausted';
+      until = Number.isFinite(parsedReset) ? Math.max(parsedReset, now + 60_000) : now + cooldown.quota;
+    } else if (classification.category === 'rate_limited') {
+      category = 'rate_limited';
+      until = now + cooldown.rateLimit;
+    } else if (classification.category === 'auth_invalid') {
+      category = 'auth_invalid';
+      until = now + cooldown.circuit;
+    } else if (REVIEWER_UPSTREAM_UNAVAILABLE_RE.test(summary)) {
+      category = 'provider_unavailable';
+      until = now + cooldown.rateLimit;
+    }
+    if (!category || until === undefined) return undefined;
+    const canonical = providerName(provider);
+    writeTransaction(this.ledger.db, () => {
+      recordProviderCooldown(this.ledger, canonical, until, now, { reason: category, role: 'reviewer' });
+      if (category === 'auth_invalid') {
+        this.ledger.appendEvent({ ts: now, entityType: 'provider', entityId: canonical, taskId,
+          eventType: 'circuit.tripped', payload: { category: 'auth_invalid', action: 'trip_circuit', provider, role: 'reviewer',
+            detail: summary.slice(0, 2000) } });
+      }
+    });
+    return { category, until };
   }
 
   /** Tries reviewer candidates in order; one stuck at an interactive prompt is stopped, cooled down and skipped. */
-  private reviewerChain(task: TaskRow, candidates: readonly Route[], base: Omit<ReviewContext, 'onDispatched'>, headCommit: string,
+  private reviewerChain(task: TaskRow, candidates: readonly ReviewerCandidate[], base: Omit<ReviewContext, 'onDispatched'>, headCommit: string,
     used: { provider: string }, environment: string): CrossModelReviewer {
     const orca = this.client(environment);
     const make = this.options.reviewerFactory ?? ((ctx: ReviewContext) => createOrcaReviewer(orca, ctx));
     return async (request) => {
       const blocked: string[] = [];
-      for (const { provider: candidate, model, effort } of candidates) {
+      for (let index = 0; index < candidates.length; index += 1) {
+        const { provider: candidate, model, effort, sameProviderFallback = false } = candidates[index]!;
         const reviewer = make({ ...base, ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+          ...(sameProviderFallback ? { sameProviderFallback: true } : {}),
           onDispatched: (worker) => this.ledger.appendEvent({ ts: this.clock(), entityType: 'task',
           entityId: task.taskId, taskId: task.taskId, fencingToken: task.fencingToken, eventType: 'verify.review_dispatched',
-          payload: { reviewer: candidate, environment, model: model ?? null, effort: effort ?? null, dispatchId: worker.dispatchId, runId: worker.runId ?? null, headCommit } }) });
+          payload: { reviewer: candidate, environment, model: model ?? null, effort: effort ?? null, dispatchId: worker.dispatchId, runId: worker.runId ?? null, headCommit, sameProviderFallback } }) });
         try {
-          const result = await reviewer({ ...request, reviewerProvider: candidate });
-          if (result.decision === 'unavailable' && candidate !== candidates.at(-1)?.provider) {
-            this.ledger.appendEvent({ ts: this.clock(), entityType: 'task', entityId: task.taskId, taskId: task.taskId,
-              fencingToken: task.fencingToken, eventType: 'verify.reviewer_unavailable',
-              payload: { reviewer: candidate, environment, headCommit } });
-            continue;
+          const raw = await reviewer({ ...request, reviewerProvider: candidate });
+          const result = sameProviderFallback ? applySameProviderNotice(raw, candidate) : raw;
+          if (result.decision === 'unavailable') {
+            const cooldown = this.recordReviewerUnavailableCooldown(candidate, result.summary, task.taskId);
+            if (index < candidates.length - 1) {
+              this.ledger.appendEvent({ ts: this.clock(), entityType: 'task', entityId: task.taskId, taskId: task.taskId,
+                fencingToken: task.fencingToken, eventType: 'verify.reviewer_unavailable',
+                payload: { reviewer: candidate, environment, headCommit, sameProviderFallback,
+                  ...(cooldown ? { category: cooldown.category, cooldownUntil: cooldown.until } : {}) } });
+              continue;
+            }
           }
           used.provider = candidate;
           return result;
@@ -1034,12 +1093,13 @@ export class Autopilot {
     const headCommit = branch ? await readHead().catch(() => null) : null;
     this.ledger.appendEvent({ ts: this.clock(), entityType: 'task', entityId: taskId, taskId, fencingToken: task.fencingToken,
       eventType: 'task.verification_started', payload: { branch, headCommit, baseCommit, dispatchId: execution.dispatchId } });
-    let candidates: Route[] = [];
+    let candidates: ReviewerCandidate[] = [];
     let reviewerError: string | undefined;
     try { candidates = this.reviewerCandidates(task, execution.provider); }
     catch (error) { reviewerError = message(error); }
     const used = { provider: candidates[0]?.provider ?? '' };
     const reviewerProvider = used.provider;
+    const allowSameProviderReview = candidates.some((candidate) => candidate.sameProviderFallback);
     let result: VerificationResult;
     if (summary.expectedCommit && headCommit !== summary.expectedCommit) {
       result = { verdict: 'unverified', evidence: { baseCommit: execution.baseCommit, headCommit: summary.expectedCommit,
@@ -1064,7 +1124,9 @@ export class Autopilot {
               exitCode: null, error: message(error), stdoutTail: '', stderrTail: '' }];
           }
         } } : {}),
-        authorProvider: execution.provider, reviewerProvider, ...(reviewer ? { reviewer } : {}),
+        authorProvider: execution.provider, reviewerProvider,
+        ...(allowSameProviderReview ? { allowSameProviderReview: true } : {}),
+        ...(reviewer ? { reviewer } : {}),
         ...(this.options.tempRoot ? { tempRoot: this.options.tempRoot } : {}) });
       result.evidence.review.reviewerProvider = used.provider;
       if (reviewerError) result.evidence.review.summary = `Model settings could not be read: ${reviewerError}`;

@@ -109,6 +109,8 @@ export interface VerifyCommitRequest {
   contract: AcceptanceContract;
   authorProvider: string;
   reviewerProvider: string;
+  /** Opt-in emergency fallback when no distinct cross-model reviewer is available. Defaults to false. */
+  allowSameProviderReview?: boolean;
   reviewer?: CrossModelReviewer;
   executeClean?: (head: string, commands: readonly VerificationCommand[], addedTests: readonly string[]) => Promise<CommandEvidence[]>;
   tempRoot?: string;

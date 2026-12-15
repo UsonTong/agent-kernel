@@ -117,8 +117,9 @@ worker_done 后在任务分支的最新提交上跑 `verifyCommit` 全套：有�
 | `KERNEL_AUTOPILOT_LEASE_MS` | `900000` | 自动派活任务的租约。 |
 | `KERNEL_AUTOPILOT_WORKER_STALL_MS` | `1200000` | 编码 worker 无进展阈值，单位毫秒。 |
 | `KERNEL_AUTOPILOT_REVIEW_TIMEOUT_MS` | `1200000` | 等审查员回复的上限，超时判未验证。 |
-| `KERNEL_AUTOPILOT_REVIEWERS` | `claude,codex` | 审查员候选顺序；接入模型设置时接在 council 之后作后备。 |
+| `KERNEL_AUTOPILOT_REVIEWERS` | `claude,antigravity,codex` | 审查员候选顺序；接入模型设置时接在 council 之后作后备。 |
 | `KERNEL_AUTOPILOT_REVIEWER_EXCLUDE` | `grok` | 永不担任审查员的 provider，逗号分隔，同时作用于 council 和后备列表；设为空值则不排除。 |
+| `KERNEL_AUTOPILOT_ALLOW_SAME_PROVIDER_REVIEW_FALLBACK` | `false` | 设为 `1` 或 `true` 时，仅在全部异构审查器不可用（冷却/熔断或本轮均失败）且作者属于 `claude`/`antigravity`/`codex` 且未被排除时，启用全新独立只读同源应急审查会话（`grok` 始终排除；6 项确定性门禁不变）。 |
 | `KERNEL_AUTOPILOT_FALLBACK_PROVIDERS` | `codex,claude,antigravity` | 换家顺序。 |
 | `KERNEL_AUTOPILOT_DEFAULT_ROUTES` | 见上 | 项目没有路由时的默认路由。 |
 | `KERNEL_AUTOPILOT_MAX_PER_PROVIDER` | `2` | 每家同时运行的写代码 worker 上限（1 至 3）。 |

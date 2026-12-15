@@ -47,6 +47,7 @@ class FakeOrca implements AutopilotOrca {
   readonly released: string[] = [];
   readonly worktrees = new Map<string, string>();
   reviewDecision: 'APPROVE' | 'REJECT' = 'APPROVE';
+  readonly reviewReplies = new Map<string, { type?: OrcaWorkerEvent['type']; subject?: string; body: string; outcome?: string }>();
   readonly blockedAgents = new Set<string>();
   private readonly startKeys = new Map<string, string>();
   /** Agents whose start is accepted but then escalated as stuck at a startup menu. */
@@ -78,8 +79,16 @@ class FakeOrca implements AutopilotOrca {
       return { dispatchId, runId: 'run_1', requestId: undefined, terminalHandle: undefined, worktree: request.worktree, state: 'starting' };
     }
     if (request.taskId.includes('#review#')) {
-      this.messages.push({ id: `msg_review_${dispatchId}`, dispatchId, type: 'worker_done', stopReason: undefined, subject: 'Review',
-        body: `${REVIEW_MARKER}${this.reviewDecision}\nChecked the diff.`, payload: { dispatchId, outcome: 'succeeded' } });
+      const custom = this.reviewReplies.get(request.agent);
+      if (custom) {
+        const type = custom.type ?? 'worker_done';
+        this.messages.push({ id: `msg_review_${dispatchId}`, dispatchId, type, stopReason: undefined,
+          subject: custom.subject ?? 'Review', body: custom.body,
+          payload: { dispatchId, ...(type === 'worker_done' ? { outcome: custom.outcome ?? 'succeeded' } : {}) } });
+      } else {
+        this.messages.push({ id: `msg_review_${dispatchId}`, dispatchId, type: 'worker_done', stopReason: undefined, subject: 'Review',
+          body: `${REVIEW_MARKER}${this.reviewDecision}\nChecked the diff.`, payload: { dispatchId, outcome: 'succeeded' } });
+      }
       return { dispatchId, runId: 'run_1', requestId: undefined, terminalHandle: undefined, worktree: request.worktree, state: 'ready' };
     }
     const path = join(this.root, 'wt', request.name!);
@@ -991,6 +1000,12 @@ test('reads the autopilot switch with proj-e2e-sandbox as the default', () => {
   assert.deepEqual(readAutopilotConfig({}).reviewerExclude, ['grok']);
   assert.deepEqual(readAutopilotConfig({ KERNEL_AUTOPILOT_REVIEWER_EXCLUDE: '' }).reviewerExclude, []);
   assert.deepEqual(readAutopilotConfig({ KERNEL_AUTOPILOT_REVIEWER_EXCLUDE: 'grok, codex' }).reviewerExclude, ['grok', 'codex']);
+  assert.equal(readAutopilotConfig({}).allowSameProviderReviewFallback, false);
+  assert.equal(readAutopilotConfig({ KERNEL_AUTOPILOT_ALLOW_SAME_PROVIDER_REVIEW_FALLBACK: '0' }).allowSameProviderReviewFallback, false);
+  assert.equal(readAutopilotConfig({ KERNEL_AUTOPILOT_ALLOW_SAME_PROVIDER_REVIEW_FALLBACK: 'false' }).allowSameProviderReviewFallback, false);
+  assert.equal(readAutopilotConfig({ KERNEL_AUTOPILOT_ALLOW_SAME_PROVIDER_REVIEW_FALLBACK: 'yes' }).allowSameProviderReviewFallback, false);
+  assert.equal(readAutopilotConfig({ KERNEL_AUTOPILOT_ALLOW_SAME_PROVIDER_REVIEW_FALLBACK: '1' }).allowSameProviderReviewFallback, true);
+  assert.equal(readAutopilotConfig({ KERNEL_AUTOPILOT_ALLOW_SAME_PROVIDER_REVIEW_FALLBACK: 'true' }).allowSameProviderReviewFallback, true);
 });
 
 function observed(f: ReturnType<typeof fixture>) {
@@ -1286,3 +1301,141 @@ for (const tamper of [false, true]) {
     }
   });
 }
+
+test('default-off same-provider fallback records 502/quota cooldowns and never invokes the author provider', async (t) => {
+  const f = fixture(t, { reviewerProviders: ['claude', 'antigravity', 'codex'] });
+  f.orca.reviewReplies.set('claude', { type: 'escalation', subject: '502', body: 'status 502 Bad Gateway' });
+  f.orca.reviewReplies.set('codex', { type: 'escalation', subject: 'Quota', body: 'insufficient_quota' });
+  f.enqueue('no-self-review', 'p1', { provider: 'antigravity' });
+  const autopilot = f.make();
+  await pass(autopilot);
+  assert.equal(f.orca.authorStarts()[0]?.agent, 'antigravity');
+  const commit = f.orca.commit('ctx_1', { 'src/app.mjs': fixedSource });
+  f.orca.post('ctx_1', 'worker_done', `COMMIT=${commit}`);
+  await pass(autopilot);
+  assert.deepEqual(f.status('no-self-review'), { status: 'needs_decision', reworkCount: 0, verdict: 'unverified' });
+  assert.deepEqual(f.orca.starts.filter((start) => start.taskId.includes('#review#')).map((start) => start.agent), ['claude', 'codex']);
+  assert.notEqual(providerCooldownUntil(f.ledger, 'claude'), null);
+  assert.notEqual(providerCooldownUntil(f.ledger, 'codex'), null);
+
+  // Subsequent task with claude & codex already cooling immediately yields unverified without calling antigravity.
+  f.enqueue('no-self-review-2', 'p2', { provider: 'antigravity' });
+  await pass(autopilot);
+  const secondDispatch = `ctx_${f.orca.starts.findIndex((start) => start.taskId === 'no-self-review-2') + 1}`;
+  const commit2 = f.orca.commit(secondDispatch, { 'src/app.mjs': fixedSource });
+  f.orca.post(secondDispatch, 'worker_done', `COMMIT=${commit2}`);
+  await pass(autopilot);
+  assert.deepEqual(f.status('no-self-review-2'), { status: 'needs_decision', reworkCount: 0, verdict: 'unverified' });
+  assert.deepEqual(f.orca.starts.filter((start) => start.taskId.startsWith('no-self-review-2#review#')), []);
+});
+
+test('opt-in same-provider fallback strictly prefers healthy cross-model reviewers first', async (t) => {
+  const f = fixture(t, {
+    reviewerProviders: ['claude', 'antigravity', 'codex'],
+    allowSameProviderReviewFallback: true,
+  });
+  f.enqueue('prefer-cross', 'p1', { provider: 'antigravity' });
+  const autopilot = f.make();
+  await pass(autopilot);
+  const commit = f.orca.commit('ctx_1', { 'src/app.mjs': fixedSource });
+  f.orca.post('ctx_1', 'worker_done', `COMMIT=${commit}`);
+  await pass(autopilot);
+  assert.deepEqual(f.status('prefer-cross'), { status: 'done', reworkCount: 0, verdict: 'verified' });
+  const reviews = f.orca.starts.filter((start) => start.taskId.includes('#review#'));
+  assert.equal(reviews.length, 1);
+  assert.equal(reviews[0]!.agent, 'claude');
+  assert.equal(reviews[0]!.taskId, `prefer-cross#review#${commit}#claude`);
+  const dispatched = f.ledger.queryEvents({ taskId: 'prefer-cross' })
+    .find((event) => event.eventType === 'verify.review_dispatched')!.payload as Record<string, unknown>;
+  assert.equal(dispatched.reviewer, 'claude');
+  assert.equal(dispatched.sameProviderFallback, false);
+  const completed = f.ledger.queryEvents({ taskId: 'prefer-cross' })
+    .find((event) => event.eventType === 'task.completed')!.payload as Record<string, unknown>;
+  assert.equal(completed.reviewer, 'claude');
+  assert.doesNotMatch(String(completed.review), /同源应急审查/);
+});
+
+test('opt-in same-provider fallback cools down 502/quota reviewers and falls back to an isolated read-only session for approve and reject', async (t) => {
+  const f = fixture(t, {
+    reviewerProviders: ['claude', 'antigravity', 'codex'],
+    allowSameProviderReviewFallback: true,
+    cooldownMs: { quota: 3_600_000, rateLimit: 600_000, circuit: 3_600_000 },
+  });
+  const resetIso = new Date(Date.now() + 6 * 3_600_000).toISOString();
+  f.orca.reviewReplies.set('claude', { type: 'escalation', subject: 'Upstream 502', body: 'API Error: 502 Bad Gateway (api_error)' });
+  f.orca.reviewReplies.set('codex', { type: 'escalation', subject: 'Quota', body: `You've hit your usage limit. Resets at ${resetIso}` });
+  const autopilot = f.make();
+
+  // First task: claude hits 502, codex hits usage limit -> both cooled down, falls back to isolated antigravity (APPROVE).
+  f.enqueue('fallback-approve', 'p1', { provider: 'antigravity' });
+  await pass(autopilot);
+  const approveCommit = f.orca.commit('ctx_1', { 'src/app.mjs': fixedSource });
+  f.orca.post('ctx_1', 'worker_done', `COMMIT=${approveCommit}`);
+  await pass(autopilot);
+
+  assert.deepEqual(f.status('fallback-approve'), { status: 'done', reworkCount: 0, verdict: 'verified' });
+  const firstReviews = f.orca.starts.filter((start) => start.taskId.startsWith('fallback-approve#review#'));
+  assert.deepEqual(firstReviews.map((start) => start.agent), ['claude', 'codex', 'antigravity']);
+  const selfReview = firstReviews[2]!;
+  assert.equal(selfReview.taskId, `fallback-approve#review#${approveCommit}#antigravity#same-provider-fallback`);
+  assert.match(f.orca.briefs.get(selfReview)!, /异构审查器全不可用的同源应急审查/);
+  assert.match(f.orca.briefs.get(selfReview)!, /不得偏袒|严禁偏袒/);
+
+  const claudeUntil = providerCooldownUntil(f.ledger, 'claude');
+  const codexUntil = providerCooldownUntil(f.ledger, 'codex');
+  assert.notEqual(claudeUntil, null);
+  assert.equal(codexUntil, Date.parse(resetIso));
+
+  const dispatchedEvents = f.ledger.queryEvents({ taskId: 'fallback-approve' })
+    .filter((event) => event.eventType === 'verify.review_dispatched')
+    .map((event) => event.payload as Record<string, unknown>);
+  assert.deepEqual(dispatchedEvents.map((event) => [event.reviewer, event.sameProviderFallback]), [
+    ['claude', false], ['codex', false], ['antigravity', true],
+  ]);
+  const completed = f.ledger.queryEvents({ taskId: 'fallback-approve' })
+    .find((event) => event.eventType === 'task.completed')!.payload as Record<string, unknown>;
+  assert.equal(completed.reviewer, 'antigravity');
+  assert.ok(String(completed.review).startsWith('[同源应急审查：异构审查器全不可用，由独立只读 antigravity 会话执行]\n'));
+
+  // Second task: claude & codex are already cooled down -> skips directly to same-provider fallback (REJECT).
+  f.orca.reviewDecision = 'REJECT';
+  f.enqueue('fallback-reject', 'p2', { provider: 'antigravity' }, 0);
+  await pass(autopilot);
+  const rejectDispatch = `ctx_${f.orca.starts.findIndex((start) => start.taskId === 'fallback-reject') + 1}`;
+  const rejectCommit = f.orca.commit(rejectDispatch, { 'src/app.mjs': fixedSource });
+  f.orca.post(rejectDispatch, 'worker_done', `COMMIT=${rejectCommit}`);
+  await pass(autopilot);
+
+  assert.deepEqual(f.status('fallback-reject'), { status: 'needs_decision', reworkCount: 0, verdict: 'falsified' });
+  const secondReviews = f.orca.starts.filter((start) => start.taskId.startsWith('fallback-reject#review#'));
+  assert.deepEqual(secondReviews.map((start) => start.agent), ['antigravity']);
+  assert.equal(secondReviews[0]!.taskId, `fallback-reject#review#${rejectCommit}#antigravity#same-provider-fallback`);
+  const verdictPayload = f.ledger.queryEvents({ taskId: 'fallback-reject' })
+    .find((event) => event.eventType === 'task.verdict_recorded')!.payload as { evidence: { review: { summary?: string; status: string } } };
+  assert.equal(verdictPayload.evidence.review.status, 'rejected');
+  assert.ok(verdictPayload.evidence.review.summary?.startsWith('[同源应急审查：异构审查器全不可用，由独立只读 antigravity 会话执行]\n'));
+  const [card] = f.service.listDecisions({}) as unknown as { taskId: string; contextMd: string }[];
+  assert.equal(card?.taskId, 'fallback-reject');
+  assert.ok(card?.contextMd.includes('[同源应急审查：异构审查器全不可用，由独立只读 antigravity 会话执行]'));
+});
+
+test('opt-in same-provider fallback still strictly excludes grok as reviewer and fallback', async (t) => {
+  const f = fixture(t, {
+    reviewerProviders: ['grok', 'claude', 'antigravity', 'codex'],
+    reviewerExclude: [],
+    allowSameProviderReviewFallback: true,
+  });
+  const now = Date.now();
+  for (const provider of ['claude', 'antigravity', 'codex']) {
+    recordProviderCooldown(f.ledger, provider, now + 3_600_000, now);
+  }
+  f.enqueue('grok-author', 'p1', { provider: 'grok', model: 'grok-code' });
+  const autopilot = f.make();
+  await pass(autopilot);
+  assert.equal(f.orca.authorStarts()[0]?.agent, 'grok');
+  const commit = f.orca.commit('ctx_1', { 'src/app.mjs': fixedSource });
+  f.orca.post('ctx_1', 'worker_done', `COMMIT=${commit}`);
+  await pass(autopilot);
+  assert.deepEqual(f.status('grok-author'), { status: 'needs_decision', reworkCount: 0, verdict: 'unverified' });
+  assert.deepEqual(f.orca.starts.filter((start) => start.taskId.includes('#review#')), []);
+});

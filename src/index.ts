@@ -76,7 +76,7 @@ export { buildReworkMessage, buildWorkerBrief, COMMIT_MARKER } from './autopilot
 export type { WorkerBriefInput } from './autopilot/brief.js';
 export { DEFAULT_AUTOPILOT_PROJECTS, DEFAULT_REVIEWER_EXCLUDE, DEFAULT_ROUTES, readAutopilotConfig } from './autopilot/config.js';
 export type { AutopilotConfig } from './autopilot/config.js';
-export { createOrcaReviewer, parseReviewReply, REVIEW_MARKER, reviewBrief, waitForDispatchSettlement } from './autopilot/reviewer.js';
+export { applySameProviderNotice, createOrcaReviewer, parseReviewReply, REVIEW_MARKER, reviewBrief, sameProviderReviewNotice, waitForDispatchSettlement } from './autopilot/reviewer.js';
 export type { ReviewContext, ReviewOrca } from './autopilot/reviewer.js';
 export { parseTaskSpec, TASK_KINDS } from './autopilot/spec.js';
 export type { TaskKind, TaskSpec } from './autopilot/spec.js';

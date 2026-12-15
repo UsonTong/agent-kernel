@@ -317,7 +317,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     current = 'cross_model_review';
     const author = providerIdentity(request.authorProvider);
     const reviewer = providerIdentity(request.reviewerProvider);
-    if (!author || !reviewer || author === reviewer) {
+    if (!author || !reviewer || (author === reviewer && !request.allowSameProviderReview)) {
       evidence.review.status = 'unavailable';
       return finish('unverified', 'Cross-model review requires a distinct author and reviewer provider');
     }

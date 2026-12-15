@@ -72,7 +72,8 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
         ...(process.platform === 'linux' && userInfo().username === 'kernel' ? { reviewReader: env.KERNEL_REVIEW_READER ?? 'agent' } : {}),
         ...(env.KERNEL_MODEL_SETTINGS_PATH ? { modelSettingsPath: env.KERNEL_MODEL_SETTINGS_PATH } : {}),
         workerStallMs: config.workerStallMs, reviewTimeoutMs: config.reviewTimeoutMs, reviewerProviders: config.reviewerProviders,
-        reviewerExclude: config.reviewerExclude, maxPerProvider: config.maxPerProvider,
+        reviewerExclude: config.reviewerExclude, allowSameProviderReviewFallback: config.allowSameProviderReviewFallback,
+        maxPerProvider: config.maxPerProvider,
         router: { defaultRoutes: config.defaultRoutes, fallbackProviders: config.fallbackProviders }, mailboxWorktree, onError,
       });
     } else onError(new Error('Autopilot disabled: none of KERNEL_AUTOPILOT_PROJECTS is registered'));
