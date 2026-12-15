@@ -52,7 +52,7 @@ export type TestReport = { tests: (TestIdentity & { state: string; fileOnly?: bo
 export type TestRun = NonNullable<CommandEvidence['testRun']> & { passedFiles?: string[]; incompleteFiles?: string[] };
 
 export function compareTestReport(data: TestReport, exitCode: number | null, known: readonly TestIdentity[],
-  newTests: ReadonlySet<string> = new Set()): TestRun {
+  newTests: ReadonlySet<string> = new Set(), compiledSources?: ReadonlyMap<string, string>): TestRun {
   if (typeof data.fault !== 'boolean' || !Array.isArray(data.tests) || data.tests.some((test) =>
     typeof test?.file !== 'string' || !isRepoPath(test.file) || typeof test.title !== 'string' || !test.title
     || !['pass', 'fail', 'skip', 'todo'].includes(test.state))) throw new Error('Invalid test report');
@@ -68,7 +68,10 @@ export function compareTestReport(data: TestReport, exitCode: number | null, kno
   const observed = new Map<string, boolean>();
   if (passed) {
     for (const { file, state, fileOnly } of data.tests) {
-      if (newTests.has(file) && !fileOnly) observed.set(file, state === 'pass' && observed.get(file) !== false);
+      const source = compiledSources?.get(file) ?? file;
+      if (newTests.has(source) && !fileOnly) {
+        observed.set(source, state === 'pass' && (source === file || exitCode === 0) && observed.get(source) !== false);
+      }
     }
   }
   const passedFiles = [...observed].filter(([, allPassed]) => allPassed).map(([file]) => file).sort();

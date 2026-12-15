@@ -1,13 +1,14 @@
 import { mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import type { TreeEntry } from './git.js';
 import { prepareNodeReporter } from './node-baseline.js';
 import { compareTestReport, prepareVitestReporter, readVitestBaseline, type TestRun } from './vitest-baseline.js';
 
 // Command text only selects instrumentation. Never infer execution, paths or a
 // passing result from the command, package name, stdout or stderr.
 export async function prepareWrappedTests(file: string, args: string[], env: NodeJS.ProcessEnv, tree: string,
-  newTests: ReadonlySet<string>) {
+  newTests: ReadonlySet<string>, entries: ReadonlyMap<string, TreeEntry>) {
   const command = [file, ...args].join(' ');
   const files = [...newTests];
   const js = files.some(path => /\.[cm]?[jt]sx?$/i.test(path))
@@ -15,7 +16,7 @@ export async function prepareWrappedTests(file: string, args: string[], env: Nod
   const python = files.some(path => path.endsWith('.py')) && /\b(?:pytest|unittest|python[0-9.]*)\b/.test(command);
   if (!js && !python) return;
   const dir = await mkdtemp(join(env.HOME!, 'kernel-tests-'));
-  const node = js ? await prepareNodeReporter(dir, tree, 0, undefined, newTests) : undefined;
+  const node = js ? await prepareNodeReporter(dir, tree, 0, undefined, newTests, entries) : undefined;
   const vitest = js ? await prepareVitestReporter(dir, tree, 0) : undefined;
   if (node && vitest) {
     // Only instrument the actual Vitest CLI process, even when nested inside

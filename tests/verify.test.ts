@@ -389,6 +389,109 @@ test('leaves new test files unverified when omitted, skipped or empty', async (t
   assert.equal(result.evidence.review.status, 'not_run');
 });
 
+const agents = 'apps/agents-cli';
+const config = `{
+  // Only explicit local options are trusted.
+  "compilerOptions": { "module": "NodeNext", "noCheck": true,
+    "rootDir": "./src", /* build */ "outDir": "dist", },
+}`;
+const compileAgents = { file: process.execPath,
+  args: [join(process.cwd(), 'node_modules/typescript/bin/tsc'), '-p', agents] };
+const compiled = (name: string) => `${agents}/dist/bridge/${name}.test.js`;
+const source = (name: string) => `${agents}/src/bridge/${name}.test.ts`;
+const nodeTests = (...files: string[]) => ({ file: process.execPath, args: ['--test', ...files] });
+const passing = "import { test } from 'node:test'; test('works', () => {});\n";
+
+test('credits untracked tsc outputs to exact new sources with both Node reporters', async t => {
+  const f = gitFixture(t);
+  const baseCommit = f.commit({ [agents + '/tsconfig.json']: config });
+  const added = [source('compose-auth'), source('view') + 'x', agents + '/src/esm.test.mts', agents + '/src/cjs.test.cts'];
+  const head = f.commit(Object.fromEntries(added.map(file => [file, passing])));
+  const result = await verifyCommit(f.request(head, { baseCommit, contract: { commands: [
+    compileAgents,
+    { ...nodeTests(compiled('compose-auth'), compiled('view')),
+      nodeTestBaseline: { directory: agents + '/dist', failures: [] } },
+    nodeTests(agents + '/dist/esm.test.mjs', agents + '/dist/cjs.test.cjs'),
+  ] } }));
+  assert.equal(result.verdict, 'verified', JSON.stringify(result.evidence));
+  assert.deepEqual(result.evidence.commands[1]?.passedTestFiles, added.slice(0, 2));
+  assert.deepEqual(result.evidence.commands[2]?.passedTestFiles, added.slice(2).sort());
+});
+
+test('never credits tracked JavaScript, ambiguous stems, another package or empty and partial runs', async t => {
+  const f = gitFixture(t);
+  const baseCommit = f.commit({ [agents + '/tsconfig.json']: config, 'apps/other/tsconfig.json': config,
+    [compiled('old')]: passing });
+  const head = f.commit({
+    [source('fake')]: '', [compiled('fake')]: passing, [source('old')]: '',
+    [source('compose-auth')]: '', [source('ambiguous')]: passing, [source('ambiguous') + 'x']: '',
+    [source('empty')]: '', [source('skip')]: passing + "test.skip('partial', () => {});",
+    [source('todo')]: passing + "test.todo('partial');",
+  });
+  const other = 'apps/other/dist/bridge/compose-auth.test.js';
+  const generate = { file: process.execPath, args: ['-e', `
+    const fs = require('node:fs');
+    fs.mkdirSync('apps/other/dist/bridge', { recursive: true });
+    fs.copyFileSync('${compiled('fake')}', '${other}');
+    for (const name of ['ambiguous', 'empty', 'skip', 'todo']) {
+      fs.copyFileSync('${agents}/src/bridge/' + name + '.test.ts', '${agents}/dist/bridge/' + name + '.test.js');
+    }`] };
+  const result = await verifyCommit(f.request(head, { baseCommit, contract: { commands: [generate,
+    nodeTests(other, ...['fake', 'old', 'ambiguous', 'empty', 'skip', 'todo'].map(compiled))] } }));
+  const run = result.evidence.commands[1];
+  assert.equal(run?.testRun?.passed, true, JSON.stringify(result.evidence));
+  assert.deepEqual(run.passedTestFiles, [compiled('fake')]);
+  assert.deepEqual(run.incompleteTestFiles?.sort(), [source('skip'), source('todo')]);
+  assert.equal(result.verdict, 'unverified');
+});
+
+test('keeps compiled known failures and refuses source credit on exit 1', async t => {
+  const f = gitFixture(t);
+  const baseCommit = f.commit({ [agents + '/tsconfig.json']: config });
+  const head = f.commit({ [source('good')]: passing,
+    [source('bad')]: passing + "test('fails', () => { throw Error('known'); });" });
+  const failures = [{ file: compiled('bad'), title: 'fails' }];
+  const result = await verifyCommit(f.request(head, { baseCommit, contract: { commands: [compileAgents,
+    { ...nodeTests(compiled('good'), compiled('bad')), nodeTestBaseline: { directory: agents + '/dist', failures } },
+  ] } }));
+  const run = result.evidence.commands[1];
+  assert.equal(run?.testRun?.passed, true, JSON.stringify(result.evidence));
+  assert.deepEqual(run.testRun.failures, failures);
+  assert.equal(run.passedTestFiles, undefined);
+  assert.equal(result.verdict, 'unverified');
+});
+
+test('rejects escaping, missing, rewritten and symlinked compiler mappings', async t => {
+  const f = gitFixture(t);
+  const cases: Record<string, string> = {
+    escape: config.replace('./src', '../outside'), out: config.replace('"dist"', '"../out-dist"'),
+    missing: '{}', invalid: '{', rewritten: '{}',
+  };
+  if (process.platform !== 'win32') Object.assign(cases, { linked: config, linkConfig: config });
+  const baseCommit = f.commit(Object.fromEntries(Object.entries(cases).map(([pkg, body]) => [pkg + '/tsconfig.json', body])));
+  const head = f.commit(Object.fromEntries(Object.keys(cases).map(pkg =>
+    [(pkg === 'escape' ? 'outside' : pkg) + '/src/auth.test.ts', ''])));
+  const files = Object.keys(cases).map(pkg => (pkg === 'out' ? 'out-dist' : pkg + '/dist') + '/auth.test.js');
+  const generate = { file: process.execPath, args: ['-e', `
+    const fs = require('node:fs');
+    for (const file of ${JSON.stringify(files)}) {
+      fs.mkdirSync(require('node:path').dirname(file), { recursive: true });
+      fs.writeFileSync(file, ${JSON.stringify(passing)});
+    }
+    fs.writeFileSync('rewritten/tsconfig.json', ${JSON.stringify(config)});
+    if (process.platform !== 'win32') {
+      fs.renameSync('linked/src', '../outside-src');
+      fs.symlinkSync('../../outside-src', 'linked/src');
+      fs.renameSync('linkConfig/tsconfig.json', '../outside.json');
+      fs.symlinkSync('../../outside.json', 'linkConfig/tsconfig.json');
+    }`] };
+  const result = await verifyCommit(f.request(head, { baseCommit, contract: { commands: [generate, nodeTests(...files)] } }));
+  const run = result.evidence.commands[1];
+  assert.equal(run?.testRun?.passed, true, JSON.stringify(result.evidence));
+  assert.equal(run.passedTestFiles, undefined);
+  assert.equal(result.verdict, 'unverified');
+});
+
 test('does not allow a test-like name to bypass fixture, helper or configuration protection', async (t) => {
   const fixture = gitFixture(t);
   const paths = ['tests/fixtures/data.test.cjs', 'tests/helpers/util.test.cjs', 'tests/vitest.config.ts'];

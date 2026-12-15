@@ -87,7 +87,7 @@ async function installEnv(file: string, args: string[], scratch: string): Promis
 }
 
 async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.ProcessEnv, sequence: number,
-  newTests: ReadonlySet<string>): Promise<CommandEvidence> {
+  newTests: ReadonlySet<string>, entries: ReadonlyMap<string, TreeEntry>): Promise<CommandEvidence> {
   const cwd = check.cwd ?? '.';
   const args = [...(check.args ?? [])];
   const timeout = check.timeoutMs ?? 120_000;
@@ -100,7 +100,7 @@ async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2_147_483_647) throw new Error('Invalid acceptance command timeout');
     const vitest = check.knownVitestFailures === undefined ? undefined : await prepareVitestReporter(env.HOME!, tree, sequence);
     const node = check.nodeTestBaseline
-      ? await prepareNodeReporter(env.HOME!, tree, sequence, check.nodeTestBaseline, newTests) : undefined;
+      ? await prepareNodeReporter(env.HOME!, tree, sequence, check.nodeTestBaseline, newTests, entries) : undefined;
     const junit = check.junitTestReport && newTests.size
       ? await prepareJUnitReport(tree, check.junitTestReport, newTests) : undefined;
     const childEnv = { ...env, ...await installEnv(check.file, args, env.HOME!) };
@@ -111,7 +111,7 @@ async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.
     }
     const argv = vitest ? args.map((arg) => arg === vitestReporterArg ? `--reporter=${vitest.reporter}` : arg) : [...args];
     const wrapped = newTests.size && !vitest && !node && !junit
-      ? await prepareWrappedTests(check.file, argv, childEnv, tree, newTests) : undefined;
+      ? await prepareWrappedTests(check.file, argv, childEnv, tree, newTests, entries) : undefined;
     // Node cannot exec a .bat directly. Never interpolate arbitrary arguments into cmd.
     const gradle = process.platform === 'win32' && check.file === 'gradlew.bat';
     if (gradle && argv.some((arg) => !/^[a-zA-Z0-9_.=-]+$/.test(arg))) throw new Error('Invalid Gradle argument');
@@ -193,7 +193,7 @@ export async function runCleanCommands(
     await git.exportTree(entries, tree);
     const env = commandEnv(scratch, hooks);
     for (const command of commands) {
-      const result = await runCommand(command, tree, env, results.length, newTests);
+      const result = await runCommand(command, tree, env, results.length, newTests, entries);
       results.push(result);
       if (!passedCommand(result) && !command.continueAfterFailure) break;
     }
