@@ -166,6 +166,7 @@ export interface KernelApiHooks {
   /** Called after a task is enqueued, for example to wake the autopilot immediately. */
   taskEnqueued?: () => void;
   decisionAnswered?: () => void;
+  concurrencyUpdated?: () => void;
 }
 
 export class KernelApiService {
@@ -291,6 +292,23 @@ export class KernelApiService {
       return projectRow(project);
     });
     this.notify();
+    return result;
+  }
+
+  setProjectConcurrency(id: string, data: Record<string, unknown>) {
+    if (typeof data.maxConcurrency !== 'number') throw new ApiError(400, 'Invalid maxConcurrency');
+    const maxConcurrency = integer(data.maxConcurrency, 'maxConcurrency', 1, 8);
+    const result = writeTransaction(this.ledger.db, () => {
+      const previous = this.ledger.db.prepare('SELECT max_concurrency FROM projects WHERE id=?').get(id);
+      if (!previous) throw new ApiError(404, 'Project not found');
+      const now = Date.now();
+      this.ledger.db.prepare('UPDATE projects SET max_concurrency=?, updated_at=? WHERE id=?').run(maxConcurrency, now, id);
+      const payload = { previousMaxConcurrency: Number(previous.max_concurrency), maxConcurrency };
+      this.ledger.appendEvent({ ts: now, entityType: 'project', entityId: id, eventType: 'project.concurrency_updated', payload });
+      return { projectId: id, ...payload };
+    });
+    this.notify();
+    this.hooks.concurrencyUpdated?.();
     return result;
   }
 

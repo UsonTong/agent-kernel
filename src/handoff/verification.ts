@@ -107,7 +107,7 @@ export async function verifyCheckpoint(git: KernelGit, repoPath: string, baseCom
     update('passed', 'Protected SHA-256 fingerprints match the baseline');
 
     const suspicious = await checkSourceTestRefs(reader, baseTree, headTree, changed);
-    if (suspicious.length) return finish('falsified', suspicious.map(({ path, label }) => `${path} (${label})`).join(', '),
+    if (suspicious.length) return finish('falsified', suspicious.map(({ path, label, line }) => `${path}:${line} (${label})`).join(', '),
       [...new Set(suspicious.map(({ path }) => path))]);
     update('passed', 'No new test-specific branches or references detected');
 

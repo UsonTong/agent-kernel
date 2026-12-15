@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { request } from 'node:http';
 import { connect, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createKernelApiServer, Ledger, ObservableLedger, TaskStateMachine, type CompletionReceiver, type KernelApiOptions } from '../src/index.js';
+import { createKernelApiServer, Ledger, ObservableLedger, readAutopilotConfig, Scheduler, TaskStateMachine,
+  type CompletionReceiver, type KernelApiOptions } from '../src/index.js';
 
 const token = 'test-bearer-fixture';
 const auth = { Authorization: `Bearer ${token}` };
@@ -174,6 +177,66 @@ test('runs project, task, decision and cursor operations through SQLite REST end
   assert.deepEqual(rest.map((event: { eventType: string }) => event.eventType), ['task.deferred', 'task.transitioned', 'task.transitioned', 'decision.answered']);
 });
 
+test('project concurrency wakes scheduling, preserves contract bytes and admits three Codex authors', async (t) => {
+  let wakes = 0;
+  const { port, ledger } = await fixture(t, { hooks: { concurrencyUpdated: () => { wakes++; } } });
+  const post = (path: string, body: unknown) => http(port, path, { headers: auth, method: 'POST', body });
+  assert.equal((await post('/api/projects', { id: 'p', name: 'P', repoPath: '/repo', verifyCommand: 'verify',
+    pilotSince: '2026-12-01', contract: { commands: [{ file: 'verify', args: ['基线'] }] } })).status, 201);
+  const protectedFields = () => ledger.db.prepare(`SELECT hex(contract_json) AS bytes,verify_command,routes_json,
+    execution_environment,orca_repo,pilot_since FROM projects WHERE id='p'`).get();
+  const before = protectedFields();
+  const path = '/api/projects/p/concurrency';
+  for (const maxConcurrency of [0, -1, 1.5, 9, '3', true, null, undefined]) {
+    assert.equal((await post(path, { maxConcurrency })).status, 400);
+  }
+  assert.equal((await post('/api/projects/missing/concurrency', { maxConcurrency: 3 })).status, 404);
+  assert.equal(wakes, 0);
+  const key = 'KERNEL_AUTOPILOT_MAX_PER_PROVIDER';
+  assert.equal(readAutopilotConfig({}).maxPerProvider, 2);
+  assert.throws(() => readAutopilotConfig({ [key]: '4' }), /MAX_PER_PROVIDER/);
+  const scheduler = new Scheduler(ledger, { maxPerProvider: readAutopilotConfig({ [key]: '3' }).maxPerProvider });
+  for (const id of ['a', 'b', 'c', 'd']) {
+    await post('/api/tasks', { id, projectId: 'p', title: id, spec: { provider: 'codex' } });
+  }
+  const now = Date.now();
+  assert.equal(scheduler.tick(now).dispatches.length, 1);
+  assert.deepEqual((await post(path, { maxConcurrency: 3, contract: {}, verifyCommand: 'ignored' })).body,
+    { projectId: 'p', previousMaxConcurrency: 1, maxConcurrency: 3 });
+  assert.equal(wakes, 1);
+  assert.deepEqual(scheduler.tick(now + 1).dispatches.map(d => d.provider), ['codex', 'codex']);
+  assert.equal(ledger.db.prepare("SELECT count(*) AS n FROM tasks WHERE status='claimed'").get()?.n, 3);
+  const events = ledger.db.prepare("SELECT payload_json FROM events WHERE event_type='project.concurrency_updated'").all();
+  assert.deepEqual(events.map(e => JSON.parse(String(e.payload_json))), [{ previousMaxConcurrency: 1, maxConcurrency: 3 }]);
+  const { stdout } = await promisify(execFile)(process.execPath,
+    ['dist/src/cli.js', 'set-project-concurrency', '--project', 'p', '--max-concurrency', '1'],
+    { env: { ...process.env, AGENT_KERNEL_CLIENT_CONFIG: undefined, AGENT_KERNEL_URL: `http://127.0.0.1:${port}`, AGENT_KERNEL_TOKEN: token } });
+  assert.deepEqual(JSON.parse(stdout), { projectId: 'p', previousMaxConcurrency: 3, maxConcurrency: 1 });
+  assert.equal(ledger.db.prepare("SELECT count(*) AS n FROM tasks WHERE status='claimed'").get()?.n, 3);
+  assert.deepEqual(protectedFields(), before);
+});
+
+test('resume supersedes only open decisions belonging to the paused task', async (t) => {
+  const { port, ledger } = await fixture(t);
+  const post = (path: string, body?: unknown) => http(port, path, { headers: auth, method: 'POST', body });
+  await post('/api/projects', { id: 'p', name: 'P', repoPath: '/repo', verifyCommand: 'test' });
+  const state = new TaskStateMachine(ledger);
+  for (const id of ['a', 'b']) {
+    await post('/api/tasks', { id, projectId: 'p', title: id });
+    const { fencingToken } = state.claimTask(id, 'owner', 60_000, Date.now());
+    state.escalateTask(id, { id: 'card-' + id, kind: 'verification_failed', title: id, contextMd: '',
+      question: 'Retry?', options: ['yes', 'no'] }, { ownerId: 'owner', fencingToken, nowMs: Date.now() });
+  }
+  decision(ledger, 'second', 'a');
+  assert.equal((await post('/api/tasks/a/pause')).body.status, 'paused');
+  const open = async () => (await http(port, '/api/decisions', { headers: auth })).body.map((d: { id: string }) => d.id).sort();
+  assert.deepEqual(await open(), ['card-a', 'card-b', 'second']);
+  assert.equal((await post('/api/tasks/a/resume')).body.status, 'queued');
+  assert.deepEqual(await open(), ['card-b']);
+  const events = ledger.db.prepare("SELECT entity_id FROM events WHERE task_id='a' AND event_type='decision.superseded'").all();
+  assert.deepEqual(events.map(e => e.entity_id).sort(), ['card-a', 'second']);
+});
+
 test('MCP initializes, lists tools, enqueues tasks and answers decisions over authenticated JSON-RPC', async (t) => {
   const { port, ledger } = await fixture(t);
   const rpc = (id: number, method: string, params?: unknown) => http(port, '/mcp', { headers: auth, method: 'POST',
@@ -186,6 +249,7 @@ test('MCP initializes, lists tools, enqueues tasks and answers decisions over au
     'resume_task','cancel_task','fail_task','list_decisions','answer_decision','poll_events']) assert.ok(list.includes(name));
   const call = async (id: number, name: string, args: unknown) => JSON.parse((await rpc(id, 'tools/call', { name, arguments: args })).body.result.content[0].text);
   assert.equal((await call(3, 'register_project', { id: 'p', name: 'MCP', repoPath: '/repo', verifyCommand: 'test' })).id, 'p');
+  assert.equal((await call(7, 'set_project_concurrency', { projectId: 'p', maxConcurrency: 3 })).maxConcurrency, 3);
   assert.equal((await call(4, 'enqueue_task', { id: 'task', projectId: 'p', title: 'queued over MCP' })).status, 'queued');
   decision(ledger, 'd', 'task');
   assert.equal((await call(5, 'answer_decision', { decisionId: 'd', answer: 'accept' })).answerText, 'accept');

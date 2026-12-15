@@ -8,7 +8,7 @@ import { ObservableLedger } from './api/event-hub.js';
 import { Autopilot } from './autopilot/autopilot.js';
 import { readAutopilotConfig } from './autopilot/config.js';
 import { readProjectOrigins, syncProjectBaseline } from './autopilot/origin.js';
-import { loadKernelClientConfig, runMcpStdio } from './api/mcp-stdio.js';
+import { kernelEndpoint, loadKernelClientConfig, runMcpStdio } from './api/mcp-stdio.js';
 import { createKernelApiServer } from './api/server.js';
 import { acceptanceContract, object, stringField } from './api/service.js';
 import type { JsonValue } from './ledger/events.js';
@@ -79,7 +79,8 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   }
   const autopilotProjects = autopilot ? [...config.projectIds] : [];
   const api = createKernelApiServer({ ledger, scheduler, token, port, host: env.KERNEL_HOST ?? '127.0.0.1', onError, autopilotProjects,
-    hooks: { taskEnqueued: () => autopilot?.trigger(), decisionAnswered: () => autopilot?.trigger() },
+    hooks: { taskEnqueued: () => autopilot?.trigger(), decisionAnswered: () => autopilot?.trigger(),
+      concurrencyUpdated: () => autopilot?.trigger() },
     ...(env.KERNEL_ALLOWED_HOSTS ? { allowedHosts: env.KERNEL_ALLOWED_HOSTS.split(',').map((value) => value.trim()) } : {}),
     ...(env.KERNEL_ALLOWED_ORIGINS ? { allowedOrigins: env.KERNEL_ALLOWED_ORIGINS.split(',').map((value) => value.trim()) } : {}) });
   let closed: Promise<void> | undefined;
@@ -247,6 +248,21 @@ function providerCooldown(args: string[]): void {
   } finally { ledger.close(); }
 }
 
+async function setProjectConcurrency(args: string[]): Promise<void> {
+  const { values } = parseArgs({ args, options: { project: { type: 'string' }, 'max-concurrency': { type: 'string' } } });
+  const limit = values['max-concurrency'];
+  if (!values.project?.trim() || !limit || !/^[1-8]$/.test(limit)) {
+    throw new Error('Expected set-project-concurrency --project <id> --max-concurrency <1-8>');
+  }
+  const { url, token } = await loadKernelClientConfig();
+  const response = await fetch(kernelEndpoint(url, `/api/projects/${encodeURIComponent(values.project)}/concurrency`), {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ maxConcurrency: Number(limit) }), redirect: 'error', signal: AbortSignal.timeout(15_000),
+  });
+  if (!response.ok) throw new Error(`Project concurrency update failed (HTTP ${response.status})`);
+  process.stdout.write(JSON.stringify(await response.json()) + '\n');
+}
+
 async function main(): Promise<void> {
   const [command = 'serve', ...args] = process.argv.slice(2);
   switch (command) {
@@ -254,6 +270,7 @@ async function main(): Promise<void> {
     case 'smoke': await smoke(args); break;
     case 'weekly-report': weeklyReport(args); break;
     case 'provider-cooldown': providerCooldown(args); break;
+    case 'set-project-concurrency': await setProjectConcurrency(args); break;
     case 'sync-baseline': {
       const { values } = parseArgs({ args, options: { project: { type: 'string' } } });
       if (!values.project) throw new Error('Expected sync-baseline --project <id>');
@@ -283,7 +300,7 @@ async function main(): Promise<void> {
         await runMcpStdio({ config: await loadKernelClientConfig() });
       } catch { throw new Error('MCP stdio bridge failed. Use AGENT_KERNEL_CLIENT_CONFIG or AGENT_KERNEL_URL and AGENT_KERNEL_TOKEN.'); }
       break;
-    default: throw new Error('Expected serve, smoke, weekly-report, provider-cooldown, sync-baseline, mcp-stdio or a pilot command');
+    default: throw new Error('Expected serve, smoke, weekly-report, provider-cooldown, set-project-concurrency, sync-baseline, mcp-stdio or a pilot command');
   }
 }
 

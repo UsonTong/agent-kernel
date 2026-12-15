@@ -32,7 +32,7 @@ function record(value: unknown): RecordValue | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as RecordValue : undefined;
 }
 
-export function kernelEndpoint(base: string, endpoint: '/mcp' | '/health'): URL {
+export function kernelEndpoint(base: string, endpoint: '/mcp' | '/health' | `/api/projects/${string}/concurrency`): URL {
   let url: URL;
   try { url = new URL(base); } catch { throw new Error('Invalid kernel URL'); }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {

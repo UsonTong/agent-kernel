@@ -160,6 +160,11 @@ export function createKernelApiServer(options: KernelApiOptions) {
       const cancel = /^\/api\/requests\/([^/]+)\/cancel$/.exec(path);
       if (cancel) { request.resume(); json(response, 200, service.cancelRequest(idFromPath(cancel[1]!))); return; }
       if (path === '/api/projects') { json(response, 201, service.registerProject(object(await readBody(request)))); return; }
+      const concurrency = /^\/api\/projects\/([^/]+)\/concurrency$/.exec(path);
+      if (concurrency) {
+        json(response, 200, service.setProjectConcurrency(idFromPath(concurrency[1]!), object(await readBody(request))));
+        return;
+      }
       if (path === '/api/tasks') { json(response, 201, service.enqueueTask(object(await readBody(request)))); return; }
       const action = /^\/api\/tasks\/([^/]+)\/(defer|pause|resume|cancel|fail)$/.exec(path);
       if (action) { json(response, 200, service.taskAction(idFromPath(action[1]!), action[2] as 'defer' | 'pause' | 'resume' | 'cancel' | 'fail',

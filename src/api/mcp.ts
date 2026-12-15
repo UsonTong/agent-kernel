@@ -19,6 +19,9 @@ function tools(service: KernelApiService) {
     get_request: tool('Read a planning request', { requestId: str }, ['requestId'], a => service.getRequest(stringField(a, 'requestId'))),
     cancel_request: tool('Cancel an unsettled request', { requestId: str }, ['requestId'], a => service.cancelRequest(stringField(a, 'requestId'))),
     list_projects: tool('List registered projects', {}, [], () => service.listProjects()),
+    set_project_concurrency: tool('Set the project concurrency limit for future dispatches', {
+      projectId: str, maxConcurrency: { ...num, minimum: 1, maximum: 8 },
+    }, ['projectId', 'maxConcurrency'], (a) => service.setProjectConcurrency(stringField(a, 'projectId'), a)),
     register_project: tool('Register a project in the ledger', {
       id: str, name: str, repoPath: str, defaultBranch: str, verifyCommand: str, maxConcurrency: num,
       contract: obj, routes: obj, pilotSince: str, execution_environment: str, orca_repo: str,

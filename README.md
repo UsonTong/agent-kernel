@@ -20,6 +20,16 @@
 
 grill 首轮必须澄清。用 `list_decisions` 查询 `plan_clarification`，向 `answer_decision` 提交 decisionId 和 answer。可填“推荐”、从 1 开始的选项序号、完整选项或自由答复。答案写入 DECISIONS 后自动进入下一轮。只读答复直接 answered，变更计划原子入队并返回 planned 与 enqueuedTaskIds。规划及已验证分支交付自动追加 STATE。已入队任务沿用现有任务接口管理。
 
+## 在线调整项目并发
+
+向 `POST /api/projects/:id/concurrency` 提交 `{"maxConcurrency":3}`，或调用 MCP 工具 `set_project_concurrency`，传入 `{"projectId":"aigc-canvas-studio","maxConcurrency":3}`。CLI 通过同一服务调整，使用 MCP 客户端配置。
+
+```sh
+AGENT_KERNEL_CLIENT_CONFIG=/srv/kernel/client.json node dist/src/cli.js set-project-concurrency --project aigc-canvas-studio --max-concurrency 1
+```
+
+项目上限可设为 1 至 8 的整数。更新会写入 `project.concurrency_updated` 并唤醒调度器，保留既有租约和验收基线。调低上限后，调度器等待在途任务释放名额。实际派发仍受全局、provider 和待审积压限制。
+
 ## 自动派活（autopilot）
 
 常驻服务（`serve`）除 API 和对账循环外还启动自动派活循环：定时（默认 20 秒）跑一轮，`enqueue_task` / `POST /api/tasks` 入队和 `answer_decision` 答卡时立即再跑一轮。全程不需要手动命令，也绝不合并到默认分支。
@@ -33,7 +43,7 @@ grill 首轮必须澄清。用 `list_decisions` 查询 `plan_clarification`，�
    - `question`（worker 的 `orchestration ask`），以及分类不出失败类型的 `escalation` → 开决策卡（`worker_question` / `worker_escalation`），任务保持 running 和租约；
    - `escalation` 或 `worker_done --outcome failed` → 按 `routing/failures.ts` 分类处理（见下）。
 4. **答卡**：答过的 worker 提问卡用 `orchestration reply --id <原消息>` 把答复发回同一个 worker；答过的升级卡按答复转 rework_queued（新 worker 从上次任务分支继续，答复作为指导写进说明）或 failed（答复含「失败/放弃/fail」或选第二项）。
-5. **派活**：`Scheduler` 按固定规则领取：全局写代码 ≤3、每项目 ≤ `max_concurrency`（默认 1）、待审积压（needs_decision 任务加 open 决策卡）≥2 时暂停派新活、每家 provider 同时 ≤2（`KERNEL_AUTOPILOT_MAX_PER_PROVIDER`，1 或 2）。验收和审查按任务在后台执行，继续占用所在项目的名额；全局和 provider 的写代码名额按当前有效租约的 claimed / running 任务计算。
+5. **派活**：`Scheduler` 按固定规则领取：全局写代码 ≤3、每项目 ≤ `max_concurrency`（默认 1）、待审积压（needs_decision 任务加 open 决策卡）≥2 时暂停派新活、每家 provider 默认同时 ≤2（`KERNEL_AUTOPILOT_MAX_PER_PROVIDER`，可设 1 至 3）。验收和审查按任务在后台执行，继续占用所在项目的名额；全局和 provider 的写代码名额按当前有效租约的 claimed / running 任务计算。
 
 ### 任务 spec 字段约定
 
@@ -107,7 +117,7 @@ worker_done 后在任务分支的最新提交上跑 `verifyCommit` 全套：有�
 | `KERNEL_AUTOPILOT_REVIEWER_EXCLUDE` | `grok` | 永不担任审查员的 provider，逗号分隔，同时作用于 council 和后备列表；设为空值则不排除。 |
 | `KERNEL_AUTOPILOT_FALLBACK_PROVIDERS` | `codex,claude,antigravity` | 换家顺序。 |
 | `KERNEL_AUTOPILOT_DEFAULT_ROUTES` | 见上 | 项目没有路由时的默认路由。 |
-| `KERNEL_AUTOPILOT_MAX_PER_PROVIDER` | `2` | 每家同时运行的写代码 worker 上限（1 或 2）。 |
+| `KERNEL_AUTOPILOT_MAX_PER_PROVIDER` | `2` | 每家同时运行的写代码 worker 上限（1 至 3）。 |
 | `KERNEL_ORCA_MAILBOX_WORKTREE` | 第一个启用项目的 `path:<repo_path>` | 内核 mailbox 终端所在的 Orca 工作区。 |
 | `KERNEL_PROJECT_ORIGINS` | 空 | 运维登记的原仓库 JSON 映射，按项目 ID 配置。 |
 | `KERNEL_MODEL_SETTINGS_PATH` | 未设置 | WSL 内核账号可读的插件模型设置 JSON 路径。 |

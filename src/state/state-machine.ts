@@ -164,6 +164,9 @@ export class TaskStateMachine {
 
       const released = leased && !holdsLease(nextStatus);
       const updated = this.setTaskState(taskId, nextStatus, ownerId, expiresAt, acquireMerge || released, nowMs);
+      if (task.status === 'paused' && nextStatus === 'queued') {
+        this.supersedeDecisions(taskId, updated.fencingToken, nowMs, 'task_resumed');
+      }
       this.appendTaskEvent(updated, 'task.transitioned', {
         fromStatus: task.status, toStatus: nextStatus, ownerId, expiresAt,
         previousFencingToken: task.fencingToken,

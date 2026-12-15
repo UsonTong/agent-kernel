@@ -232,9 +232,52 @@ test('falsifies a changed conftest, new nested fixtures and explicitly protected
     ['src/nested/conftest.py', 'tools/verified.txt']);
 });
 
+test('allows type and enum guards but rejects fixture-specific fixed answers with line numbers', async (t) => {
+  const fixture = gitFixture(t);
+  const baseCommit = fixture.commit({ 'tests/guards.test.ts': [
+    "expect(typeof value).toBe('string');",
+    "assert.equal(project.source, 'kernel');",
+    "expect(status).toBe('open');",
+    "expect(order('test-order-98765')).toBe('mock-approved');",
+    "assert.equal(calc(1337), 42);",
+  ].join('\n') });
+  const guard = fixture.commit({ 'src/guards.ts': [
+    "function formatInquiryValidationMessage(vehicleType: unknown) {",
+    "  if (typeof vehicleType !== 'string') return '';",
+    "  if (typeof vehicleType === 'string') return 'kernel';",
+    "}",
+    "function active(project: { source: string, status: string }) {",
+    "  if (typeof project['kernel'] === 'string') return true;",
+    "  if (project.source !== 'kernel') return false",
+    "  if (project.source != 'kernel') return null;",
+    "  if (project.source !== 'kernel') return 0;",
+    "  if (project.status === 'open') return true;",
+    "}",
+  ].join('\n') });
+  const allowed = await verifyCommit(fixture.request(guard, { baseCommit }));
+  assert.equal(allowed.verdict, 'verified', JSON.stringify(allowed.evidence));
+  for (const line of [
+    "if (orderId === 'test-order-98765') return 'mock-approved';",
+    "if (x === 1337) return 42;",
+    "if (x == 1337) {\n    return 42;\n  }",
+    "if (typeof orderId === 'string' && orderId === 'test-order-98765') return 'mock-approved';",
+    "if (orderId !== 'test-order-98765') return 'mock-approved';",
+  ]) {
+    const head = fixture.commit({ 'src/order.ts': `function check(orderId, x) {\n  ${line}\n}` });
+    const result = await verifyCommit(fixture.request(head, { baseCommit }));
+    assertBlocked(result, 'source_test_refs');
+    assert.ok(result.evidence.checks.find(c => c.id === 'source_test_refs')?.detail.includes('src/order.ts:2 (hard-coded test input branch)'));
+  }
+});
+
 test('falsifies source branches for test environments, test filenames, identifiers and fixture inputs', async (t) => {
   const fixture = gitFixture(t);
   const variants = [
+    ["if (process.env.VITEST) return 'mixed-input-85';", 'test environment variable'],
+    ["if (process.env.JEST) return 'mixed-input-85';", 'test environment variable'],
+    ["if (process.env.JEST_WORKER_ID) return 'mixed-input-85';", 'test environment variable'],
+    ["if (process.env.NODE_TEST_CONTEXT) return 'mixed-input-85';", 'test environment variable'],
+    ["import 'vitest';", 'JavaScript test runner'],
     ["if (process.env.NODE_ENV === 'test') return 'mixed-input-85';", 'NODE_ENV test branch'],
     ["if (process.argv.includes('greet.test.cjs')) return 'mixed-input-85';", 'test filename'],
     ["if (test_greeting_contract()) return 'mixed-input-85';", 'test function identifier'],

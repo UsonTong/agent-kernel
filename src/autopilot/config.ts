@@ -56,7 +56,7 @@ export function readAutopilotConfig(env: NodeJS.ProcessEnv): AutopilotConfig {
         ...(typeof route.model === 'string' ? { model: route.model } : {}), ...(typeof route.effort === 'string' ? { effort: route.effort } : {}) } };
     }
   }
-  const maxPerProvider = milliseconds(env, 'KERNEL_AUTOPILOT_MAX_PER_PROVIDER', 2, 1, 2);
+  const maxPerProvider = milliseconds(env, 'KERNEL_AUTOPILOT_MAX_PER_PROVIDER', 2, 1, 3);
   return {
     projectIds,
     intervalMs: milliseconds(env, 'KERNEL_AUTOPILOT_INTERVAL_MS', 20_000, 1000, 3_600_000),

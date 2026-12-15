@@ -214,7 +214,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
 
     current = 'source_test_refs';
     const suspicious = await checkSourceTestRefs(git, baseTree, headTree, changed);
-    if (suspicious.length) return finish('falsified', suspicious.map(({ path, label }) => `${path} (${label})`).join(', '),
+    if (suspicious.length) return finish('falsified', suspicious.map(({ path, label, line }) => `${path}:${line} (${label})`).join(', '),
       [...new Set(suspicious.map(({ path }) => path))]);
     setCheck('passed', 'Production changes introduced no detected test-specific branches or references');
 
