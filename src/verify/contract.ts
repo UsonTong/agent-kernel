@@ -22,6 +22,8 @@ export type TestIdentity = { file: string; title: string };
 export interface AcceptanceContract {
   commands: readonly VerificationCommand[];
   protectedPaths?: readonly string[];
+  /** Offline gitlinks exported as empty directories, keyed by exact repository path. */
+  pinnedGitlinks?: Readonly<Record<string, string>>;
   allowNewTestsWithSourceChanges?: boolean;
   externalVerification?: readonly string[];
   /** Test sources covered only by the project manager's external acceptance run. */

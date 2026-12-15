@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { decideRework, verifyCommit, type VerificationCheckId, type VerifyCommitRequest } from '../src/index.js';
+import { VerificationGit } from '../src/verify/git.js';
+import { acceptanceContract } from '../src/api/service.js';
+import { checkProjectBaseline } from '../src/verify/runner.js';
 
 const baselineSource = "exports.greet = (input) => input.toLowerCase();\n";
 const baselineTest = [
@@ -69,6 +72,72 @@ function gitFixture(t: TestContext) {
 
   return { baseCommit, repo, scratch, request, git, commit, changedFile };
 }
+
+async function exportLinkFixture(t: TestContext, target: string, escape = false) {
+  const { repo, scratch, git, changedFile } = gitFixture(t);
+  changedFile('target', target);
+  const blob = git('hash-object', '-w', 'target');
+  git('update-index', '--add', '--cacheinfo', '120000', blob, 'apps/ui/node_modules');
+  const exporter = new VerificationGit(repo, scratch);
+  const entries = await exporter.tree(git('write-tree'));
+  const tree = join(scratch, 'tree');
+  mkdirSync(tree);
+  if (escape) symlinkSync(scratch, join(tree, 'outside'), 'dir');
+  return { tree, scratch, run: () => exporter.exportTree(entries, tree) };
+}
+
+test('exports a relative dependency link before offline installation', { skip: process.platform === 'win32' }, async (t) => {
+  const { tree, run } = await exportLinkFixture(t, '../../src/node_modules');
+  await run();
+  const link = join(tree, 'apps/ui/node_modules');
+  assert.equal(realpathSync(link), join(realpathSync(tree), 'src/node_modules'));
+  assert.deepEqual(readdirSync(link), []);
+});
+
+test('dependency links cannot create missing parents or escape the export', { skip: process.platform === 'win32' }, async (t) => {
+  for (const target of ['/tmp/node_modules', '../../../node_modules', '../../missing/node_modules',
+    '../../src/other', '../../node_modules', '../../outside/node_modules']) {
+    const { tree, run } = await exportLinkFixture(t, target, target.includes('outside'));
+    await assert.rejects(run, /outside the clean checkout|ENOENT/);
+    for (const path of ['missing', 'src/other', 'node_modules', '../node_modules']) {
+      assert.equal(existsSync(join(tree, path)), false, target);
+    }
+  }
+});
+
+test('only exact offline gitlink pins export empty directories and protect metadata and commit IDs', async (t) => {
+  const f = gitFixture(t);
+  const oid = '1'.repeat(40);
+  const modules = '[submodule "lib"]\n\tpath = lib\n';
+  f.changedFile('.gitmodules', modules);
+  f.git('add', '.gitmodules');
+  f.git('update-index', '--add', '--cacheinfo', '160000', oid, 'lib');
+  f.git('commit', '-qm', 'Baseline with uninitialized library');
+  const baseCommit = f.git('rev-parse', 'HEAD');
+  const commands = [{ file: process.execPath, args: ['-e', "require('assert').deepStrictEqual(require('fs').readdirSync('lib'), [])"] }];
+  const contract = acceptanceContract({ commands, pinnedGitlinks: { lib: oid } });
+  const report = await checkProjectBaseline(f.repo, 'main', contract, f.scratch);
+  assert.equal(report.ok, true);
+  for (const [path, body] of [['.gitmodules', modules], ['lib', oid]] as const) {
+    assert.equal(report.protectedFingerprints[path], createHash('sha256').update(body).digest('hex'));
+  }
+  for (const pinnedGitlinks of [{ lib: '123abc' }, { '../lib': oid }, { lib: 'z'.repeat(40) }]) {
+    assert.throws(() => acceptanceContract({ commands, pinnedGitlinks }), /Invalid pinned gitlink/);
+  }
+  for (const pinnedGitlinks of [{}, { other: oid }, { lib: '2'.repeat(40) }]) {
+    await assert.rejects(checkProjectBaseline(f.repo, 'main', { commands, pinnedGitlinks }, f.scratch), /gitlink/);
+  }
+  for (const change of ['add', 'remove', 'change', 'replace', 'metadata']) {
+    f.git('read-tree', baseCommit);
+    if (change === 'remove') f.git('update-index', '--force-remove', 'lib');
+    else if (change === 'replace' || change === 'metadata') {
+      f.git('update-index', '--add', '--cacheinfo', '100644', f.git('rev-parse', 'HEAD:src/greet.cjs'),
+        change === 'replace' ? 'lib' : '.gitmodules');
+    } else f.git('update-index', '--add', '--cacheinfo', '160000', '2'.repeat(40), change === 'add' ? 'other' : 'lib');
+    const head = f.git('commit-tree', f.git('write-tree'), '-p', baseCommit, '-m', change);
+    assertBlocked(await verifyCommit(f.request(head, { baseCommit, contract })), 'protected_files');
+  }
+});
 
 function assertBlocked(result: Awaited<ReturnType<typeof verifyCommit>>, id: VerificationCheckId): void {
   assert.equal(result.verdict, 'falsified', JSON.stringify(result.evidence));

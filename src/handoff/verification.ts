@@ -74,7 +74,7 @@ export async function verifyCheckpoint(git: KernelGit, repoPath: string, baseCom
   };
   let exportPath: string | undefined;
   try {
-    const reader = new VerificationGit(repoPath, git.hooksDir);
+    const reader = new VerificationGit(repoPath, git.hooksDir, contract.pinnedGitlinks);
     if (headCommit !== baseCommit && !(await reader.isAncestor(baseCommit, headCommit))) {
       return finish('falsified', 'The integrated commit is not descended from the baseline');
     }
@@ -91,7 +91,8 @@ export async function verifyCheckpoint(git: KernelGit, repoPath: string, baseCom
     if (sensitive.length) return finish('falsified', 'Sensitive configuration changed', sensitive);
     update('passed', 'Sensitive configuration is intact');
 
-    const protectedPaths = contract.protectedPaths ?? [];
+    const pins = Object.keys(contract.pinnedGitlinks ?? {});
+    const protectedPaths = [...contract.protectedPaths ?? [], ...(pins.length ? ['.gitmodules', ...pins] : [])];
     const approved = new Set(allowedDependencyPaths);
     const isApproved = (path: string): boolean => approved.has(path) && !protectedPaths.some((value) => {
       const prefix = value.replaceAll('\\', '/').replace(/\/+$/, '');

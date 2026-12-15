@@ -1,8 +1,16 @@
 import { execFile } from 'node:child_process';
-import { mkdir, realpath, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, realpath, symlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 const decoder = new TextDecoder('utf-8', { fatal: true });
+
+async function statIfPresent(path: string) {
+  try { return await lstat(path); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
 
 export interface TreeEntry {
   path: string;
@@ -29,7 +37,27 @@ class GitCommandError extends Error {
 }
 
 export class VerificationGit {
-  constructor(private readonly repoPath: string, private readonly hooksDir: string) {}
+  constructor(private readonly repoPath: string, private readonly hooksDir: string,
+    readonly pinnedGitlinks: Readonly<Record<string, string>> = {}) {}
+
+  assertGitlinks(entries: ReadonlyMap<string, TreeEntry>): void {
+    const pins = Object.entries(this.pinnedGitlinks);
+    if (pins.length && entries.get('.gitmodules')?.mode !== '100644') {
+      throw new Error('Pinned gitlinks require a regular .gitmodules file');
+    }
+    for (const [path, oid] of pins) {
+      const entry = entries.get(path);
+      if (!isRepoPath(path) || !/^[0-9a-f]{40}$/.test(oid) || entry?.type !== 'commit'
+        || entry.mode !== '160000' || entry.id !== oid || entry.path !== path) {
+        throw new Error(`Missing or mismatched pinned gitlink: ${path}`);
+      }
+    }
+    for (const entry of entries.values()) {
+      if ((entry.type === 'commit' || entry.mode === '160000') && !Object.hasOwn(this.pinnedGitlinks, entry.path)) {
+        throw new Error(`Unapproved gitlink: ${entry.path}`);
+      }
+    }
+  }
 
   async resolveCommit(revision: string): Promise<string> {
     return (await this.run(['rev-parse', '--verify', '--end-of-options', `${revision}^{commit}`])).toString('ascii').trim();
@@ -78,6 +106,7 @@ export class VerificationGit {
   }
 
   async exportTree(entries: ReadonlyMap<string, TreeEntry>, directory: string): Promise<void> {
+    this.assertGitlinks(entries);
     const links: TreeEntry[] = [];
     for (const entry of entries.values()) {
       if (entry.mode === '120000') {
@@ -85,9 +114,17 @@ export class VerificationGit {
         continue;
       }
       const absolute = join(directory, entry.path);
+      if (entry.type === 'commit') {
+        await mkdir(absolute, { recursive: true });
+        continue;
+      }
       await mkdir(dirname(absolute), { recursive: true });
       await writeFile(absolute, await this.blob(entry), { flag: 'wx', mode: entry.mode === '100755' ? 0o755 : 0o644 });
     }
+    if (!links.length) return;
+    const root = await realpath(directory);
+    const pending = [];
+    const dependencies = new Set<string>();
     for (const entry of links) {
       const absolute = join(directory, entry.path);
       const target = decoder.decode(await this.blob(entry));
@@ -95,15 +132,27 @@ export class VerificationGit {
         || !isInside(directory, resolve(dirname(absolute), target))) {
         throw new Error(`Commit symlink ${entry.path} points outside the clean checkout`);
       }
+      pending.push({ absolute, target });
+      // Workspaces can link to an install directory absent from Git. Check
+      // every parent before creating any directories or following any links.
+      if (/^(?:\.\.?\/)*(?:(?!\.\.?\/)[^/]+\/)*node_modules$/.test(target)) {
+        const destination = resolve(root, dirname(entry.path), target);
+        const parent = dirname(destination);
+        if (parent === root || !isInside(root, parent)
+          || Object.hasOwn(this.pinnedGitlinks, relative(root, parent).split(sep).join('/'))) continue;
+        const stat = await statIfPresent(parent);
+        if (stat?.isDirectory() && await realpath(parent) === parent
+          && !(await statIfPresent(destination))) dependencies.add(destination);
+      }
+    }
+    for (const destination of dependencies) await mkdir(destination);
+    for (const { absolute, target } of pending) {
       await mkdir(dirname(absolute), { recursive: true });
       await symlink(target, absolute);
     }
-    if (links.length) {
-      const root = await realpath(directory);
-      for (const entry of links) {
-        if (!isInside(root, await realpath(join(directory, entry.path)))) {
-          throw new Error(`Commit symlink ${entry.path} resolves outside the clean checkout`);
-        }
+    for (const entry of links) {
+      if (!isInside(root, await realpath(join(directory, entry.path)))) {
+        throw new Error(`Commit symlink ${entry.path} resolves outside the clean checkout`);
       }
     }
   }

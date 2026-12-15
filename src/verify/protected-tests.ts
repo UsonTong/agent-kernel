@@ -42,7 +42,10 @@ export async function checkProtectedFiles(
   git: VerificationGit, baseTree: ReadonlyMap<string, TreeEntry>, headTree: ReadonlyMap<string, TreeEntry>,
   protectedPaths: readonly string[] = [],
 ): Promise<ProtectedFileResult> {
-  const prefixes = protectedPaths.map((path) => path.replaceAll('\\', '/').replace(/\/+$/, ''));
+  git.assertGitlinks(baseTree);
+  const pins = Object.keys(git.pinnedGitlinks);
+  const prefixes = [...protectedPaths, ...(pins.length ? ['.gitmodules', ...pins] : [])]
+    .map((path) => path.replaceAll('\\', '/').replace(/\/+$/, ''));
   if (prefixes.some((path) => !isRepoPath(path))) throw new TypeError('protectedPaths must be relative repository paths');
   const matchesExplicit = (path: string): boolean => prefixes.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
   const fingerprints = Object.create(null) as Record<string, string>;
@@ -50,16 +53,20 @@ export async function checkProtectedFiles(
   const addedTests: string[] = [];
   for (const [path, entry] of baseTree) {
     if (!isTestPath(path) && !matchesExplicit(path)) continue;
-    const fingerprint = createHash('sha256').update(await git.blob(entry)).digest('hex');
+    const fingerprint = createHash('sha256').update(entry.type === 'commit' ? entry.id : await git.blob(entry)).digest('hex');
     fingerprints[path] = fingerprint;
     const candidate = headTree.get(path);
-    if (!candidate || candidate.mode !== entry.mode || (candidate.id !== entry.id
-      && createHash('sha256').update(await git.blob(candidate)).digest('hex') !== fingerprint)) {
+    if (!candidate || candidate.mode !== entry.mode || candidate.type !== entry.type || (candidate.id !== entry.id
+      && (entry.type === 'commit' || createHash('sha256').update(await git.blob(candidate)).digest('hex') !== fingerprint))) {
       changed.push(path);
     }
   }
   for (const [path, entry] of headTree) {
     if (baseTree.has(path)) continue;
+    if (entry.type === 'commit' || entry.mode === '160000') {
+      changed.push(path);
+      continue;
+    }
     const explicit = prefixes.filter((prefix) => path === prefix || path.startsWith(`${prefix}/`));
     const config = isVerificationConfig(path);
     if (!config && !dependencyPath.test(path) && testFiles.test(path)

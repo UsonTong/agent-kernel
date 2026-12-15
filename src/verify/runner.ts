@@ -135,7 +135,7 @@ export async function checkProjectBaseline(repoPath: string, branch: string, con
   try {
     const hooks = join(directory, 'empty-hooks');
     await mkdir(hooks);
-    const git = new VerificationGit(resolve(repoPath), hooks);
+    const git = new VerificationGit(resolve(repoPath), hooks, contract.pinnedGitlinks);
     const commit = await git.resolveCommit(`refs/heads/${branch}`);
     const tree = await git.tree(commit);
     const { fingerprints } = await checkProtectedFiles(git, tree, tree, contract.protectedPaths);
@@ -186,7 +186,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     directory = await mkdtemp(join(resolve(request.tempRoot ?? tmpdir()), 'agent-kernel-verify-'));
     const hooks = join(directory, 'empty-hooks');
     await mkdir(hooks);
-    const git = new VerificationGit(resolve(request.repoPath), hooks);
+    const git = new VerificationGit(resolve(request.repoPath), hooks, contract.pinnedGitlinks);
     const [base, head] = await waitForGit([git.resolveCommit(request.baseCommit), git.resolveCommit(request.headCommit)]);
     evidence.baseCommit = base;
     evidence.headCommit = head;
