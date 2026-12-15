@@ -51,7 +51,13 @@ grill 首轮必须澄清。用 `list_decisions` 查询 `plan_clarification`，�
 
 worker 收到的说明由 title、spec 和项目契约拼成，包含目标、验收标准、约束、验收命令、受保护路径（契约 `protectedPaths` 加 `.claude/`、`.vscode/`、`.mcp.json`）和允许的已知失败。worker 只在任务分支上提交，不切分支、不合并、不 rebase、不推送，完成后用 `worker_done --outcome succeeded` 并在正文带上 `COMMIT=<完整提交号>`。需要决定时用 `orchestration ask`。没有登记验收命令（`contract.commands`）的项目不派活，账本记 `autopilot.dispatch_blocked`（`project_contract_missing`）。
 
-基线中的测试、共享夹具、辅助文件和验证配置按指纹保护，不能修改、删除或改名。受保护的测试目录允许新增测试文件，也允许它们和生产代码一起提交。内核只认验收命令在干净副本上生成的、能够对应到新增文件的通过记录。已配置的 Vitest 和 Node 测试报告、直接运行的 `node --test`，以及为 Gradle 命令配置的 `junitTestReport` 都可提供该证据。JUnit 配置使用相对仓库根目录的 `directory` 和 `sourceDirectories`，按 Java/Kotlin 的包路径和测试类名匹配。未被发现、跳过或缺少通过记录的新增测试会使交付保持未验证。
+基线中的测试、共享夹具、辅助文件和验证配置按指纹保护，不能修改、删除或改名。受保护的测试目录允许新增测试文件，也允许它们和生产代码一起提交。内核只认验收命令在干净副本上生成的、能够对应到新增文件的通过记录。未被发现、跳过或缺少通过记录的新增测试不能通过验收。
+
+有新增测试时，内核可在 `unshare`、shell、pnpm 或 npm 包装下采集 Node、Vitest、pytest 和 unittest 的结构化结果。以框架提供的实际源文件路径相对于干净导出根目录进行精确匹配。命令文本和控制台输出不能证明某个文件通过。包装脚本需保留报告器的环境变量（Node 的 `NODE_OPTIONS`，Python 的 `PYTHONPATH` 和 `PYTEST_PLUGINS`）。已有的已知失败基线仍走专用报告器。Gradle 继续使用 `junitTestReport`，其 `directory` 和 `sourceDirectories` 相对仓库根目录，按 Java/Kotlin 包路径和测试类名匹配。
+
+Linux 测试需要可用的 `unshare -Urn` 和 Python 3。将 Vitest CLI 和装有 pytest 的 `python` 放入 PATH 后，运行 `KERNEL_FRAMEWORK_TESTS=1 pnpm test` 可一并验证这两个框架的真实离线执行。
+
+跨模型审查只在 `--spec` 发送短指令、提交号和文件路径。完整材料在审查收尾时清理。Linux 的 `kernel` 服务账号通过 `setfacl` 向 `agent`（可用 `KERNEL_REVIEW_READER` 指定）开放 `/dev/shm` 下单个临时文件的只读权限，兼容 systemd 的 `PrivateTmp`。Windows 目标复用 `KERNEL_WINDOWS_TARGETS` 中的交换目录及其默认 ACL，经 `\\wsl.localhost` 读取。
 
 验收命令无法启动或超时时，内核记录 `task.verification_environment_failed` 并开决策卡。修好环境后可选“重跑审查”，对原提交重跑验收和审查，返工次数保持原值。项目契约可用 `externalVerification` 列出由项目经理补验的项目，审查员能看到该清单。Halo 的分工和原 Windows 命令见 [试点记录](docs/phase3-pilot.md#halo-的-wsl-验收与-windows-补验)。
 

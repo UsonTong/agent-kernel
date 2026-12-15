@@ -14,6 +14,7 @@ export interface WorkerBriefInput {
 }
 
 export const COMMIT_MARKER = 'COMMIT=';
+export const cardLanguage = 'ask、blocker、escalation 和主人决策卡中的提问、阻塞说明、摘要、选项，以及 worker_done 的 subject 和 body 汇报摘要，必须使用简洁直白的简体中文，禁止整段英文。保留协议标记、JSON 键、代码路径、命令、SHA 和关键报错原文。';
 const sensitive = ['.claude/', '.vscode/', '.mcp.json'];
 
 function commandLine(command: AcceptanceContract['commands'][number]): string {
@@ -30,6 +31,7 @@ export function buildWorkerBrief(input: WorkerBriefInput): string {
   const { contract, spec } = input;
   const known = contract.commands.flatMap((command) => command.knownVitestFailures ?? command.nodeTestBaseline?.failures ?? []);
   const sections = [
+    cardLanguage,
     `# ${input.title}`,
     `Kernel task ${input.taskId} in project ${input.projectName} (kind: ${spec.kind}).`,
     `## Goal\n${spec.goal}`,
@@ -74,6 +76,7 @@ export interface ReworkFeedbackInput {
 
 export function buildReworkMessage(input: ReworkFeedbackInput): string {
   return [
+    cardLanguage,
     `Kernel acceptance ${input.verdict === 'falsified' ? 'rejected' : 'could not verify'} your delivery (rework ${input.attempt} of ${input.maxRework}).`,
     'Reasons:',
     ...input.reasons.map((reason) => `- ${reason}`),

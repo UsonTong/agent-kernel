@@ -4,7 +4,7 @@
 import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, isAbsolute, join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import type { Verdict } from '../state/state-machine.js';
 import type {
   AcceptanceContract, CommandEvidence, VerificationCheck, VerificationCheckId, VerificationCommand,
@@ -16,6 +16,7 @@ import { checkProtectedFiles, sensitivePaths } from './protected-tests.js';
 import { checkSourceTestRefs } from './tamper.js';
 import { passedCommand, prepareVitestReporter, readVitestBaseline, vitestReporterArg } from './vitest-baseline.js';
 import { prepareNodeReporter } from './node-baseline.js';
+import { prepareWrappedTests } from './wrapped-tests.js';
 import { prepareJUnitReport } from './junit-report.js';
 
 async function waitForGit<const T extends readonly Promise<unknown>[]>(operations: T) {
@@ -65,8 +66,7 @@ async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.
     if (!isInside(tree, directory)) throw new Error('Acceptance command cwd resolves outside the clean checkout');
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2_147_483_647) throw new Error('Invalid acceptance command timeout');
     const vitest = check.knownVitestFailures === undefined ? undefined : await prepareVitestReporter(env.HOME!, tree, sequence);
-    const directNodeTests = newTests.size > 0 && /^node(?:\.exe)?$/i.test(basename(check.file)) && args[0] === '--test';
-    const node = (check.nodeTestBaseline || directNodeTests)
+    const node = check.nodeTestBaseline
       ? await prepareNodeReporter(env.HOME!, tree, sequence, check.nodeTestBaseline, newTests) : undefined;
     const junit = check.junitTestReport && newTests.size
       ? await prepareJUnitReport(tree, check.junitTestReport, newTests) : undefined;
@@ -76,7 +76,9 @@ async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.
       temporary = await mkdtemp('/dev/shm/agent-kernel-vitest-');
       childEnv.TMPDIR = childEnv.TMP = childEnv.TEMP = temporary;
     }
-    const argv = vitest ? args.map((arg) => arg === vitestReporterArg ? `--reporter=${vitest.reporter}` : arg) : args;
+    const argv = vitest ? args.map((arg) => arg === vitestReporterArg ? `--reporter=${vitest.reporter}` : arg) : [...args];
+    const wrapped = newTests.size && !vitest && !node && !junit
+      ? await prepareWrappedTests(check.file, argv, childEnv, tree, newTests) : undefined;
     // Node cannot exec a .bat directly. Never interpolate arbitrary arguments into cmd.
     const gradle = process.platform === 'win32' && check.file === 'gradlew.bat';
     if (gradle && argv.some((arg) => !/^[a-zA-Z0-9_.=-]+$/.test(arg))) throw new Error('Invalid Gradle argument');
@@ -90,11 +92,12 @@ async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.
         }));
     });
     const testRun = vitest ? await readVitestBaseline(vitest.report, result.exitCode, check.knownVitestFailures!, newTests)
-      : await node?.read(result.exitCode);
+      : node ? await node.read(result.exitCode) : await wrapped?.(result.exitCode);
     if (testRun) {
-      const { passedFiles, ...commandRun } = testRun;
+      const { passedFiles, incompleteFiles, ...commandRun } = testRun;
       result.testRun = commandRun;
-      if (passedFiles) result.passedTestFiles = passedFiles;
+      if (incompleteFiles?.length) result.incompleteTestFiles = incompleteFiles;
+      if (passedFiles?.length && testRun.passed) result.passedTestFiles = passedFiles;
     }
     if (junit && result.exitCode === 0) {
       result.passedTestFiles = await junit().catch(() => []);
@@ -126,6 +129,7 @@ export async function runCleanCommands(
 
 export function missingTestFiles(addedTests: readonly string[], commands: readonly CommandEvidence[]): string[] {
   const passed = new Set(commands.flatMap(({ passedTestFiles }) => passedTestFiles ?? []));
+  for (const command of commands) for (const path of command.incompleteTestFiles ?? []) passed.delete(path);
   return addedTests.filter((file) => !passed.has(file));
 }
 

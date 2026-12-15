@@ -72,5 +72,6 @@ export default async function* kernelReporter(source) {
       if (expected?.size) aggregate.fault = true;
       return compareTestReport(aggregate, exitCode, baseline?.failures ?? [], newTests);
     },
+    async produced() { return (await readdir(reports)).length > 0; },
   };
 }

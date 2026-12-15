@@ -55,6 +55,7 @@ export type CommandEvidence = {
   error?: string;
   testRun?: { failures: TestIdentity[]; executed: number; passed: boolean; reason?: string };
   passedTestFiles?: string[];
+  incompleteTestFiles?: string[];
 };
 
 export type ReviewEvidence = {

@@ -354,6 +354,110 @@ test('does not allow a test-like name to bypass fixture, helper or configuration
   assert.deepEqual(result.evidence.checks.find(({ id }) => id === 'protected_files')?.paths, paths);
 });
 
+const offline = (script: string) => ({ file: 'unshare', args: ['-Urn', 'bash', '--noprofile', '--norc', '-euc', script] });
+
+if (process.platform === 'linux') {
+  test('real offline pnpm filter binds a typed Node test to the executing package only', async t => {
+    const f = gitFixture(t);
+    const path = 'src/utils/vehicle-category-core.test.ts';
+    const buyer = 'apps/buyer-uni/' + path;
+    const other = 'apps/other/' + path;
+    const manifest = (name: string) => JSON.stringify({ name, type: 'module', scripts: {
+      test: 'node --experimental-strip-types --test "src/**/*.test.ts"',
+    } });
+    const source = "import test from 'node:test'; test('real case', () => {});";
+    const baseCommit = f.commit({ 'pnpm-workspace.yaml': "packages:\n  - 'apps/*'\n", 'package.json': '{}',
+      'apps/buyer-uni/package.json': manifest('@aidou/buyer-uni'), 'apps/other/package.json': manifest('@aidou/other'),
+      [other]: source });
+    const head = f.commit({ [buyer]: source, 'src/greet.cjs': legalSource });
+    const run = (script: string, commit = head) => verifyCommit(f.request(commit, { baseCommit,
+      contract: { allowNewTestsWithSourceChanges: true, commands: [offline(script)] } }));
+    const command = 'pnpm --filter @aidou/buyer-uni test';
+    const passed = await run(command);
+    assert.equal(passed.verdict, 'verified', JSON.stringify(passed.evidence.commands));
+    assert.deepEqual(passed.evidence.commands[0]?.passedTestFiles, [buyer]);
+    assert.equal(passed.evidence.commands[0]?.testRun?.executed, 1);
+    for (const script of ['pnpm --filter @aidou/other test', `echo 'ok 1 - ${buyer}'; echo '# pass 1'`,
+      `echo '${command}'; echo '✓ ${buyer} (1 test)'`]) {
+      const result = await run(script);
+      assert.equal(result.verdict, 'unverified');
+      assert.deepEqual(result.evidence.checks.find(c => c.id === 'clean_commands')?.paths, [buyer]);
+    }
+    const tampered = f.commit({ [other]: '// deleted', 'apps/buyer-uni/package.json': manifest('fake') });
+    const blocked = await run(command, tampered);
+    assertBlocked(blocked, 'protected_files');
+    assert.deepEqual(blocked.evidence.checks.find(c => c.id === 'protected_files')?.paths, ['apps/buyer-uni/package.json', other]);
+    assert.equal(blocked.evidence.protectedFingerprints[other], createHash('sha256').update(source).digest('hex'));
+    assert.equal(blocked.evidence.protectedFingerprints['apps/buyer-uni/package.json'],
+      createHash('sha256').update(manifest('@aidou/buyer-uni')).digest('hex'));
+    assert.equal(blocked.evidence.commands.length, 0);
+  });
+
+  test('wrapped Node TAP and spec reject skipped, failed, cancelled and empty files', async t => {
+    const f = gitFixture(t);
+    const path = 'tests/new.test.cjs';
+    const run = (code: string, reporter: string) => verifyCommit(f.request(f.commit({ [path]: code }), {
+      contract: { commands: [offline(`node --test --test-reporter=${reporter} ${path}`)] },
+    }));
+    const ok = "const test = require('node:test'); test('pass', () => {});";
+    assert.equal((await run(ok, 'spec')).verdict, 'verified');
+    assert.equal((await run(ok + " test.skip('skip', () => {});", 'tap')).verdict, 'unverified');
+    assert.equal((await run("console.log('TAP version 13\\nok 1 - tests/new.test.cjs\\n1..1');", 'tap')).verdict, 'unverified');
+    assert.equal((await run('', 'spec')).verdict, 'unverified');
+    for (const code of ["throw Error('fail')", 'return new Promise(() => {})']) {
+      const result = await run(ok + ` test('bad', () => { ${code} });`, 'tap');
+      assert.equal(result.verdict, 'falsified');
+      assert.equal(result.evidence.commands[0]?.passedTestFiles, undefined);
+    }
+  });
+
+  test('a second passing run cannot erase skipped cases from a new test', async t => {
+    const f = gitFixture(t);
+    const path = 'tests/partial.test.cjs';
+    const head = f.commit({ [path]: "const test = require('node:test'); test('one', () => {}); test('two', {skip: !!process.env.PARTIAL}, () => {});" });
+    const result = await verifyCommit(f.request(head, { contract: { commands: [
+      offline('PARTIAL=1 node --test ' + path), offline('node --test ' + path),
+    ] } }));
+    assert.equal(result.verdict, 'unverified');
+    assert.deepEqual(result.evidence.commands[0]?.incompleteTestFiles, [path]);
+    assert.deepEqual(result.evidence.commands[1]?.passedTestFiles, [path]);
+  });
+
+  test('unittest discovery reports real source paths and rejects mixed skips', async t => {
+    const f = gitFixture(t);
+    const file = 'pkg/tests/test_example.py';
+    const source = 'import unittest\nclass Cases(unittest.TestCase):\n    def test_ok(self): pass\n';
+    const run = (extra: string) => verifyCommit(f.request(f.commit({ [file]: source + extra }), {
+      contract: { commands: [offline('cd pkg; python3 -B -m unittest discover -s tests -v')] },
+    }));
+    const result = await run('');
+    assert.equal(result.verdict, 'verified', JSON.stringify(result.evidence.commands));
+    assert.deepEqual(result.evidence.commands[0]?.passedTestFiles, [file]);
+    assert.equal((await run("    @unittest.skip('skip')\n    def test_skip(self): pass\n")).verdict, 'unverified');
+  });
+}
+
+// Also exercise real CLIs when supplied by the offline framework test environment.
+if (process.env.KERNEL_FRAMEWORK_TESTS === '1') {
+  for (const [framework, path, script, source, skipped] of [
+    ['Vitest', 'src/new.test.js', 'vitest run --globals', "test('ok', () => {});", "test.skip('skip', () => {});"],
+    ['Pytest', 'tests/test_new.py', 'PYTHONPATH=src python -B -m pytest -p no:cacheprovider -q', 'def test_ok(): pass',
+      "import pytest\n@pytest.mark.skip(reason='skip')\ndef test_skip(): pass"],
+  ] as const) {
+    test(`unshare ${framework} attributes actual cases and rejects mixed skips`, async t => {
+      const f = gitFixture(t);
+      const file = 'apps/example/' + path;
+      const run = (body: string) => verifyCommit(f.request(f.commit({ [file]: body }), {
+        contract: { commands: [offline('cd apps/example; ' + script)] },
+      }));
+      const result = await run(source);
+      assert.equal(result.verdict, 'verified', JSON.stringify(result.evidence.commands));
+      assert.deepEqual(result.evidence.commands[0]?.passedTestFiles, [file]);
+      assert.equal((await run(source + '\n' + skipped)).verdict, 'unverified');
+    });
+  }
+}
+
 test('does not let external tests bypass review or excuse an unexecuted local test', async (t) => {
   const fixture = gitFixture(t);
   const external = 'tests/windows/AddedTest.kt';

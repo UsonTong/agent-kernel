@@ -17,9 +17,15 @@ import { writeFile } from 'node:fs/promises';
 import { relative, sep } from 'node:path';
 
 export default class KernelReporter {
-  async onFinished(files, errors) {
+  // Vitest 4+ removed onFinished. During the transition both hooks may fire.
+  async onTestRunEnd(modules, errors, reason) {
+    await this.onFinished(modules.map(module => module.task), errors, reason);
+  }
+  async onFinished(files, errors, reason) {
+    if (this.reported) return;
+    this.reported = true;
     const tests = [];
-    let fault = !Array.isArray(files) || !Array.isArray(errors) || errors.length > 0;
+    let fault = reason === 'interrupted' || !Array.isArray(files) || !Array.isArray(errors) || errors.length > 0;
     function collect(task, file, parents) {
       if (task.type === 'test') {
         const state = task.result?.state ?? task.mode;
@@ -43,7 +49,7 @@ export default class KernelReporter {
 }
 
 export type TestReport = { tests: (TestIdentity & { state: string; fileOnly?: boolean })[]; fault: boolean };
-export type TestRun = NonNullable<CommandEvidence['testRun']> & { passedFiles?: string[] };
+export type TestRun = NonNullable<CommandEvidence['testRun']> & { passedFiles?: string[]; incompleteFiles?: string[] };
 
 export function compareTestReport(data: TestReport, exitCode: number | null, known: readonly TestIdentity[],
   newTests: ReadonlySet<string> = new Set()): TestRun {
@@ -66,7 +72,9 @@ export function compareTestReport(data: TestReport, exitCode: number | null, kno
     }
   }
   const passedFiles = [...observed].filter(([, allPassed]) => allPassed).map(([file]) => file).sort();
+  const incompleteFiles = [...observed].filter(([, allPassed]) => !allPassed).map(([file]) => file);
   return { failures, executed, passed, ...(passedFiles.length ? { passedFiles } : {}),
+    ...(incompleteFiles.length ? { incompleteFiles } : {}),
     ...(passed ? {} : { reason: 'New, skipped or ambiguous test failure, incomplete run, or suite error' }) };
 }
 

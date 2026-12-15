@@ -67,6 +67,7 @@ export interface AutopilotOptions {
   /** Test seam: builds the cross-model reviewer for one verification. */
   reviewerFactory?: (context: ReviewContext) => CrossModelReviewer;
   reviewTimeoutMs?: number;
+  reviewReader?: string;
   workerStallMs?: number;
   maxAutomaticRetries?: number;
   cooldownMs?: { quota?: number; rateLimit?: number; circuit?: number };
@@ -1051,6 +1052,7 @@ export class Autopilot {
         review: { status: 'not_run', authorProvider: execution.provider, reviewerProvider } } };
     } else {
       const context = { taskId, fencingToken: task.fencingToken, title: task.title, spec, branch,
+        ...(host?.reviewExchange ? { windows: host.reviewExchange } : this.options.reviewReader ? { reader: this.options.reviewReader } : {}),
         worktreeSelector: summary.worktreeSelector ?? `path:${worktreePath}`, timeoutMs: this.options.reviewTimeoutMs ?? 20 * 60_000 };
       const reviewer = candidates.length ? this.reviewerChain(task, candidates, context, headCommit, used, execution.executionEnvironment) : undefined;
       result = await verifyCommit({ repoPath: host ? task.repoPath : worktreePath, baseCommit, headCommit, contract,

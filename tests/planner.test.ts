@@ -153,7 +153,7 @@ for (const response of ['推荐', '自由答复']) test('Grill clarification res
   const resolved = response === '推荐' ? clarify.options[1]! : response;
   assert.equal(f.api.getProjectMemory('test').decisions.split(resolved).length,2);
   await f.tick();
-  for (const text of ['PROFILE.md','STATE.md','DECISIONS.md','用户原话',resolved,'"round":2','READ-ONLY']) {
+  for (const text of ['PROFILE.md','STATE.md','DECISIONS.md','用户原话',resolved,'"round":2','READ-ONLY','简体中文','worker_done 的 subject 和 body']) {
     assert.ok(f.starts[1]!.spec!.includes(text));
   }
   await f.reply(plan);

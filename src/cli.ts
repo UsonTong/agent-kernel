@@ -1,4 +1,5 @@
 import { resolve } from 'node:path';
+import { userInfo } from 'node:os';
 import { readFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
@@ -68,6 +69,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
     if (mailboxWorktree) {
       autopilot = new Autopilot(ledger, new OrcaAdapter({ ...orcaOptions, mailboxWorktree, mailboxTitle: 'kernel-autopilot-mailbox' }), {
         projectIds: config.projectIds, projectOrigins, targets, intervalMs: config.intervalMs, leaseDurationMs: config.leaseDurationMs,
+        ...(process.platform === 'linux' && userInfo().username === 'kernel' ? { reviewReader: env.KERNEL_REVIEW_READER ?? 'agent' } : {}),
         ...(env.KERNEL_MODEL_SETTINGS_PATH ? { modelSettingsPath: env.KERNEL_MODEL_SETTINGS_PATH } : {}),
         workerStallMs: config.workerStallMs, reviewTimeoutMs: config.reviewTimeoutMs, reviewerProviders: config.reviewerProviders,
         reviewerExclude: config.reviewerExclude, maxPerProvider: config.maxPerProvider,

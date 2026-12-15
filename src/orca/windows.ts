@@ -10,6 +10,7 @@ export type WindowsJob = { repo: string } & (
 );
 export type Inspection = { branch: string; head: string; clean: boolean; files: number };
 export interface HostRunner {
+  readonly reviewExchange?: Pick<WindowsConfig, 'exchange' | 'distro'>;
   inspect(repo: string): Promise<Inspection>;
   accept(repo: string, commit: string, commands: readonly VerificationCommand[], addedTests: readonly string[]): Promise<CommandEvidence[]>;
 }
@@ -22,6 +23,8 @@ export type WindowsConfig = {
 /** Only trusted deployment configuration reaches a shell. Contracts and results travel
  * as JSON through a private WSL directory shared with the Windows account. */
 export class WindowsRunner implements HostRunner {
+  get reviewExchange() { return this.config; }
+
   constructor(readonly config: WindowsConfig, private readonly cli: OrcaCommandRunner = new ExecFileOrcaCommandRunner('orca-ide'),
     private readonly environment = 'win-local') {}
 

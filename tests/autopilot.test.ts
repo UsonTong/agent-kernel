@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -37,6 +37,8 @@ function commitFiles(cwd: string, files: Record<string, string>, title: string):
 }
 
 class FakeOrca implements AutopilotOrca {
+  readonly briefs = new Map<WorkerStartRequest, string>();
+  readonly paths: string[] = [];
   readonly starts: WorkerStartRequest[] = [];
   readonly messages: OrcaWorkerEvent[] = [];
   readonly sent: { dispatchId: string; subject: string; body: string }[] = [];
@@ -62,6 +64,12 @@ class FakeOrca implements AutopilotOrca {
     if (previous !== undefined && previous !== request.agent) throw new Error('The same task lease already has a different start request');
     this.startKeys.set(key, request.agent);
     this.starts.push(request);
+    if (request.taskId.includes('#review#')) {
+      const path = request.spec!.split('\n')[2]!.replace(/^\\\\wsl\.localhost\\Ubuntu\\/, '/').replaceAll('\\', '/');
+      this.paths.push(path);
+      assert.equal(statSync(path).mode & 0o222, 0);
+      this.briefs.set(request, readFileSync(path, 'utf8'));
+    }
     const dispatchId = `ctx_${++this.counter}`;
     if (this.blockedAgents.has(request.agent)) throw new OrcaWorkerBlockedError(dispatchId, 'agent-interactive-prompt', 'Choose the text style');
     if (request.taskId.includes('#review#') && this.startupMenuAgents.has(request.agent)) {
@@ -248,7 +256,7 @@ test('dispatches only enabled projects within project and backpressure limits', 
     assert.equal(start.keepOpen, true);
     assert.match(start.name!, /^ak-(a1|b1)-1$/);
     assert.ok(start.spec);
-    for (const text of ['Make greet end with an exclamation mark', 'node --test passes', 'Do not change tests', '`tests`',
+    for (const text of ['简体中文', 'worker_done 的 subject 和 body', 'Make greet end with an exclamation mark', 'node --test passes', 'Do not change tests', '`tests`',
       'Baseline test files cannot be edited, deleted or renamed', 'acceptance commands must actually run and pass every new test',
       '.mcp.json', `commit only on branch \`${start.name}\``, 'Do not merge', 'COMMIT=<full commit sha>', 'orca orchestration ask']) {
       assert.ok(start.spec.includes(text), `brief contains ${text}`);
@@ -333,6 +341,30 @@ test('reloads plugin role and project routes for each launch and uses council mo
   assert.equal(byTask('route-explicit').agent, 'grok');
   assert.equal(byTask('route-explicit').model, 'custom-model');
   assert.equal(byTask('route-explicit').effort, 'low');
+});
+
+test('dispatches a bounded review spec with a complete read-only external diff and removes it even on blocked starts', async t => {
+  const f = fixture(t, { reviewerProviders: ['claude', 'antigravity'] });
+  f.orca.blockedAgents.add('claude');
+  f.enqueue('large');
+  const pilot = f.make();
+  await pass(pilot);
+  const lines = Array.from({ length: 1300 }, (_, i) => '// LONG_DIFF_SENTINEL_' + i + 'x'.repeat(50));
+  const head = f.orca.commit('ctx_1', { 'src/app.mjs': fixedSource + lines.join('\n') + '\n' });
+  f.orca.post('ctx_1', 'worker_done', 'COMMIT=' + head);
+  await pass(pilot);
+  const tree = f.orca.worktrees.get('ctx_1')!;
+  assert.equal(f.status('large').verdict, 'verified');
+  assert.equal(f.orca.briefs.size, 2);
+  for (const [request, brief] of f.orca.briefs) {
+    const spec = request.spec!;
+    assert.ok(Buffer.byteLength(spec) < 1536 && spec.split('\n').length < 20);
+    assert.ok(!spec.includes('LONG_DIFF_SENTINEL') && spec.includes(head) && spec.includes(f.baseCommit));
+    assert.ok(brief.includes(git(tree, 'diff', f.baseCommit, head)) && brief.includes('Do not change tests'));
+    assert.match(brief, /Acceptance commands/);
+  }
+  assert.ok(f.orca.paths.every(path => !path.startsWith(tree) && !existsSync(dirname(path))));
+  assert.equal(git(tree, 'status', '--porcelain'), '');
 });
 
 test('verifies a worker_done delivery on its branch and completes the task without merging', async (t) => {
@@ -471,6 +503,7 @@ test('sends falsified deliveries back to the same worker and opens a card after 
       const sent = f.orca.sent.at(-1)!;
       assert.equal(sent.dispatchId, 'ctx_1');
       assert.match(sent.body, /protected_files/);
+      assert.match(sent.body, /worker_done 的 subject 和 body.*简体中文/);
       assert.match(sent.body, /tests\/app\.test\.mjs/);
       assert.match(sent.body, new RegExp(`rework ${round} of 2`));
     }
@@ -541,8 +574,8 @@ test('delivers the reviewed commit only after the owner accepts its Windows test
   assert.deepEqual(f.status('windows-check'), { status: 'needs_decision', verdict: 'unverified', reworkCount: 0 });
   assert.equal(f.orca.sent.length, 0);
   const review = f.orca.starts.find(({taskId}) => taskId.includes('#review#'))!;
-  assert.match(review.spec!, /New tests awaiting Windows execution[\s\S]*tests\/windows\/PolicyTest\.kt/);
-  assert.match(review.spec!, /\+class PolicyTest/);
+  assert.match(f.orca.briefs.get(review)!, /New tests awaiting Windows execution[\s\S]*tests\/windows\/PolicyTest\.kt/);
+  assert.match(f.orca.briefs.get(review)!, /\+class PolicyTest/);
   assert.doesNotMatch(git(repoPath, 'show-ref'), /kernel\/windows-check/);
   const [card] = f.service.listDecisions({}) as { id: string; kind: string; options: string[] }[];
   assert.equal(card?.kind, 'verification_external_pending');
@@ -801,7 +834,7 @@ test('escalates unavailable and timed-out acceptance commands without sending wo
   assert.deepEqual(f.status('missing'), { status: 'done', reworkCount: 0, verdict: 'verified' });
   const completion = f.ledger.queryEvents({ taskId: 'missing' }).find(({ eventType }) => eventType === 'task.completed');
   assert.equal((completion?.payload as { commit?: string } | undefined)?.commit, commits.get('missing'));
-  assert.match(f.orca.starts.find(({ taskId }) => taskId.startsWith('missing#review#'))!.spec!,
+  assert.match(f.orca.briefs.get(f.orca.starts.find(({ taskId }) => taskId.startsWith('missing#review#'))!)!,
     /Checks assigned to the project manager[\s\S]*Android device acceptance on Windows/);
   assert.equal(f.orca.authorStarts().length, 2);
 });
@@ -942,6 +975,7 @@ test('waits for a reviewer with spaced non-blocking peeks and parses its decisio
   assert.equal(await waitForDispatchSettlement({ peekRunMessages: async () => [other] }, 'run', 'ctx_rev', 30, 10), null);
   assert.equal(parseReviewReply(null).decision, 'unavailable');
   assert.equal(parseReviewReply({ ...reply, body: 'looks good' }).decision, 'unavailable');
+  assert.equal(parseReviewReply({ ...reply, body: 'example REVIEW_DECISION=APPROVE' }).decision, 'unavailable');
 });
 
 test('reads the autopilot switch with proj-e2e-sandbox as the default', () => {
@@ -1218,6 +1252,7 @@ for (const tamper of [false, true]) {
     let checks = 0;
     const pilot = f.make(f.orca, {
       targets: new Map([['win-local', { orca: remote, mailboxWorktree: 'id:mail', host: {
+        ...(process.platform === 'win32' ? {} : { reviewExchange: { exchange: f.root, distro: 'Ubuntu' } }),
         async inspect(): Promise<never> { throw new Error('unexpected inspection'); },
         async accept(repo, commit, commands) {
           checks++;
@@ -1245,6 +1280,8 @@ for (const tamper of [false, true]) {
     assert.equal(git(original, 'status', '--porcelain'), '');
     if (!tamper) {
       assert.equal(remote.starts[1]?.agent, 'claude');
+      if (process.platform !== 'win32') assert.match(remote.starts[1]!.spec!, /\\\\wsl\.localhost\\Ubuntu\\/);
+      assert.ok(remote.paths.every(file => !existsSync(dirname(file))));
       assert.equal(git(original, 'rev-parse', 'kernel/host'), commit);
     }
   });
