@@ -24,6 +24,8 @@ export interface AcceptanceContract {
   protectedPaths?: readonly string[];
   /** Offline gitlinks exported as empty directories, keyed by exact repository path. */
   pinnedGitlinks?: Readonly<Record<string, string>>;
+  /** Exact dependency symlink paths and raw relative targets in the trusted baseline. */
+  pinnedDependencyLinks?: Readonly<Record<string, string>>;
   allowNewTestsWithSourceChanges?: boolean;
   externalVerification?: readonly string[];
   /** Test sources covered only by the project manager's external acceptance run. */

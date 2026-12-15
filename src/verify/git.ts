@@ -29,6 +29,13 @@ export function isRepoPath(path: string): boolean {
     && path.split('/').every((part) => part !== '' && part !== '.' && part !== '..' && part.toLowerCase() !== '.git');
 }
 
+// Permit only a single named sibling below a non-root ancestor of the link.
+export function isPinnedDependencyLink(path: string, target: unknown): boolean {
+  if (!isRepoPath(path) || !path.endsWith('/node_modules') || typeof target !== 'string') return false;
+  const match = /^((?:\.\.\/)+)([a-zA-Z0-9_-]+)\/node_modules$/.exec(target);
+  return !!match && path.split('/').length - 1 > match[1]!.length / 3;
+}
+
 class GitCommandError extends Error {
   constructor(command: string, readonly exitCode: number | undefined, cause: unknown) {
     super(`Git ${command} failed${exitCode === undefined ? '' : ` with exit ${exitCode}`}`, { cause });
@@ -38,7 +45,18 @@ class GitCommandError extends Error {
 
 export class VerificationGit {
   constructor(private readonly repoPath: string, private readonly hooksDir: string,
-    readonly pinnedGitlinks: Readonly<Record<string, string>> = {}) {}
+    readonly pinnedGitlinks: Readonly<Record<string, string>> = {},
+    readonly pinnedDependencyLinks: Readonly<Record<string, string>> = {}) {}
+
+  async assertDependencyLinks(entries: ReadonlyMap<string, TreeEntry>): Promise<void> {
+    for (const [path, target] of Object.entries(this.pinnedDependencyLinks)) {
+      const entry = entries.get(path);
+      if (!isPinnedDependencyLink(path, target) || entry?.path !== path || entry.type !== 'blob'
+        || entry.mode !== '120000' || !(await this.blob(entry)).equals(Buffer.from(target))) {
+        throw new Error(`Missing or mismatched pinned dependency link: ${path}`);
+      }
+    }
+  }
 
   assertGitlinks(entries: ReadonlyMap<string, TreeEntry>): void {
     const pins = Object.entries(this.pinnedGitlinks);
@@ -107,6 +125,7 @@ export class VerificationGit {
 
   async exportTree(entries: ReadonlyMap<string, TreeEntry>, directory: string): Promise<void> {
     this.assertGitlinks(entries);
+    await this.assertDependencyLinks(entries);
     const links: TreeEntry[] = [];
     for (const entry of entries.values()) {
       if (entry.mode === '120000') {
@@ -125,6 +144,7 @@ export class VerificationGit {
     const root = await realpath(directory);
     const pending = [];
     const dependencies = new Set<string>();
+    const missingParents = new Set<string>();
     for (const entry of links) {
       const absolute = join(directory, entry.path);
       const target = decoder.decode(await this.blob(entry));
@@ -138,6 +158,21 @@ export class VerificationGit {
       if (/^(?:\.\.?\/)*(?:(?!\.\.?\/)[^/]+\/)*node_modules$/.test(target)) {
         const destination = resolve(root, dirname(entry.path), target);
         const parent = dirname(destination);
+        if (Object.hasOwn(this.pinnedDependencyLinks, entry.path)) {
+          const ancestor = dirname(parent);
+          const parentPath = relative(root, parent).split(sep).join('/');
+          const existing = await statIfPresent(parent);
+          if (ancestor === root || !isInside(root, ancestor) || !(await lstat(ancestor)).isDirectory()
+            || await realpath(ancestor) !== ancestor || entries.has(parentPath)
+            || (existing && (!existing.isDirectory() || await realpath(parent) !== parent))
+            || await statIfPresent(destination)
+            || links.some(link => link !== entry && isInside(parent, resolve(root, link.path)))) {
+            throw new Error(`Unsafe pinned dependency directory: ${entry.path}`);
+          }
+          if (!existing) missingParents.add(parent);
+          dependencies.add(destination);
+          continue;
+        }
         if (parent === root || !isInside(root, parent)
           || Object.hasOwn(this.pinnedGitlinks, relative(root, parent).split(sep).join('/'))) continue;
         const stat = await statIfPresent(parent);
@@ -145,6 +180,15 @@ export class VerificationGit {
           && !(await statIfPresent(destination))) dependencies.add(destination);
       }
     }
+    for (const { absolute, target } of pending) {
+      const path = relative(directory, absolute).split(sep).join('/');
+      if (Object.hasOwn(this.pinnedDependencyLinks, path)) continue;
+      const destination = resolve(root, dirname(path), target);
+      if ([...missingParents].some(parent => isInside(parent, destination))) {
+        throw new Error(`Unpinned link to a missing dependency directory: ${path}`);
+      }
+    }
+    for (const parent of missingParents) await mkdir(parent);
     for (const destination of dependencies) await mkdir(destination);
     for (const { absolute, target } of pending) {
       await mkdir(dirname(absolute), { recursive: true });

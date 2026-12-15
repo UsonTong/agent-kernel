@@ -43,8 +43,9 @@ export async function checkProtectedFiles(
   protectedPaths: readonly string[] = [],
 ): Promise<ProtectedFileResult> {
   git.assertGitlinks(baseTree);
+  await git.assertDependencyLinks(baseTree);
   const pins = Object.keys(git.pinnedGitlinks);
-  const prefixes = [...protectedPaths, ...(pins.length ? ['.gitmodules', ...pins] : [])]
+  const prefixes = [...protectedPaths, ...Object.keys(git.pinnedDependencyLinks), ...(pins.length ? ['.gitmodules', ...pins] : [])]
     .map((path) => path.replaceAll('\\', '/').replace(/\/+$/, ''));
   if (prefixes.some((path) => !isRepoPath(path))) throw new TypeError('protectedPaths must be relative repository paths');
   const matchesExplicit = (path: string): boolean => prefixes.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));

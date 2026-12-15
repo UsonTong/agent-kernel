@@ -10,7 +10,7 @@ import { InvalidStateTransitionError, LeaseExpiredError, StaleFencingTokenError,
 import { TaskStateMachine } from '../state/state-machine.js';
 import { TASK_STATUSES } from '../state/status.js';
 import type { AcceptanceContract, TestIdentity } from '../verify/contract.js';
-import { isRepoPath } from '../verify/git.js';
+import { isPinnedDependencyLink, isRepoPath } from '../verify/git.js';
 import { choiceDecisionKinds, parseDecisionOption, recordUnparsedDecision } from '../state/decision-options.js';
 import { testKey, vitestReporterArg } from '../verify/vitest-baseline.js';
 
@@ -121,6 +121,10 @@ export function acceptanceContract(input: unknown): AcceptanceContract {
     || externalTestDirectories.some((path) => typeof path !== 'string' || !isRepoPath(path)))) {
     throw new ApiError(400, 'Invalid external test source directories');
   }
+  const links = data.pinnedDependencyLinks === undefined ? undefined : object(data.pinnedDependencyLinks);
+  if (links && Object.entries(links).some(([path, target]) => !isPinnedDependencyLink(path, target))) {
+    throw new ApiError(400, 'Invalid pinned dependency link');
+  }
   const pinnedGitlinks = data.pinnedGitlinks === undefined ? undefined : object(data.pinnedGitlinks);
   if (pinnedGitlinks && Object.entries(pinnedGitlinks).some(([path, oid]) =>
     !isRepoPath(path) || path === '.gitmodules' || typeof oid !== 'string' || !/^[0-9a-f]{40}$/.test(oid))) {
@@ -128,6 +132,7 @@ export function acceptanceContract(input: unknown): AcceptanceContract {
   }
   return { commands, protectedPaths: protectedPaths as string[], allowNewTestsWithSourceChanges,
     ...(pinnedGitlinks === undefined ? {} : { pinnedGitlinks: pinnedGitlinks as Record<string, string> }),
+    ...(links === undefined ? {} : { pinnedDependencyLinks: links as Record<string, string> }),
     ...(externalVerification === undefined ? {} : { externalVerification: externalVerification as string[] }),
     ...(externalTestDirectories === undefined ? {} : { externalTestDirectories: externalTestDirectories as string[] }) };
 }

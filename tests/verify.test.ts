@@ -105,6 +105,66 @@ test('dependency links cannot create missing parents or escape the export', { sk
   }
 });
 
+test('pinned dependency links protect raw target bytes, mode and presence', { skip: process.platform === 'win32' }, async (t) => {
+  const f = gitFixture(t);
+  const path = 'tools/archive/mock/viewer/node_modules';
+  const target = '../../3d-preview-demo/node_modules';
+  f.changedFile('tools/archive/README.md', 'Archive');
+  f.git('add', 'tools/archive/README.md');
+  f.changedFile('target', target);
+  const oid = f.git('hash-object', '-w', 'target');
+  f.git('update-index', '--add', '--cacheinfo', '120000', oid, path);
+  f.git('commit', '-qm', 'Archive link');
+  const baseCommit = f.git('rev-parse', 'HEAD');
+  const commands = [{ file: process.execPath, args: ['-e', `require('assert').deepStrictEqual(require('fs').readdirSync('${path}'), [])`] }];
+  const contract = acceptanceContract({ commands, pinnedDependencyLinks: { [path]: target } });
+  const report = await checkProjectBaseline(f.repo, 'main', contract, f.scratch);
+  assert.equal(report.ok, true);
+  assert.equal(report.protectedFingerprints[path], createHash('sha256').update(target).digest('hex'));
+  for (const value of ['../../../../other/node_modules', '../../a/b/node_modules', '/dir/node_modules', '../.git/node_modules']) {
+    assert.throws(() => acceptanceContract({ commands, pinnedDependencyLinks: { [path]: value } }), /Invalid pinned/);
+  }
+  for (const change of ['remove', 'replace', 'retarget']) {
+    f.git('read-tree', baseCommit);
+    if (change === 'remove') f.git('update-index', '--force-remove', path);
+    else f.git('update-index', '--add', '--cacheinfo', change === 'replace' ? '100644' : '120000',
+      change === 'replace' ? oid : f.git('rev-parse', 'HEAD:src/greet.cjs'), path);
+    const head = f.git('commit-tree', f.git('write-tree'), '-p', baseCommit, '-m', change);
+    assertBlocked(await verifyCommit(f.request(head, { baseCommit, contract })), 'protected_files');
+  }
+});
+
+test('pinned dependency directories require a real ancestor and reject collisions', { skip: process.platform === 'win32' }, async (t) => {
+  const f = gitFixture(t);
+  const path = 'tools/archive/mock/viewer/node_modules';
+  const target = '../../demo/node_modules';
+  f.changedFile('target', target);
+  const oid = f.git('hash-object', '-w', 'target');
+  f.git('update-index', '--add', '--cacheinfo', '120000', oid, path);
+  const reader = new VerificationGit(f.repo, f.scratch, {}, { [path]: target });
+  const links = await reader.tree(f.git('write-tree'));
+  for (const conflict of ['absent', 'symlink', 'occupied', 'unapproved', 'file']) {
+    const tree = join(f.scratch, conflict);
+    mkdirSync(tree);
+    const entries = new Map(links);
+    const ancestor = join(tree, 'tools/archive');
+    if (conflict === 'symlink') {
+      mkdirSync(join(tree, 'tools'));
+      symlinkSync(f.scratch, ancestor, 'dir');
+    } else if (conflict !== 'absent') {
+      mkdirSync(ancestor, { recursive: true });
+      if (conflict === 'occupied') mkdirSync(join(ancestor, 'demo/node_modules'), { recursive: true });
+      if (conflict === 'file') writeFileSync(join(ancestor, 'demo'), 'occupied');
+      if (conflict === 'unapproved') {
+        const other = 'tools/archive/mock/other/node_modules';
+        entries.set(other, { ...entries.get(path)!, path: other });
+      }
+    }
+    await assert.rejects(reader.exportTree(entries, tree), /ENOENT|Unsafe pinned|Unpinned/);
+    assert.equal(existsSync(join(f.scratch, 'demo')), false);
+  }
+});
+
 test('only exact offline gitlink pins export empty directories and protect metadata and commit IDs', async (t) => {
   const f = gitFixture(t);
   const oid = '1'.repeat(40);
