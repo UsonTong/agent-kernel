@@ -1,6 +1,6 @@
-# 第二批六个业务仓接入与验收（离线阶段）
+# 第二批六个业务仓接入与验收
 
-**六仓离线准备已完成，生产切换待空窗。** 46/46 条契约命令退出 0，2319 项指纹复核一致，18 份档案就绪。艾豆格式与慧印后端存在已批准的失败基线，详见分仓记录。AIGC 队列有 7 项非终态，本批尚未注册和启用，真实探测 0/6，HTTP/MCP 一致性待验。
+**六仓已上线，17 项自动派发已启用。** AIGC 在原任务自然完成后暂停派新约 2 分钟，原 6 条排队记录完整保留，恢复后 1 条已运行、5 条排队。生产只读探测 6/6、外置档案 18/18、冒烟检查 9/9 通过。艾豆格式与慧印后端的已批准失败基线仍适用。
 
 2026-12-15，上海时间。内核分支 `pilot-aigc-canvas-halo`，起点 `ff5dc04`。六个业务仓均使用 WSL2 ext4 和 `wsl-local`。校验未接入甲方服务器、供应商、微信或外部账号。
 
@@ -30,7 +30,7 @@
 
 ## 隔离和验证边界
 
-在 /opt/kernel-pilots/{id} 用 git init 和一次本地 fetch 建独立单分支镜像，不取标签，不递归子模块，不留远端。仅镜像 .git 对 agent、kernel 设置继承 ACL。由 Orca wsl-local 的 repo add 登记精确镜像路径。以 kernel 读取映射并用 git ls-remote 核对来源，初始分支与上表一致。空窗执行 sync-baseline 后会另建 kernel-baseline/<完整提交>。
+在 /opt/kernel-pilots/{id} 用 git init 和一次本地 fetch 建独立单分支镜像，不取标签，不递归子模块，不留远端。仅镜像 .git 对 agent、kernel 设置继承 ACL。由 Orca wsl-local 的 repo add 登记精确镜像路径。以 kernel 读取映射并用 git ls-remote 核对来源，初始分支与上表一致。生产切换时由 sync-baseline 另建 kernel-baseline/<完整提交>。
 
 Windows 根为 `C:/Users/SC990785`。前三仓来源为 orca/{id}/.git。后三仓的 gitfile 经 rev-parse --git-dir 验证，单独挂载 workspaces/.git/modules/{id}，不挂整个父仓。新增 `/etc/systemd/system/agent-kernel-project-origins.service.d/batch2.conf`，与前 10 个原挂载并存。实际挂载点 /var/lib/agent-kernel/origins/{id}，drvfs uid/gid 1001、umask 077，逐仓验证 kernel:kernel 0700、kernel 可写、agent 无法读取 HEAD。未写原仓、切分支、拉远端或改子模块指针。
 
@@ -76,26 +76,83 @@ Python 编译、npm run check（50 JS、26 JSON）、冻结离线 npm ci、小�
 
 /srv/kernel/projects/{id} 下 PROFILE、STATE、DECISIONS 三份 Markdown 均由 kernel 写入，六个目录 0700，18 份文件 0600，kernel:kernel。红线与校验要求同步写入外置 PROFILE 和各仓契约的 verifyCommand。已独立核验 18 份文件内容非空、权限和归属。
 
-## 现场交接
+## 离线交接快照（10:02:54）
 
-**未切换生产。** 09:56:32 只读检查发现 aigc-canvas-studio 有 7 项非终态，1 项 running 并持租约、6 项 queued。运行中任务 `9aacc849-9b36-459a-837a-11019d0558dd`。活跃 plan_requests 为 0。按 `msg_3c5d855bbd4c` 保持服务连续，不处理这些任务。离线准备完成后 10:02:54 再查同一批任务仍为 1 running、6 queued、活跃计划 0，账本 integrity_check=ok，本批项目注册数 0。服务 active。原始记录见 /srv/kernel/batch2/final-gate.log。
+**当时尚未切换生产。** 09:56:32 只读检查发现 aigc-canvas-studio 有 7 项非终态，1 项 running 并持租约、6 项 queued。运行中任务 `9aacc849-9b36-459a-837a-11019d0558dd`。活跃 plan_requests 为 0。按 `msg_3c5d855bbd4c` 保持服务连续，不处理这些任务。离线准备完成后 10:02:54 再查同一批任务仍为 1 running、6 queued、活跃计划 0，账本 integrity_check=ok，本批项目注册数 0。服务 active。原始记录见 /srv/kernel/batch2/final-gate.log。
 
 * 已准备镜像、Orca 目录登记、16 组挂载和 systemd drop-in。六份契约及 18 份外置文档已落盘。未更改 /srv/kernel/app 或 /srv/kernel/env。本批未执行 VACUUM INTO、重启或本批生产写入，没有本批部署备份、生产基线 seq 或真实探测回执。
 * 生产仍为原来的 11 项自动派活，目标 17 项尚未生效。不能把离线通过计作 HTTP/MCP 一致、真实探测或线上 smoke 通过。
 * 交接目录为 `/srv/kernel/batch2`。准备的脚本仅用于本机受控切换，切换前先检查线上版本、环境、任务和原仓分支是否变化。若变化，先重新比对。禁止不经检查重放注册或任务命令。
 
-### 空窗待办
+## 生产切换与验收
 
-1. 以 kernel 执行 gate.py，确认非终态或持租约 tasks 及活跃或持租约 plan_requests 均为零。用 VACUUM INTO 备份并验证 PRAGMA integrity_check=ok。部署前留存现有应用与环境，复核空闲后同步 build 中的 src、tests、dist。env.py origins 应保留原 10 组，增加 6 组 KERNEL_PROJECT_ORIGINS。重启前再次核对 0/0，重启后核对 active、User=kernel，保留 11 项启用状态。
-2. 以 kernel 读取服务环境与 /srv/kernel/client.json，使用 api.mjs register 调 POST /api/projects，核对 maxConcurrency=1、allowNewTestsWithSourceChanges=true、backend/test 偏好 Codex、frontend 偏好 Claude，无模型或强度硬编码。逐项执行 sync-baseline 与 pilot-record-baseline --report 对应 .json。核对每项 sourceRef、提交、完整指纹、命令结果和事件。
-3. api.mjs 对照 GET /api/projects/:id/memory、MCP get_project_memory 与三份磁盘文件，须 18/18 字节一致。按 probes.sh 中的精确工作区 ID 逐个入队 read_only_probe 并执行 pilot-probe，核对 6 个 execution=completed、passed=true、status=done、文件计数及镜像洁净。不要重复派发已入队任务。
-4. 再做 0/0 检查与独立 SQLite 备份、校验。env.py enable 追加 6 项至 17 项。重启前复查，切换后核对启用集合、服务 active，执行 `node dist/src/cli.js smoke --orca --node-version 22.24.0`，要求 9/9。补记 STATE、复核 HTTP/MCP 与原仓，更新报告中的备份路径、真实事件及回执。
+### 停服窗口和备份
 
+部署版本为 `452c11a3c8612101d14bc431a548debbed92cd05`。切前内核工作区洁净，源码、测试、包清单、锁文件与 TypeScript 配置均与 `/srv/kernel/batch2/build` 一致。6 个新仓的分支和 HEAD 均与离线记录一致。线上未覆盖 `KERNEL_AUTOPILOT_INTERVAL_MS`，默认 20 秒。一次轮询可在收取消息后继续派发，结案后没有固定的 20 秒空窗。
+
+* 10:08:47，AIGC 任务 `9aacc849-9b36-459a-837a-11019d0558dd` 进入第 2 次返工后的校验。首位审查者不可用，服务于 10:26:25 重新派审。10:31:18 任务自然完成，`task.completed` 事件 2183，状态 `done`，租约已释放。
+* 10:31:18，确认全库运行、校验、审查、持租约任务及活跃或持租约计划均为零，只有下表所列 6 条无租约排队任务。立即停止 `agent-kernel.service`，停稳后再次核对相同结果。未取消任务或手改账本。
+* 首次备份后，将原应用和环境保存在 `/srv/kernel/backups/batch2-snapshot-20261215-103119/` 下的只读 `app.tar`、`env`，与原件比对一致。同步 `src`、`tests`、`dist` 至 `/srv/kernel/app`，逐目录比对一致，归属 `kernel:kernel`。保留原 10 个来源并增加 6 个，仅从自动派发名单暂时移出 AIGC。10:31:20，服务以 kernel 运行，健康检查通过，启用 10 项，活跃任务 0，原 6 条仍为 queued。
+* 10:33:17，所有探测已结案，第二次备份前及重启前再次通过相同的空闲检查。两次均由 kernel 执行 `VACUUM INTO`，独立打开备份核对完整性和事件上限。
+
+| 备份路径 | integrity_check | max(seq) |
+| --- | --- | ---: |
+| `/srv/kernel/backups/batch2-deploy-20261215-103118.sqlite` | ok | 2183 |
+| `/srv/kernel/backups/batch2-enable-20261215-103317.sqlite` | ok | 2251 |
+
+### 注册与基线
+
+以 kernel 加载服务环境和 `/srv/kernel/client.json`，逐仓调用 `POST /api/projects`。六仓均为 `wsl-local`、`maxConcurrency=1`、`allowNewTestsWithSourceChanges=true`。backend 和 test 偏好 Codex，frontend 偏好 Claude，未指定模型或推理强度。
+
+每仓依次执行 `sync-baseline` 和 `pilot-record-baseline --report /srv/kernel/batch2/{id}.json`。同步与入账事件中的完整提交均与离线基线总表同名行一致。逐项核对 2,319 个指纹，46 条契约命令退出 0，既有例外范围未变。表中序号均为生产账本事件 seq。
+
+| 项目 | 注册 | sourceRef | 同步 | 基线 | 指纹 | 命令通过 |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| hotel-booking | 2185 | refs/heads/main | 2191 | 2192 | 121 | 7/7 |
+| aidou-ev-platform | 2186 | refs/remotes/origin/dev | 2193 | 2194 | 1030 | 17/17 |
+| zhuiji | 2187 | refs/heads/main | 2196 | 2197 | 635 | 6/6 |
+| huiyinwanjia | 2188 | refs/heads/main | 2198 | 2199 | 122 | 9/9 |
+| huiyinwanjia-design | 2189 | refs/heads/main | 2200 | 2201 | 399 | 2/2 |
+| psd-signage-preview | 2190 | refs/heads/main | 2202 | 2203 | 12 | 5/5 |
+
+### 真实只读探测
+
+逐个核对 Orca 的 wsl-local 仓库 ID 和 `/opt/kernel-pilots/{id}` 路径，各入队一次 `read_only_probe` 并运行 `pilot-probe`。6/6 均为 `execution=completed`、`passed=true`、`status=done`。跟踪项与离线计数逐仓相符，镜像 HEAD 未变，含忽略文件的 Git 状态检查为空。
+
+| taskId | dispatchId | receiptId | 回传 seq | 结案 seq | 跟踪项 |
+| --- | --- | --- | ---: | ---: | ---: |
+| probe-hotel-booking-20261215 | `ctx_aeb57dd37d99` | `msg_5256dd40be43` | 2210 | 2211 | 442 |
+| probe-aidou-ev-platform-20261215 | `ctx_b8c8fc107a53` | `msg_a58b790588fa` | 2218 | 2219 | 1374 |
+| probe-zhuiji-20261215 | `ctx_98db1e3d5eda` | `msg_0b1f85786a31` | 2226 | 2227 | 1021 |
+| probe-huiyinwanjia-20261215 | `ctx_902f0e115c23` | `msg_35f4c739032e` | 2234 | 2235 | 10516 |
+| probe-huiyinwanjia-design-20261215 | `ctx_5d5de3be7053` | `msg_b20770372405` | 2242 | 2243 | 420 |
+| probe-psd-signage-preview-20261215 | `ctx_4fea8c6b0d9a` | `msg_7984184e7dce` | 2250 | 2251 | 52 |
+
+### 恢复派发与复核
+
+10:33:18，恢复 AIGC 并加入本批六仓后，服务为 `active`，systemd 的 User 和进程用户均为 kernel。环境文件、运行进程的 `KERNEL_AUTOPILOT_PROJECTS`、已鉴权的 `/health` 与 `GET /api/projects` 均确认启用同一组 17 项，即 `proj-e2e-sandbox` 与下文列出的 16 个业务仓。
+
+两份备份中以下 6 条 tasks 记录逐字段一致，均为 queued、无租约且没有执行记录。10:33:18 自动领取事件 2253，10:33:27 派发事件 2258，10:33:38 已收到进度事件 2259。其余 5 条与切前记录一致。
+
+| AIGC 任务 ID | 10:33:46 状态 |
+| --- | --- |
+| `d4a8948d-802c-4c82-a3be-8fafa074f5ce` | queued |
+| `1e472ad2-993c-4f2e-b538-734fe3f37df2` | queued |
+| `c2b4a3ff-4207-4a0d-a334-62ece82a3019` | queued |
+| `3889d88a-4ab9-4d92-89f2-fa0eb2a174fe` | queued |
+| `73407d17-1991-4933-8762-bfa56f3659b2` | queued |
+| `0d24b34f-d8ac-4ded-9f5a-74e45208b783` | running，`ctx_f48744bbef19` |
+
+以 kernel 执行 `node dist/src/cli.js smoke --orca --node-version 22.24.0`，**9/9 通过，退出码 0**。检查覆盖账本完整性、WAL、备份还原、win-local、HTTP 健康、MCP 初始化和工具列表、Orca 能力以及 Node 版本。结果见 `/srv/kernel/batch2/cut-smoke.log`。
+
+基线登记后及补写六份 STATE.md 后，分别比较 `GET /api/projects/:id/memory`、MCP `get_project_memory` 与 `/srv/kernel/projects/{id}/{PROFILE,STATE,DECISIONS}.md`，两轮均为 **18/18 字节一致**。STATE 已记录基线和探测证据，酒店保留落后 origin/main 32 个提交的说明。
+
+提交报告前在同版 WSL 构建目录重新执行 `pnpm install --ignore-scripts`、`pnpm run typecheck && pnpm run build && pnpm test`。全部退出 0，155/155 通过，重建的 dist 与线上目录比对一致，见 `/srv/kernel/batch2/cut-tests.log`。
 
 ## 原仓复核
 
-执行 `git --no-optional-locks status --porcelain`。六个接入仓与原有 halo-sfc、aigc-canvas-studio、yueniu-dk-recorder、project-queue、game1、erp-ai-assistant、x-follow-assistant、threads-follow-assistant、echotone、my-tone-api 均为空。16 仓检出分支及 HEAD 未变，艾豆原仓仍在 main，项目镜像固定 dev。
+生产切换前后分别执行 `git --no-optional-locks status --porcelain`。六个接入仓与原有 halo-sfc、aigc-canvas-studio、yueniu-dk-recorder、project-queue、game1、erp-ai-assistant、x-follow-assistant、threads-follow-assistant、echotone、my-tone-api 均为空。16 仓检出分支及 HEAD 未变，艾豆原仓仍在 main，项目镜像固定 dev。
 
-**另一个追迹工作区保留既有改动**。按 `msg_d42205e6edf3` 仅对 `C:\Users\SC990785\workspaces\zhuiji` 进行要求的只读状态核对，未清理、复制或接入。批准后及结束前两次状态原始输出均为 113 行、3787 字节，SHA-256 同为 `eb4c954e6e548b6598d7ab965e9ae308e157eae4cbe8b9ef841625bf9a96c3a6`。此摘要覆盖 Git 状态输出，不代表逐文件内容校验。
+**另一个追迹工作区保留既有改动**。按 `msg_d42205e6edf3` 仅对 `C:\Users\SC990785\workspaces\zhuiji` 进行要求的只读状态核对，未清理、复制或接入。本次切换后复核与离线阶段两次记录相同，状态原始输出为 113 行、3787 字节，SHA-256 同为 `eb4c954e6e548b6598d7ab965e9ae308e157eae4cbe8b9ef841625bf9a96c3a6`。此摘要覆盖 Git 状态输出，不代表逐文件内容校验。
 
 未改 Bot 记忆、路由、模型、SOUL 或全局配置。未切换业务仓分支，未合并或推送。
