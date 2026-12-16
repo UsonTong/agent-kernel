@@ -20,6 +20,7 @@ type RpcId = number | string | null;
 type RecordValue = Record<string, unknown>;
 
 const maxBody = 1024 * 1024;
+const maxResponseBody = 16 * 1024 * 1024;
 const maxHeader = 8192;
 const asciiHeader = /^content-(?:length|type)\s*:/i;
 const utf8 = new TextDecoder('utf-8', { fatal: true });
@@ -160,7 +161,7 @@ export async function readKernelJson(response: Response): Promise<unknown> {
       const result = await reader.read();
       if (result.done) break;
       length += result.value.length;
-      if (length > maxBody) {
+      if (length > maxResponseBody) {
         await reader.cancel();
         throw new Error('Kernel response too large');
       }

@@ -136,6 +136,8 @@ export function createKernelApiServer(options: KernelApiOptions) {
       if (memory) { json(response, 200, service.getProjectMemory(idFromPath(memory[1]!))); return; }
       const plan = /^\/api\/requests\/([^/]+)$/.exec(path);
       if (plan) { json(response, 200, service.getRequest(idFromPath(plan[1]!))); return; }
+      const task = /^\/api\/tasks\/([^/]+)$/.exec(path);
+      if (task) { json(response, 200, service.getTask(idFromPath(task[1]!))); return; }
       switch (path) {
         case '/api/requests': json(response, 200, service.listRequests(query)); return;
         case '/health': json(response, 200, service.health()); return;

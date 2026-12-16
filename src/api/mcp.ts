@@ -29,7 +29,11 @@ function tools(service: KernelApiService) {
     update_project_target: tool('Set the execution environment for future dispatches', {
       projectId: str, execution_environment: str, orca_repo: str,
     }, ['projectId', 'execution_environment'], (a) => service.updateProjectTarget(stringField(a, 'projectId'), a)),
-    list_tasks: tool('List tasks by project and status', { projectId: str, status: str }, [], (a) => service.listTasks(a)),
+    list_tasks: tool('List tasks by project and status (compact verdict summary by default)', {
+      projectId: str, status: str, limit: num, includeEvidence: { type: 'boolean' },
+    }, [], (a) => service.listTasks({ ...a, compact: a.includeEvidence === true ? false : true })),
+    get_task: tool('Read a single task including full verdict evidence', { taskId: str }, ['taskId'],
+      (a) => service.getTask(stringField(a, 'taskId'))),
     enqueue_task: tool('Enqueue a task in a registered project', {
       id: str, projectId: str, title: str, spec: obj, priority: num, maxRework: num,
       verifyProfile: { type: 'string', enum: ['standard', 'fast'] },

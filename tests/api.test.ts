@@ -459,3 +459,80 @@ test('REST and MCP accept scoped contract fields and normalize verifyProfile on 
   assert.equal(mcpFast.spec.verifyProfile, 'fast');
   assert.equal(mcpFast.spec.kind, 'frontend');
 });
+
+test('MCP list_tasks returns compact summaries by default while GET /api/tasks/:id and get_task return full verdictEvidence', async (t) => {
+  const { port, ledger } = await fixture(t);
+  const post = (path: string, body?: unknown) => http(port, path, { headers: auth, method: 'POST', body });
+  const rpc = (name: string, args: unknown) => post('/mcp', {
+    jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args },
+  });
+  await post('/api/projects', { id: 'p', name: 'Compact', repoPath: '/repo', verifyCommand: 'test' });
+  await post('/api/tasks', { id: 't1', projectId: 'p', title: 'Task 1', spec: { goal: 'g1' } });
+  await post('/api/tasks', { id: 't2', projectId: 'p', title: 'Task 2', spec: { goal: 'g2' } });
+
+  const largeEvidence = {
+    baseCommit: '1111111111111111111111111111111111111111',
+    headCommit: '2222222222222222222222222222222222222222',
+    verifyProfile: 'fast',
+    checks: [{ id: 'clean_commands', status: 'passed', detail: 'ok' }],
+    commands: [
+      { file: 'pnpm', args: ['test'], cwd: '.', exitCode: 0, timedOut: false, stdoutTail: 'x'.repeat(250_000), stderrTail: '' },
+      { file: 'pnpm', args: ['build'], cwd: '.', exitCode: 0, timedOut: false, stdoutTail: '', stderrTail: '', skipped: true },
+    ],
+    review: { status: 'not_run', authorProvider: 'codex', reviewerProvider: 'claude' },
+  };
+  const state = new TaskStateMachine(ledger);
+  for (const id of ['t1', 't2']) {
+    const claimed = state.claimTask(id, 'kernel', 60_000, Date.now());
+    state.recordVerdict(id, 'verified', largeEvidence, {
+      ownerId: 'kernel', fencingToken: claimed.fencingToken, nowMs: Date.now(),
+    });
+  }
+
+  // Default HTTP GET /api/tasks preserves full backward compatibility for existing consumers.
+  const restDefault = await http(port, '/api/tasks?projectId=p', { headers: auth });
+  assert.equal(restDefault.status, 200);
+  assert.equal(restDefault.body.length, 2);
+  assert.equal(restDefault.body[0].verdictEvidence.commands[0].stdoutTail.length, 250_000);
+
+  // HTTP GET /api/tasks?compact=true&limit=1 trims verdictEvidence and honors limit.
+  const restCompact = await http(port, '/api/tasks?projectId=p&compact=true&limit=1', { headers: auth });
+  assert.equal(restCompact.status, 200);
+  assert.equal(restCompact.body.length, 1);
+  assert.equal(restCompact.body[0].verdictEvidence, null);
+  assert.deepEqual(restCompact.body[0].verdictSummary, {
+    baseCommit: largeEvidence.baseCommit,
+    headCommit: largeEvidence.headCommit,
+    verifyProfile: 'fast',
+    reviewStatus: 'not_run',
+    commandCount: 2,
+    skippedCommandCount: 1,
+    failedCommandCount: 0,
+    failedChecks: [],
+  });
+
+  // HTTP GET /api/tasks/:id returns full verdictEvidence (and 404 for unknown).
+  const restSingle = await http(port, '/api/tasks/t1', { headers: auth });
+  assert.equal(restSingle.status, 200);
+  assert.equal(restSingle.body.verdictEvidence.commands[0].stdoutTail.length, 250_000);
+  assert.equal((await http(port, '/api/tasks/missing', { headers: auth })).status, 404);
+
+  // MCP list_tasks defaults to compact mode (small payload) and supports limit & includeEvidence.
+  const mcpText = (await rpc('list_tasks', { projectId: 'p' })).body.result.content[0].text as string;
+  assert.ok(mcpText.length < 4096, `Expected compact MCP list_tasks response, got ${mcpText.length} bytes`);
+  const mcpList = JSON.parse(mcpText);
+  assert.equal(mcpList.length, 2);
+  assert.equal(mcpList[0].verdictEvidence, null);
+  assert.equal(mcpList[0].verdictSummary.commandCount, 2);
+
+  const mcpLimited = JSON.parse((await rpc('list_tasks', { projectId: 'p', limit: 1 })).body.result.content[0].text);
+  assert.equal(mcpLimited.length, 1);
+
+  const mcpFullList = JSON.parse((await rpc('list_tasks', { projectId: 'p', includeEvidence: true })).body.result.content[0].text);
+  assert.equal(mcpFullList[0].verdictEvidence.commands[0].stdoutTail.length, 250_000);
+
+  // MCP get_task returns full verdictEvidence for a single task.
+  const mcpSingle = JSON.parse((await rpc('get_task', { taskId: 't1' })).body.result.content[0].text);
+  assert.equal(mcpSingle.id, 't1');
+  assert.equal(mcpSingle.verdictEvidence.commands[0].stdoutTail.length, 250_000);
+});

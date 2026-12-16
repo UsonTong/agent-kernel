@@ -49,6 +49,45 @@ function jsonColumn(value: unknown): JsonValue {
   return typeof value === 'string' ? JSON.parse(value) as JsonValue : null;
 }
 
+function booleanFlag(value: unknown, field: string): boolean {
+  if (typeof value === 'boolean') return value;
+  if (value === 'true' || value === '1') return true;
+  if (value === 'false' || value === '0') return false;
+  throw new ApiError(400, `Invalid ${field}`);
+}
+
+function summarizeVerdictEvidence(evidence: JsonValue): JsonValue {
+  if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence)) return null;
+  const record = evidence as Record<string, unknown>;
+  const checks = Array.isArray(record.checks) ? record.checks : [];
+  const commands = Array.isArray(record.commands) ? record.commands : [];
+  const review = record.review && typeof record.review === 'object' && !Array.isArray(record.review)
+    ? record.review as Record<string, unknown> : undefined;
+  const failedChecks = checks
+    .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object' && (c as Record<string, unknown>).status !== 'passed'))
+    .map((c) => `${String(c.id ?? 'unknown')}:${String(c.status ?? 'unknown')}`);
+  const skippedCommandCount = commands.filter((c) => Boolean(c && typeof c === 'object' && (c as Record<string, unknown>).skipped === true)).length;
+  const failedCommandCount = commands.filter((c) => {
+    if (!c || typeof c !== 'object') return false;
+    const item = c as Record<string, unknown>;
+    if (item.skipped === true) return false;
+    const testRun = item.testRun && typeof item.testRun === 'object' ? item.testRun as Record<string, unknown> : undefined;
+    if (testRun && typeof testRun.passed === 'boolean') return !testRun.passed;
+    return item.exitCode !== 0 || item.timedOut === true || Boolean(item.error);
+  }).length;
+  return {
+    ...(typeof record.baseCommit === 'string' ? { baseCommit: record.baseCommit } : {}),
+    ...(typeof record.headCommit === 'string' ? { headCommit: record.headCommit } : {}),
+    ...(typeof record.verifyProfile === 'string' ? { verifyProfile: record.verifyProfile } : {}),
+    ...(typeof record.fastPath === 'string' ? { fastPath: record.fastPath } : {}),
+    ...(typeof review?.status === 'string' ? { reviewStatus: review.status } : {}),
+    commandCount: commands.length,
+    skippedCommandCount,
+    failedCommandCount,
+    failedChecks,
+  };
+}
+
 const projectFields = 'id,name,repo_path AS repoPath,default_branch AS defaultBranch,verify_command AS verifyCommand,max_concurrency AS maxConcurrency,status,created_at AS createdAt,updated_at AS updatedAt,contract_json AS contract,routes_json AS routes,pilot_since AS pilotSince,execution_environment,orca_repo';
 const taskFields = 'id,project_id AS projectId,title,spec_json AS spec,status,priority,queue_order AS queueOrder,defer_count AS deferCount,rework_count AS reworkCount,max_rework AS maxRework,verdict,verdict_evidence_json AS verdictEvidence,created_at AS createdAt,updated_at AS updatedAt';
 const cardFields = 'id,project_id AS projectId,task_id AS taskId,kind,title,context_md AS contextMd,question,options_json AS options,recommended_option AS recommendedOption,status,answer_text AS answerText,answered_at AS answeredAt,created_at AS createdAt';
@@ -375,13 +414,30 @@ export class KernelApiService {
     return result;
   }
 
+  getTask(id: string) {
+    const task = this.ledger.db.prepare(`SELECT ${taskFields} FROM tasks WHERE id=?`).get(id);
+    if (!task) throw new ApiError(404, 'Task not found');
+    return { ...task, spec: jsonColumn(task.spec), verdictEvidence: jsonColumn(task.verdictEvidence) };
+  }
+
   listTasks(filter: Record<string, unknown>) {
     const status = filter.status === undefined ? null : stringField(filter, 'status');
     if (status !== null && !TASK_STATUSES.some((value) => value === status)) throw new ApiError(400, 'Invalid task status');
     const projectId = filter.projectId === undefined ? null : stringField(filter, 'projectId', 200);
-    return this.ledger.db.prepare(`SELECT ${taskFields} FROM tasks WHERE (? IS NULL OR status=?) AND (? IS NULL OR project_id=?)
-      ORDER BY priority DESC,queue_order,created_at,id`).all(status, status, projectId, projectId)
-      .map((task) => ({ ...task, spec: jsonColumn(task.spec), verdictEvidence: jsonColumn(task.verdictEvidence) }));
+    const limit = filter.limit === undefined ? null : integer(filter.limit, 'limit', 1, 500);
+    const compact = filter.compact === undefined ? false : booleanFlag(filter.compact, 'compact');
+    const sql = `SELECT ${taskFields} FROM tasks WHERE (? IS NULL OR status=?) AND (? IS NULL OR project_id=?)
+      ORDER BY priority DESC,queue_order,created_at,id${limit === null ? '' : ' LIMIT ?'}`;
+    const rows = limit === null
+      ? this.ledger.db.prepare(sql).all(status, status, projectId, projectId)
+      : this.ledger.db.prepare(sql).all(status, status, projectId, projectId, limit);
+    return rows.map((task) => {
+      const evidence = jsonColumn(task.verdictEvidence);
+      if (compact) {
+        return { ...task, spec: jsonColumn(task.spec), verdictEvidence: null, verdictSummary: summarizeVerdictEvidence(evidence) };
+      }
+      return { ...task, spec: jsonColumn(task.spec), verdictEvidence: evidence };
+    });
   }
 
   enqueueTask(data: Record<string, unknown>) {

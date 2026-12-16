@@ -157,3 +157,28 @@ test('mcp-stdio does not expose a bearer echoed by upstream HTTP or JSON-RPC err
     assert.equal((output.stdout.toString() + output.stderr).includes(token), false);
   } finally { await new Promise<void>((resolve) => server.close(() => resolve())); }
 });
+
+test('mcp-stdio relays kernel JSON-RPC responses larger than 1 MB without transport failure', async (t) => {
+  const payload = 'a'.repeat(1_500_000);
+  const server = createServer((incoming, response) => {
+    incoming.resume();
+    incoming.on('end', () => {
+      response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+        jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: payload }] },
+      }));
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const output = await invokeBridge(t, { AGENT_KERNEL_URL: `http://127.0.0.1:${address.port}`, AGENT_KERNEL_TOKEN: token },
+      [encode(request(1, 'tools/call', { name: 'list_tasks', arguments: {} }), 'lines')]);
+    assert.equal(output.code, 0, output.stderr);
+    const replies = decode(output.stdout, 'lines');
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0]!.error, undefined);
+    assert.equal(replies[0]!.result!.content![0]!.text.length, payload.length);
+  } finally { await new Promise<void>((resolve) => server.close(() => resolve())); }
+});
