@@ -475,9 +475,20 @@ test('cutover-to-windows-v2.ps1 -DryRun and rollback-to-wsl-v1.ps1 -DryRun parse
   const rollbackText = readFileSync(rollbackScript, 'utf8');
   assert.match(cutoverText, /\[switch\]\$DryRun/);
   assert.match(cutoverText, /\[string\]\$StagingDir/);
+  assert.match(cutoverText, /\[string\]\$WslDistro\s*=\s*"Ubuntu-24\.04"/);
+  assert.match(cutoverText, /\[string\]\$MailboxWorktree\s*=/);
+  assert.match(cutoverText, /wsl\.exe\s+-d\s+\$WslDistro\s+-u\s+root\s+--/);
+  assert.match(cutoverText, /KERNEL_ORCA_MAILBOX_WORKTREE/);
+  assert.match(cutoverText, /kernel-win-v2\.log/);
   assert.match(cutoverText, /AgentKernelWinV2/);
+  assert.doesNotMatch(cutoverText, /Set-Content[\s\S]*-Encoding\s+Byte/i);
+  assert.doesNotMatch(cutoverText, /\bwsl\s+sudo\b/i);
   assert.match(rollbackText, /\[switch\]\$DryRun/);
+  assert.match(rollbackText, /\[string\]\$WslDistro\s*=\s*"Ubuntu-24\.04"/);
+  assert.match(rollbackText, /wsl\.exe\s+-d\s+\$WslDistro\s+-u\s+root\s+--\s+systemctl\s+start/);
+  assert.match(rollbackText, /Win32_Process/);
   assert.match(rollbackText, /agent-kernel\.service/);
+  assert.doesNotMatch(rollbackText, /\bwsl\s+sudo\b/i);
 
   if (process.platform !== 'win32') {
     // Non-Windows platforms verify script contracts without requiring powershell.exe (keeping 0 skipped).
@@ -508,6 +519,7 @@ test('cutover-to-windows-v2.ps1 -DryRun and rollback-to-wsl-v1.ps1 -DryRun parse
   assert.equal(cutoverReport.ok, true);
   assert.equal(cutoverReport.dryRun, true);
   assert.equal(cutoverReport.touchedLiveSystem, false);
+  assert.equal(cutoverReport.wslDistro, 'Ubuntu-24.04');
   assert.equal(cutoverReport.migrationCheck.ok, true);
   assert.equal(cutoverReport.migrationCheck.integrityCheck, 'ok');
   assert.deepEqual(cutoverReport.migrationCheck.tables, ['project_rules', 'signals', 'task_artifacts', 'task_edges']);
@@ -515,11 +527,20 @@ test('cutover-to-windows-v2.ps1 -DryRun and rollback-to-wsl-v1.ps1 -DryRun parse
   assert.match(String(cutoverReport.clientJsonPath), /client\.json$/i);
   assert.match(String(cutoverReport.runtimeDir), /runtime$/i);
   assert.match(String(cutoverReport.runtimeBackupDir), /runtime\.bak-/i);
+  assert.match(String(cutoverReport.launcherLogPath), /logs[\\/]kernel-win-v2\.log$/i);
   assert.ok(String(cutoverReport.resolvedOrcaBin).length > 0);
   const activeProjects = String(cutoverReport.autopilotProjects).split(',');
   assert.ok(activeProjects.includes('demo-app'));
   assert.ok(activeProjects.includes('aigc-canvas-studio'));
   assert.ok(activeProjects.includes('adhoc'));
+  assert.equal(activeProjects.includes('proj-e2e-sandbox'), false, 'Unmapped Linux-only project must not be promoted to win-native');
+  const skippedLinuxIds = (cutoverReport.migrationCheck.skippedLinuxProjects as Array<{ id: string; executionEnvironment: string }>)
+    .map((p) => p.id);
+  assert.deepEqual(skippedLinuxIds, ['proj-e2e-sandbox']);
+  assert.equal(
+    cutoverReport.launcherPreviewEnv.KERNEL_ORCA_MAILBOX_WORKTREE,
+    'id:f0d5a85f-669e-4869-8326-f899f7f4b2ce::C:/Users/SC990785/projects/agent-kernel',
+  );
   assert.equal(cutoverReport.launcherPreviewEnv.KERNEL_MODEL_SETTINGS_PATH, 'C:\\Users\\SC990785\\.orca\\bots\\bot-3\\model-config.json');
   assert.equal(cutoverReport.launcherPreviewEnv.KERNEL_AUTOPILOT_REVIEWERS, 'claude,antigravity,codex');
   assert.equal(cutoverReport.launcherPreviewEnv.KERNEL_AUTOPILOT_FALLBACK_PROVIDERS, 'codex,claude,antigravity');
@@ -537,9 +558,11 @@ test('cutover-to-windows-v2.ps1 -DryRun and rollback-to-wsl-v1.ps1 -DryRun parse
   assert.equal(rollbackReport.ok, true);
   assert.equal(rollbackReport.dryRun, true);
   assert.equal(rollbackReport.touchedLiveSystem, false);
+  assert.equal(rollbackReport.wslDistro, 'Ubuntu-24.04');
   assert.match(String(rollbackReport.clientJsonPath), /client\.json$/i);
   assert.match(String(rollbackReport.runtimeDir), /runtime$/i);
   assert.match(String(rollbackReport.backupRuntimeDir), /runtime\.bak-test$/i);
+  assert.ok((rollbackReport.steps as Array<{ step: string }>).some((s) => s.step === 'stop_windows_node_processes'));
   t.diagnostic(`cutover-dryrun ok=true projects=${cutoverReport.autopilotProjects} rollback-dryrun ok=true`);
 });
 
