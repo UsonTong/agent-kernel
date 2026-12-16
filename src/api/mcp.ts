@@ -35,10 +35,21 @@ function tools(service: KernelApiService) {
     set_project_concurrency: tool('Set the project concurrency limit for future dispatches', {
       projectId: str, maxConcurrency: { ...num, minimum: 1, maximum: 8 },
     }, ['projectId', 'maxConcurrency'], (a) => service.setProjectConcurrency(stringField(a, 'projectId'), a)),
-    register_project: tool('Register a project in the ledger', {
+    register_project: tool('Register a project in the ledger (zero-config: only repoPath required, auto-reads WORKFLOW.md if present)', {
       id: str, name: str, repoPath: str, defaultBranch: str, verifyCommand: str, maxConcurrency: num,
       contract: obj, routes: obj, pilotSince: str, execution_environment: str, orca_repo: str,
-    }, ['name', 'repoPath', 'verifyCommand'], (a) => service.registerProject(a)),
+    }, ['repoPath'], (a) => service.registerProject(a)),
+    list_project_rules: tool('List active learned short rules for a project', { projectId: str }, ['projectId'],
+      (a) => service.listProjectRules(stringField(a, 'projectId'))),
+    append_project_rule: tool('Idempotently append a short learned rule to a project so future dispatches include it', {
+      projectId: str, rule: str, sourceTaskId: str,
+    }, ['projectId', 'rule'], (a) => service.appendProjectRule(stringField(a, 'projectId'), a)),
+    delete_project_rule: tool('Delete an outdated project rule by ID', {
+      projectId: str, ruleId: str,
+    }, ['projectId', 'ruleId'], (a) => service.deleteProjectRule(stringField(a, 'projectId'), stringField(a, 'ruleId'))),
+    list_file_collisions: tool('Detect cross-worktree file collisions across active tasks (0-Token mechanical scan)', {
+      projectId: str,
+    }, [], (a) => service.listFileCollisions(a)),
     update_project_target: tool('Set the execution environment for future dispatches', {
       projectId: str, execution_environment: str, orca_repo: str,
     }, ['projectId', 'execution_environment'], (a) => service.updateProjectTarget(stringField(a, 'projectId'), a)),

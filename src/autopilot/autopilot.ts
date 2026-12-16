@@ -11,6 +11,7 @@ import type { OrcaWorkerEvent } from '../orca/adapter.js';
 import { OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError, record, type OrcaRecord } from '../orca/runner.js';
 import type { OrcaWorkerHandle, WorkerStartRequest } from '../orca/start.js';
 import { PolicyStore } from '../policy/policy.js';
+import { listProjectRules, loadWorkflowMd } from '../v2/workflow-md.js';
 import { ProviderBudget, providerCooldownUntil, recordProviderCooldown, type BudgetOptions } from '../routing/budget.js';
 import { classifyFailure, type FailureClassification } from '../routing/failures.js';
 import { chooseRoute, type Route, type RouteChoice, type RouterOptions } from '../routing/router.js';
@@ -682,8 +683,18 @@ export class Autopilot {
       }
       repo ??= 'id:' + await this.repoId(task.repoPath);
       const priorAttempt = this.priorAttemptNote(task.taskId, previous?.branch);
+      const workflowMd = loadWorkflowMd(task.repoPath);
+      const learnedRules = [
+        ...new Set([
+          ...listProjectRules(this.ledger.db, task.projectId).map((r) => r.ruleText),
+          ...(workflowMd.config.rules ?? []),
+        ]),
+      ];
       const brief = buildWorkerBrief({ taskId: task.taskId, title: task.title, spec, projectName: task.projectName,
-        defaultBranch: task.defaultBranch, branch: name, contract, ...(priorAttempt ? { priorAttempt } : {}) });
+        defaultBranch: task.defaultBranch, branch: name, contract,
+        ...(learnedRules.length ? { projectRules: learnedRules } : {}),
+        ...(workflowMd.promptBody ? { workflowPrompt: workflowMd.promptBody } : {}),
+        ...(priorAttempt ? { priorAttempt } : {}) });
       const worker = await orca.startWorker({
         taskId: task.taskId, fencingToken: plan.task.fencingToken, agent: plan.provider,
         ...(plan.model ? { model: plan.model } : {}), ...(plan.effort ? { effort: plan.effort } : {}),

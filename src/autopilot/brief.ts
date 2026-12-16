@@ -9,6 +9,10 @@ export interface WorkerBriefInput {
   defaultBranch: string;
   branch: string;
   contract: AcceptanceContract;
+  /** Learned project rules from `project_rules` and `WORKFLOW.md`. */
+  projectRules?: readonly string[];
+  /** Optional markdown guidance body loaded from `WORKFLOW.md`. */
+  workflowPrompt?: string;
   /** Owner guidance or the previous attempt's rejection, for a re-dispatch after rework or a decision. */
   priorAttempt?: string;
 }
@@ -54,6 +58,8 @@ export function buildWorkerBrief(input: WorkerBriefInput): string {
     ] : []),
     known.length ? `Test baseline: ${known.length} known failing test(s) are tolerated; any other failing test blocks acceptance.`
       : 'Test baseline: no failing tests are tolerated.',
+    ...(input.projectRules?.length ? [`## Project learned rules\n${bullets(input.projectRules, '')}`] : []),
+    ...(input.workflowPrompt?.trim() ? [`## Repository workflow guidance\n${input.workflowPrompt.trim()}`] : []),
     ...(input.priorAttempt ? [`## Previous attempt\n${input.priorAttempt}`] : []),
     `## Fixed rules
 1. Work only in this worktree and commit only on branch \`${input.branch}\` (if Orca added a username prefix, use that exact prefixed branch in this worktree). Do not switch branches.

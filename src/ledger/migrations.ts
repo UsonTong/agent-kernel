@@ -187,6 +187,21 @@ const migrations = [
       CREATE INDEX IF NOT EXISTS task_artifacts_task ON task_artifacts(task_id, created_at, id);
     `,
   },
+  {
+    version: 5,
+    sql: `
+      CREATE TABLE IF NOT EXISTS project_rules (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        rule_text TEXT NOT NULL CHECK (length(trim(rule_text)) > 0 AND length(rule_text) <= 2000),
+        source_task_id TEXT REFERENCES tasks(id),
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+        created_at INTEGER NOT NULL
+      ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS project_rules_project ON project_rules(project_id, enabled, created_at, id);
+    `,
+  },
 ] as const;
 
 export function migrate(database: DatabaseSync): void {

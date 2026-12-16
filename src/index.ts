@@ -83,6 +83,32 @@ export {
   resolveWindowsNativeConfig,
 } from './runtime/windows-native.js';
 export type { KernelRuntimeMode, WindowsNativeRuntimeConfig } from './runtime/windows-native.js';
+export {
+  appendProjectRule, deleteProjectRule, listProjectRules, loadWorkflowMd, parseSimpleYaml,
+  parseWorkflowMd, resolveEffectiveProjectDefaults, runWorkflowHook, WORKFLOW_HOOK_NAMES,
+  WorkflowHooksSchema, WorkflowMdFrontmatterSchema,
+} from './v2/workflow-md.js';
+export type {
+  LoadedWorkflowMd, ProjectRule, WorkflowHookContext, WorkflowHookName, WorkflowHookResult,
+  WorkflowMdConfig,
+} from './v2/workflow-md.js';
+export {
+  AgentAdapterRegistry, ALLOWED_CODING_PROVIDERS, AntigravityAcpAdapter, assertAllowedCodingProvider,
+  assertValidSubtaskDepth, ClaudeStreamJsonAdapter, CodexAppServerAdapter, DisallowedProviderError,
+  MAX_SUBTASK_DEPTH, normalizeProviderName, resolveAdapterModelEffort, SubtaskDepthExceededError,
+} from './v2/agent-adapter.js';
+export type {
+  AdapterTransport, AgentAdapter, AgentAdapterCapabilities, AgentCancelResult, AgentFollowUpResult,
+  AgentSessionHandle, AgentSpawnRequest, AgentSteerResult, AllowedCodingProvider, ResolvedModelEffort,
+} from './v2/agent-adapter.js';
+export { generateHandoffCheckpoint } from './v2/handoff-checkpoint.js';
+export type { HandoffCheckpointInput, HandoffCheckpointResult } from './v2/handoff-checkpoint.js';
+export {
+  detectStalledActiveTasks, detectWorktreeFileCollisions, runTier0WatchdogPass,
+} from './v2/watchdog.js';
+export type { StalledTaskReport, Tier0WatchdogReport, WorktreeFileCollision } from './v2/watchdog.js';
+export { prepareLegacyTestRunners, resolveLegacyInstallEnv, seedLegacyPrismaCache } from './verify/legacy-adapters.js';
+export type { LegacyRunnerSetup } from './verify/legacy-adapters.js';
 export { WorktreeWriterLock, WorktreeBusyError, InvalidWorktreeWriterError } from './handoff/writer-lock.js';
 export type { WriterCredentials, WorktreeWriteLease } from './handoff/writer-lock.js';
 export { createWipCheckpoint } from './handoff/checkpoint.js';

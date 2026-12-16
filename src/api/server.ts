@@ -152,6 +152,10 @@ export function createKernelApiServer(options: KernelApiOptions) {
     if (method === 'GET') {
       const memory = /^\/api\/projects\/([^/]+)\/memory$/.exec(path);
       if (memory) { json(response, 200, service.getProjectMemory(idFromPath(memory[1]!))); return; }
+      const projectRules = /^\/api\/projects\/([^/]+)\/rules$/.exec(path);
+      if (projectRules) { json(response, 200, service.listProjectRules(idFromPath(projectRules[1]!))); return; }
+      const projectCollisions = /^\/api\/projects\/([^/]+)\/collisions$/.exec(path);
+      if (projectCollisions) { json(response, 200, await service.listFileCollisions({ projectId: idFromPath(projectCollisions[1]!) })); return; }
       const plan = /^\/api\/requests\/([^/]+)$/.exec(path);
       if (plan) { json(response, 200, service.getRequest(idFromPath(plan[1]!))); return; }
       const taskSignals = /^\/api\/tasks\/([^/]+)\/signals$/.exec(path);
@@ -161,6 +165,7 @@ export function createKernelApiServer(options: KernelApiOptions) {
       const task = /^\/api\/tasks\/([^/]+)$/.exec(path);
       if (task) { json(response, 200, service.getTask(idFromPath(task[1]!))); return; }
       switch (path) {
+        case '/api/collisions': json(response, 200, await service.listFileCollisions(query)); return;
         case '/api/policy': json(response, 200, service.getPolicy()); return;
         case '/api/requests': json(response, 200, service.listRequests(query)); return;
         case '/health': json(response, 200, service.health()); return;
@@ -189,6 +194,12 @@ export function createKernelApiServer(options: KernelApiOptions) {
       const cancel = /^\/api\/requests\/([^/]+)\/cancel$/.exec(path);
       if (cancel) { request.resume(); json(response, 200, service.cancelRequest(idFromPath(cancel[1]!))); return; }
       if (path === '/api/projects') { json(response, 201, service.registerProject(object(await readBody(request)))); return; }
+      const postRule = /^\/api\/projects\/([^/]+)\/rules$/.exec(path);
+      if (postRule) {
+        const created = service.appendProjectRule(idFromPath(postRule[1]!), object(await readBody(request)));
+        json(response, created.created ? 201 : 200, created);
+        return;
+      }
       const concurrency = /^\/api\/projects\/([^/]+)\/concurrency$/.exec(path);
       if (concurrency) {
         json(response, 200, service.setProjectConcurrency(idFromPath(concurrency[1]!), object(await readBody(request))));
@@ -208,6 +219,14 @@ export function createKernelApiServer(options: KernelApiOptions) {
         object((await readBody(request)) ?? {}))); return; }
       const decision = /^\/api\/decisions\/([^/]+)\/answer$/.exec(path);
       if (decision) { json(response, 200, service.answerDecision(idFromPath(decision[1]!), object(await readBody(request)))); return; }
+    }
+    if (method === 'DELETE') {
+      const delRule = /^\/api\/projects\/([^/]+)\/rules\/([^/]+)$/.exec(path);
+      if (delRule) {
+        request.resume();
+        json(response, 200, service.deleteProjectRule(idFromPath(delRule[1]!), idFromPath(delRule[2]!)));
+        return;
+      }
     }
     throw new ApiError(404, 'Not found');
   }

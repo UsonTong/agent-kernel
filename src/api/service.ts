@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { basename } from 'node:path';
 import { ZodError } from 'zod';
 import { ProcessRegistry } from '../control/process-registry.js';
 import type { JsonValue } from '../ledger/events.js';
@@ -23,6 +24,8 @@ import {
   ADHOC_PROJECT_ID, ensureAdhocProject, isWorkflowMode, isWorkspaceKind, workflowModeToVerifyProfile,
   type WorkflowMode, type WorkspaceKind,
 } from '../v2/workflow-modes.js';
+import { detectWorktreeFileCollisions } from '../v2/watchdog.js';
+import { appendProjectRule, deleteProjectRule, listProjectRules, loadWorkflowMd } from '../v2/workflow-md.js';
 import type { AcceptanceContract, TestIdentity, VerifyProfile } from '../verify/contract.js';
 import { isPinnedDependencyLink, isRepoPath } from '../verify/git.js';
 import { testKey, vitestReporterArg } from '../verify/vitest-baseline.js';
@@ -390,17 +393,32 @@ export class KernelApiService {
 
   registerProject(data: Record<string, unknown>) {
     const id = data.id === undefined ? randomUUID() : stringField(data, 'id', 200);
-    const name = stringField(data, 'name', 500);
     const repoPath = stringField(data, 'repoPath');
+    const workflow = (() => {
+      try { return loadWorkflowMd(repoPath); } catch { return { found: false, path: null, config: {}, promptBody: '' }; }
+    })();
+    const fallbackName = data.id !== undefined ? id : (basename(repoPath.replace(/[\\/]+$/, '')) || id);
+    const name = data.name === undefined ? fallbackName : stringField(data, 'name', 500);
     const defaultBranch = data.defaultBranch === undefined ? 'main' : stringField(data, 'defaultBranch', 500);
-    const verifyCommand = stringField(data, 'verifyCommand');
-    const contract = data.contract === undefined ? null : JSON.stringify(acceptanceContract(data.contract));
+    const verifyCommand = data.verifyCommand === undefined
+      ? (workflow.config.hooks?.verify ?? 'none')
+      : stringField(data, 'verifyCommand');
+    const derivedContract = data.contract !== undefined
+      ? acceptanceContract(data.contract)
+      : (workflow.found && workflow.config.riskPaths?.length
+          ? { commands: [], riskPaths: workflow.config.riskPaths }
+          : null);
+    const contract = derivedContract === null ? null : JSON.stringify(derivedContract);
     const routes = data.routes === undefined ? null : JSON.stringify(projectRoutes(data.routes));
     const pilotSince = data.pilotSince === undefined ? null : stringField(data, 'pilotSince', 10);
     if (pilotSince !== null && (!/^\d{4}-\d{2}-\d{2}$/.test(pilotSince) || !Number.isFinite(Date.parse(pilotSince))
       || new Date(pilotSince).toISOString().slice(0, 10) !== pilotSince)) throw new ApiError(400, 'Invalid pilotSince date');
-    const { environment, repo } = target({ execution_environment: 'wsl-local', ...data });
-    const maxConcurrency = integer(data.maxConcurrency ?? 1, 'maxConcurrency', 1);
+    const defaultEnv = this.runtimeMode === 'windows-native' && data.execution_environment === undefined && data.orca_repo === undefined
+      ? 'wsl-local'
+      : 'wsl-local';
+    const { environment, repo } = target({ execution_environment: defaultEnv, ...data });
+    const defaultConcurrency = workflow.config.concurrency ?? 1;
+    const maxConcurrency = integer(data.maxConcurrency ?? defaultConcurrency, 'maxConcurrency', 1);
     const now = Date.now();
     const result = writeTransaction(this.ledger.db, () => {
       if (this.ledger.db.prepare('SELECT 1 FROM projects WHERE id=?').get(id)) throw new ApiError(409, 'Project already exists');
@@ -408,11 +426,51 @@ export class KernelApiService {
         (id,name,repo_path,default_branch,verify_command,max_concurrency,created_at,updated_at,contract_json,routes_json,pilot_since,execution_environment,orca_repo)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING ${projectFields}`).get(id, name, repoPath, defaultBranch, verifyCommand, maxConcurrency,
           now, now, contract, routes, pilotSince, environment, repo)!;
-      this.ledger.appendEvent({ ts: now, entityType: 'project', entityId: id, eventType: 'project.registered', payload: { name, execution_environment: environment, orca_repo: repo } });
+      this.ledger.appendEvent({ ts: now, entityType: 'project', entityId: id, eventType: 'project.registered',
+        payload: { name, execution_environment: environment, orca_repo: repo, workflowMdFound: workflow.found } });
       return projectRow(project);
     });
+    if (workflow.config.rules?.length) {
+      for (const rule of workflow.config.rules) {
+        appendProjectRule(this.ledger, id, { rule, nowMs: now });
+      }
+    }
     this.notify();
     return result;
+  }
+
+  listProjectRules(projectId: string) {
+    if (!this.ledger.db.prepare('SELECT 1 FROM projects WHERE id=?').get(projectId)) throw new ApiError(404, 'Project not found');
+    return listProjectRules(this.ledger.db, projectId);
+  }
+
+  appendProjectRule(projectId: string, data: Record<string, unknown>) {
+    if (!this.ledger.db.prepare('SELECT 1 FROM projects WHERE id=?').get(projectId)) throw new ApiError(404, 'Project not found');
+    const rule = stringField(data, 'rule', 2000);
+    const sourceTaskId = data.sourceTaskId === undefined || data.sourceTaskId === null
+      ? null : stringField(data, 'sourceTaskId', 200);
+    if (sourceTaskId && !this.ledger.db.prepare('SELECT 1 FROM tasks WHERE id=?').get(sourceTaskId)) {
+      throw new ApiError(404, 'Source task not found');
+    }
+    const result = appendProjectRule(this.ledger, projectId, { rule, sourceTaskId, nowMs: Date.now() });
+    this.notify();
+    return result;
+  }
+
+  deleteProjectRule(projectId: string, ruleId: string) {
+    if (!this.ledger.db.prepare('SELECT 1 FROM projects WHERE id=?').get(projectId)) throw new ApiError(404, 'Project not found');
+    const result = deleteProjectRule(this.ledger, projectId, ruleId, Date.now());
+    if (!result.deleted) throw new ApiError(404, 'Rule not found');
+    this.notify();
+    return result;
+  }
+
+  async listFileCollisions(filter: Record<string, unknown> = {}) {
+    const projectId = filter.projectId === undefined ? undefined : stringField(filter, 'projectId', 200);
+    if (projectId && !this.ledger.db.prepare('SELECT 1 FROM projects WHERE id=?').get(projectId)) {
+      throw new ApiError(404, 'Project not found');
+    }
+    return detectWorktreeFileCollisions(this.ledger, { ...(projectId ? { projectId } : {}) });
   }
 
   setProjectConcurrency(id: string, data: Record<string, unknown>) {

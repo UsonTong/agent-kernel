@@ -509,7 +509,7 @@ test('cutover-to-windows-v2.ps1 -DryRun and rollback-to-wsl-v1.ps1 -DryRun parse
   assert.equal(cutoverReport.touchedLiveSystem, false);
   assert.equal(cutoverReport.migrationCheck.ok, true);
   assert.equal(cutoverReport.migrationCheck.integrityCheck, 'ok');
-  assert.deepEqual(cutoverReport.migrationCheck.tables, ['signals', 'task_artifacts', 'task_edges']);
+  assert.deepEqual(cutoverReport.migrationCheck.tables, ['project_rules', 'signals', 'task_artifacts', 'task_edges']);
   assert.equal(cutoverReport.migrationCheck.adhocProvisioned, true);
 
   // Run rollback -DryRun

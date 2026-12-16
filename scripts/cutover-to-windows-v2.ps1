@@ -108,10 +108,10 @@ async function run() {
       }
     }
     const integrity = ledger.db.prepare('PRAGMA integrity_check').get()?.integrity_check;
-    const tables = ledger.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('signals','task_edges','task_artifacts') ORDER BY name")
+    const tables = ledger.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('signals','task_edges','task_artifacts','project_rules') ORDER BY name")
       .all().map((r) => r.name);
     process.stdout.write(JSON.stringify({
-      ok: wave1.ok && integrity === 'ok' && tables.length === 3,
+      ok: wave1.ok && integrity === 'ok' && tables.length === 4,
       integrityCheck: integrity,
       tables,
       wave1,

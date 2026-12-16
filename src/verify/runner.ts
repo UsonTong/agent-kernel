@@ -2,7 +2,7 @@
 // Copyright (c) 2026 enderfga. See THIRD_PARTY_NOTICES.md.
 
 import { spawn } from 'node:child_process';
-import { chmod, constants, copyFile, lstat, mkdir, mkdtemp, open, readdir, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import type { ProcessRegistry } from '../control/process-registry.js';
@@ -16,12 +16,10 @@ import type {
 } from './contract.js';
 import { verificationCheckIds as checks } from './contract.js';
 import { isInside, isRepoPath, VerificationGit, type TreeEntry } from './git.js';
+import { prepareLegacyTestRunners, seedLegacyPrismaCache } from './legacy-adapters.js';
 import { checkProtectedFiles, isTestPath, sensitivePaths } from './protected-tests.js';
 import { checkSourceTestRefs } from './tamper.js';
-import { passedCommand, prepareVitestReporter, readVitestBaseline, vitestReporterArg } from './vitest-baseline.js';
-import { prepareNodeReporter } from './node-baseline.js';
-import { prepareWrappedTests } from './wrapped-tests.js';
-import { prepareJUnitReport } from './junit-report.js';
+import { passedCommand } from './vitest-baseline.js';
 
 async function waitForGit<const T extends readonly Promise<unknown>[]>(operations: T) {
   try {
@@ -54,39 +52,6 @@ function commandEnv(scratch: string, hooks: string): NodeJS.ProcessEnv {
     ...env, HOME: scratch, USERPROFILE: scratch, TMPDIR: scratch, TEMP: scratch, TMP: scratch,
     GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: hooks,
     GIT_CONFIG_KEY_1: 'core.fsmonitor', GIT_CONFIG_VALUE_1: 'false',
-  };
-}
-
-async function cacheDirectory(name: string, source: string, scratch: string): Promise<string> {
-  const path = resolve(source);
-  if (!isAbsolute(source) || await realpath(source) !== path || !(await lstat(path)).isDirectory()
-    || isInside(path, await realpath(scratch))) {
-    throw new Error(`${name} must be an absolute real directory separate from the scratch home`);
-  }
-  return path;
-}
-
-async function installEnv(file: string, args: string[], scratch: string): Promise<NodeJS.ProcessEnv> {
-  if (!args.includes('--ignore-scripts')) return {};
-  const retry = {
-    npm_config_fetch_retries: '5', npm_config_fetch_retry_mintimeout: '2000',
-    npm_config_fetch_retry_maxtimeout: '15000',
-  };
-  if (file === 'npm') {
-    const cache = process.env.KERNEL_VERIFY_NPM_CACHE;
-    const command = args[0] === '--prefix' && args[1] && !args[1].startsWith('-') ? args.slice(2) : args;
-    if (!cache || command[0] !== 'ci' || !command.includes('--ignore-scripts')
-      || command.slice(1).some(arg => arg !== '--ignore-scripts' && arg !== '--offline')) return {};
-    return { ...retry, npm_config_cache: await cacheDirectory('KERNEL_VERIFY_NPM_CACHE', cache, scratch) };
-  }
-  // Match only the locked install. Extra options could override either safety flag.
-  const source = process.env.KERNEL_VERIFY_PNPM_STORE;
-  if (!source || file !== 'pnpm' || args.length !== 3 || args[0] !== 'install' || !args.includes('--frozen-lockfile')) return {};
-  return {
-    ...retry, npm_config_store_dir: await cacheDirectory('KERNEL_VERIFY_PNPM_STORE', source, scratch),
-    npm_config_verify_store_integrity: 'true', npm_config_network_concurrency: '6',
-    // --ignore-scripts alone still permits .pnpmfile hooks. Avoid hard links to shared content.
-    npm_config_ignore_pnpmfile: 'true', npm_config_package_import_method: 'clone-or-copy',
   };
 }
 
@@ -128,7 +93,7 @@ async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.
   const args = [...(check.args ?? [])];
   const timeout = check.timeoutMs ?? 120_000;
   const base = { file: check.file, args, cwd, exitCode: null, timedOut: false, stdoutTail: '', stderrTail: '' };
-  let temporary: string | undefined;
+  let legacyCleanup: (() => Promise<void>) | undefined;
   try {
     if (runtime?.signal?.aborted) {
       return { ...base, error: 'Verification aborted' };
@@ -137,20 +102,9 @@ async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.
     const directory = await realpath(resolve(tree, cwd));
     if (!isInside(tree, directory)) throw new Error('Acceptance command cwd resolves outside the clean checkout');
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2_147_483_647) throw new Error('Invalid acceptance command timeout');
-    const vitest = check.knownVitestFailures === undefined ? undefined : await prepareVitestReporter(env.HOME!, tree, sequence);
-    const node = check.nodeTestBaseline
-      ? await prepareNodeReporter(env.HOME!, tree, sequence, check.nodeTestBaseline, newTests, entries) : undefined;
-    const junit = check.junitTestReport && newTests.size
-      ? await prepareJUnitReport(tree, check.junitTestReport, newTests) : undefined;
-    const childEnv = { ...env, ...await installEnv(check.file, args, env.HOME!) };
-    if (node) childEnv.NODE_OPTIONS = node.nodeOptions;
-    if (vitest && check.vitestTmpfs) {
-      temporary = await mkdtemp('/dev/shm/agent-kernel-vitest-');
-      childEnv.TMPDIR = childEnv.TMP = childEnv.TEMP = temporary;
-    }
-    const argv = vitest ? args.map((arg) => arg === vitestReporterArg ? `--reporter=${vitest.reporter}` : arg) : [...args];
-    const wrapped = newTests.size && !vitest && !node && !junit
-      ? await prepareWrappedTests(check.file, argv, childEnv, tree, newTests, entries) : undefined;
+    const legacy = await prepareLegacyTestRunners(check, args, env, tree, sequence, newTests, entries);
+    legacyCleanup = legacy.cleanup;
+    const { argv, env: childEnv } = legacy;
     // Node cannot exec a .bat directly. Never interpolate arbitrary arguments into cmd.
     const gradle = process.platform === 'win32' && check.file === 'gradlew.bat';
     if (gradle && argv.some((arg) => !/^[a-zA-Z0-9_.=-]+$/.test(arg))) throw new Error('Invalid Gradle argument');
@@ -268,54 +222,12 @@ async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.
         else finalize();
       });
     });
-    const testRun = vitest ? await readVitestBaseline(vitest.report, result.exitCode, check.knownVitestFailures!, newTests)
-      : node ? await node.read(result.exitCode) : await wrapped?.(result.exitCode);
-    if (testRun) {
-      const { passedFiles, incompleteFiles, ...commandRun } = testRun;
-      result.testRun = commandRun;
-      if (incompleteFiles?.length) result.incompleteTestFiles = incompleteFiles;
-      if (passedFiles?.length && testRun.passed) result.passedTestFiles = passedFiles;
-    }
-    if (junit && result.exitCode === 0) {
-      result.passedTestFiles = await junit().catch(() => []);
-    }
+    await legacy.applyEvidence(result);
     return result;
   } catch (error) {
     return { ...base, error: errorMessage(error) };
   } finally {
-    if (temporary) await rm(temporary, { recursive: true, force: true, maxRetries: 3 });
-  }
-}
-
-async function copyPrismaEntry(source: string, destination: string): Promise<void> {
-  const stat = await lstat(source);
-  if (!stat.isFile() && !stat.isDirectory()) {
-    throw new Error('KERNEL_VERIFY_PRISMA_CACHE rejects symlinks and special files');
-  }
-  // Pin each Linux directory while descending so replacing a parent with a link
-  // cannot redirect later reads. Never open a link in place of a regular file.
-  const linux = process.platform === 'linux';
-  const handle = linux ? await open(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
-    | (stat.isDirectory() ? constants.O_DIRECTORY : 0)) : undefined;
-  try {
-    const path = handle ? `/proc/self/fd/${handle.fd}` : source;
-    if (handle) {
-      const opened = await handle.stat();
-      if (opened.dev !== stat.dev || opened.ino !== stat.ino) throw new Error('Prisma cache changed during copy');
-    } else if (await realpath(path) !== path) {
-      throw new Error('KERNEL_VERIFY_PRISMA_CACHE rejects symlinks');
-    }
-    if (stat.isDirectory()) {
-      await mkdir(destination, { mode: 0o700 });
-      for (const name of await readdir(path)) {
-        await copyPrismaEntry(join(path, name), join(destination, name));
-      }
-    } else {
-      await copyFile(path, destination, constants.COPYFILE_EXCL);
-      await chmod(destination, (stat.mode & 0o777) | 0o200);
-    }
-  } finally {
-    await handle?.close();
+    if (legacyCleanup) await legacyCleanup();
   }
 }
 
@@ -404,13 +316,9 @@ export async function runCleanCommands(
   const tree = join(directory, 'tree');
   // A unique home avoids matching common source terms in repository privacy checks.
   const scratch = await mkdtemp(join(directory, 'home-'));
-  const cache = process.env.KERNEL_VERIFY_PRISMA_CACHE;
+  let seededPrisma = false;
   try {
-    if (cache) {
-      const source = await cacheDirectory('KERNEL_VERIFY_PRISMA_CACHE', cache, scratch);
-      await mkdir(join(scratch, '.cache'), { mode: 0o700 });
-      await copyPrismaEntry(source, join(scratch, '.cache', 'prisma'));
-    }
+    seededPrisma = await seedLegacyPrismaCache(scratch);
     await mkdir(tree);
     await git.exportTree(entries, tree);
     const env = commandEnv(scratch, hooks);
@@ -465,7 +373,7 @@ export async function runCleanCommands(
       index += 1;
     }
   } finally {
-    if (cache) await rm(scratch, { recursive: true, force: true, maxRetries: 3 });
+    if (seededPrisma) await rm(scratch, { recursive: true, force: true, maxRetries: 3 });
   }
 }
 
