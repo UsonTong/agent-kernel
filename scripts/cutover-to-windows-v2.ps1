@@ -478,16 +478,35 @@ New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
 $localBackupDb = Join-Path $backupDir 'ledger-wsl-v1-backup.sqlite'
 $wslTargetPath = ConvertTo-WslMountPath -WindowsPath $localBackupDb
 $wslBackupPath = "/tmp/agent-kernel-cutover-backup-$timestamp.sqlite"
-$wslBackupBash = @'
-set -euo pipefail
-src="$1"
-tmp="$2"
-dst="$3"
-trap 'rm -f "$tmp"' EXIT
-node -e "const { DatabaseSync } = require('node:sqlite'); const escaped = process.argv[2].replace(/'/g, \"''\"); const db = new DatabaseSync(process.argv[1], { readOnly: true }); try { db.exec(\"VACUUM INTO '\" + escaped + \"'\"); } finally { db.close(); } const chk = new DatabaseSync(process.argv[2], { readOnly: true }); try { const r = chk.prepare('PRAGMA integrity_check').get(); if (!r || r.integrity_check !== 'ok') process.exit(2); } finally { chk.close(); }" "$src" "$tmp"
-cp "$tmp" "$dst"
+$wslBackupPy = @'
+import os, shutil, sqlite3, sys
+from urllib.parse import quote
+
+src, tmp, dst = sys.argv[2], sys.argv[3], sys.argv[4]
+try:
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    uri = "file:" + quote(src, safe="/") + "?mode=ro"
+    con = sqlite3.connect(uri, uri=True, isolation_level=None)
+    try:
+        escaped = tmp.replace("'", "''")
+        con.execute("VACUUM INTO '" + escaped + "'")
+    finally:
+        con.close()
+    chk = sqlite3.connect(tmp)
+    try:
+        row = chk.execute("PRAGMA integrity_check").fetchone()
+        if not row or row[0] != "ok":
+            raise SystemExit(2)
+    finally:
+        chk.close()
+    shutil.copy2(tmp, dst)
+finally:
+    if os.path.exists(tmp):
+        os.remove(tmp)
 '@ -replace "`r`n", "`n"
-& wsl.exe -d $WslDistro -u root -- bash -c $wslBackupBash _ $WslLedgerPath $wslBackupPath $wslTargetPath
+$wslBackupB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($wslBackupPy))
+& wsl.exe -d $WslDistro -u root -- python3 -c "import base64,sys; exec(base64.b64decode(sys.argv[1]).decode())" $wslBackupB64 $WslLedgerPath $wslBackupPath $wslTargetPath
 if ($LASTEXITCODE -ne 0) { throw "WSL VACUUM INTO backup or binary copy failed (exit $LASTEXITCODE)" }
 if (-not (Test-Path $localBackupDb -PathType Leaf)) {
   throw "Backup ledger missing on Windows after WSL cp: $localBackupDb"
