@@ -32,13 +32,13 @@ export { ExecFileQuotaCommandRunner, probeAgyUsage, probeCodexRateLimits, probeP
 export type { ProviderQuota, QuotaProvider, QuotaWindow, QuotaCommandRunner, QuotaCommandOptions, QuotaProbeOptions } from './routing/quota.js';
 export { ProviderBudget } from './routing/budget.js';
 export type { BudgetOptions, DispatchBudgetBlock, DispatchBudgetOptions, HandoffBlock, ProviderBudgetLimit } from './routing/budget.js';
-export { decideRework } from './verify/contract.js';
+export { decideRework, VERIFY_PROFILES } from './verify/contract.js';
 export type {
   AcceptanceContract, CommandEvidence, CrossModelReviewer, CrossModelReviewRequest, CrossModelReviewResult,
   ReviewEvidence, ReworkDecision, VerificationCheck, VerificationCheckId, VerificationCommand, VerificationEvidence,
-  VerificationResult, VerifyCommitRequest,
+  VerificationResult, VerifyCommitRequest, VerifyProfile,
 } from './verify/contract.js';
-export { verifyCommit } from './verify/runner.js';
+export { isDocsOnlyDiff, shouldForceFullVerification, shouldRunCommand, verifyCommit } from './verify/runner.js';
 export { WorktreeWriterLock, WorktreeBusyError, InvalidWorktreeWriterError } from './handoff/writer-lock.js';
 export type { WriterCredentials, WorktreeWriteLease } from './handoff/writer-lock.js';
 export { createWipCheckpoint } from './handoff/checkpoint.js';
@@ -56,6 +56,8 @@ export { Reconciler } from './reconcile/reconciler.js';
 export type { ReconcilerOptions, ReconcileReason, ReconcileReport, RecoveredCommitRequest } from './reconcile/reconciler.js';
 export { OrcaReconcileClient } from './reconcile/orca.js';
 export type { ReconcileOrca, ObservedWorker } from './reconcile/orca.js';
+export { isSafeManagedWorktreePath, MANAGED_WORKTREE_NAME_RE, pruneManagedWorktrees } from './reconcile/worktree-cleanup.js';
+export type { PrunedWorktreeRecord, PruneWorktreesOptions, WorktreeRemover } from './reconcile/worktree-cleanup.js';
 export { killProcessGroup, runWithWatchdog } from './reconcile/watchdog.js';
 export type { WatchdogOptions, WatchdogResult, WatchdogTimeout } from './reconcile/watchdog.js';
 export { ObservableLedger, CompletionEventHub } from './api/event-hub.js';

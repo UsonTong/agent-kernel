@@ -56,6 +56,7 @@ AGENT_KERNEL_CLIENT_CONFIG=/srv/kernel/client.json node dist/src/cli.js set-proj
 | `acceptance` | 验收标准，字符串或字符串数组。项目契约的验收命令总会附上。 |
 | `constraints` | 约束，字符串或字符串数组。 |
 | `provider` / `model` / `effort` | 可选覆写，优先于项目路由。值只允许 `[A-Za-z0-9][\w.:/@+-]*`（≤100 字符）。 |
+| `verifyProfile` | 可选验收档位：`standard`（默认，全量确定性门禁 + 二审）或 `fast`（全量 5 项确定性门禁通过后免二审，非法值严格回退 `standard`）。支持在 `POST /api/tasks`、`enqueue_task` 顶层或 `spec.verifyProfile` 传入。 |
 
 任务的 `maxRework`（入队参数，默认 2）是返工上限。
 
@@ -100,7 +101,14 @@ Linux 测试需要可用的 `unshare -Urn` 和 Python 3。将 Vitest CLI 和装�
 
 ### 验收关与结案
 
-worker_done 后在任务分支的最新提交上跑 `verifyCommit` 全套：有新提交、敏感路径（`.claude/`、`.vscode/`、`.mcp.json`，含历史提交）、受保护文件 SHA-256 指纹、源码与测试不得同改、源码里不得特判测试、在干净导出上重跑契约验收命令（已知失败只能在基线内）、另一家模型只读审查。审查员按 `KERNEL_AUTOPILOT_REVIEWERS`（默认 `claude,codex`；接入模型设置时排在 council 之后作后备）选第一个与作者不同、不在排除名单（`KERNEL_AUTOPILOT_REVIEWER_EXCLUDE`，默认 `grok`）且不在冷却中的 provider，经 Orca 在同一个任务工作区里起一个只读 worker，正文首行必须是 `REVIEW_DECISION=APPROVE` 或 `REVIEW_DECISION=REJECT`；审查期间任务分支被改动则判未验证。结论（verified / falsified / unverified）和证据写进 `tasks.verdict_evidence_json` 和 `task.verdict_recorded`。
+worker_done 后在任务分支的最新提交上跑 `verifyCommit` 全套：有新提交、敏感路径（`.claude/`、`.vscode/`、`.mcp.json`，含历史提交）、受保护文件 SHA-256 指纹、源码与测试不得同改、源码里不得特判测试、在干净导出上重跑契约验收命令（已知失败只能在基线内）、另一家模型只读审查。
+
+为消除高成本空等并保持防作弊底线，验收关支持四项可审计加速与自愈机制：
+- **审查器指数退避冷却**：审查员遇到上游 5xx / 网关异常（502/503/504/529/`api_error` 等）或 `start-blocked` 时，按最近 3 小时内未被打断的连续失败次数执行指数退避冷却（15 分钟 → 30 分钟 → 60 分钟），成功后自动归零；额度耗尽仍按 `resetAt`（或默认 60 分钟）冷却。
+- **纯文档快车道（`docs_only`）**：仅当 diff 非空且全部为非可执行纯文档（根目录/子目录 `.md`/`.mdx`/`.txt` 或 `docs/` 下文档与图片，且无代码/配置/脚本/受保护路径改动）时，跳过装包/构建/单测（记 `fastPath: 'docs_only'`，不缩减已知失败基线），仍按 `verifyProfile` 走审查。
+- **Monorepo 子包裁剪与可控并行**：契约支持可选 `alwaysFullPaths` 与命令级 `whenPaths`、`parallelGroup`。未命中改动与新增测试范围的子包命令自动安全跳过（且绝不缩减其已知失败基线）；相邻同 `parallelGroup` 命令按 `KERNEL_VERIFY_PARALLEL_MAX`（默认 2，上限 8）受控并行并隔离报告器临时文件；根目录非文档文件或 `scripts/`/`packages/` 等共享目录改动强制全量。
+- **分级验收（`verifyProfile`）**：默认 `standard` 跑满确定性门禁 + 二审；显式 `fast` 在 5 项确定性门禁全过后跳过 `cross_model_review`，并在 `task.verdict_recorded` 与 `task.completed` 中记录 `verifyProfile: 'fast'`。
+- **原生工作区自动回收**：仅针对 `wsl-local` 下目录名严格匹配 `^ak-[0-9a-f-]{36}-\d+$` 的内核托管工作区，在任务完成交付、新 attempt 派发运行或 `Reconciler` 周期巡检时，清理终态或已被更高 fencing token 覆盖的旧工作区目录并执行 `git worktree prune`（写 `worktree.pruned` 审计事件），绝不删除 Git 分支、绝不触碰 `/opt/kernel-pilots/*`、`win-local` 或非终态任务的最新工作区。审查员按 `KERNEL_AUTOPILOT_REVIEWERS`（默认 `claude,codex`；接入模型设置时排在 council 之后作后备）选第一个与作者不同、不在排除名单（`KERNEL_AUTOPILOT_REVIEWER_EXCLUDE`，默认 `grok`）且不在冷却中的 provider，经 Orca 在同一个任务工作区里起一个只读 worker，正文首行必须是 `REVIEW_DECISION=APPROVE` 或 `REVIEW_DECISION=REJECT`；审查期间任务分支被改动则判未验证。结论（verified / falsified / unverified）和证据写进 `tasks.verdict_evidence_json` 和 `task.verdict_recorded`。
 
 - 通过 → 已接入原仓库的项目先交付验证通过的提交，再转 done 并写 `task.completed`。事件保留任务分支、提交、基线、审查和检查信息，并在 `delivery` 里提供原仓库 `repoPath`、交付分支 `branch` 和完整 `commit`。交付失败进 needs_decision，并写 `task.delivery_failed`、开 `delivery_failed` 卡。主人可重试同一提交的交付，或结案为失败。
 - 不通过且未到 `maxRework` → 有写代码名额时，把具体原因（失败检查、路径、命令输出尾部、审查意见）发回**同一个** worker（`orchestration send --to dispatch:<id> --type handoff`），任务回到 running，`rework_count+1`，写 `task.rework_requested`。名额已满时，释放原 worker，计一次返工并排入 rework_queued，由新 worker 继续原任务分支。
@@ -126,6 +134,7 @@ worker_done 后在任务分支的最新提交上跑 `verifyCommit` 全套：有�
 | `KERNEL_ORCA_MAILBOX_WORKTREE` | 第一个启用项目的 `path:<repo_path>` | 内核 mailbox 终端所在的 Orca 工作区。 |
 | `KERNEL_PROJECT_ORIGINS` | 空 | 运维登记的原仓库 JSON 映射，按项目 ID 配置。 |
 | `KERNEL_MODEL_SETTINGS_PATH` | 未设置 | WSL 内核账号可读的插件模型设置 JSON 路径。 |
+| `KERNEL_VERIFY_PARALLEL_MAX` | `2` | 同 `parallelGroup` 验收命令的最大并发度（1 至 8）。 |
 
 ### Windows 原仓库与试点开关
 

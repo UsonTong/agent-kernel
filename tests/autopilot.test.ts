@@ -1439,3 +1439,117 @@ test('opt-in same-provider fallback still strictly excludes grok as reviewer and
   assert.deepEqual(f.status('grok-author'), { status: 'needs_decision', reworkCount: 0, verdict: 'unverified' });
   assert.deepEqual(f.orca.starts.filter((start) => start.taskId.includes('#review#')), []);
 });
+
+test('reviewer upstream 5xx applies 15m -> 30m -> 60m exponential backoff and resets after a successful review', async (t) => {
+  let now = 1_700_000_000_000;
+  const f = fixture(t, {
+    reviewerProviders: ['claude', 'antigravity'],
+    allowSameProviderReviewFallback: false,
+    clock: () => now,
+  });
+  f.orca.reviewReplies.set('claude', { type: 'escalation', subject: 'Upstream 502', body: 'API Error: 502 Bad Gateway (api_error)' });
+  const autopilot = f.make();
+
+  const runTask = async (id: string, projectId: string) => {
+    f.enqueue(id, projectId, { provider: 'codex' });
+    await pass(autopilot);
+    const dispatch = `ctx_${f.orca.starts.findIndex((start) => start.taskId === id) + 1}`;
+    const commit = f.orca.commit(dispatch, { 'src/app.mjs': fixedSource });
+    f.orca.post(dispatch, 'worker_done', `COMMIT=${commit}`);
+    await pass(autopilot);
+  };
+
+  // Failure 1 -> 15m cooldown (900_000ms)
+  await runTask('backoff-1', 'p1');
+  assert.equal(providerCooldownUntil(f.ledger, 'claude', now), now + 15 * 60_000);
+
+  // Advance past 15m cooldown -> Failure 2 -> 30m cooldown (1_800_000ms)
+  now += 16 * 60_000;
+  await runTask('backoff-2', 'p2');
+  assert.equal(providerCooldownUntil(f.ledger, 'claude', now), now + 30 * 60_000);
+
+  // Advance past 30m cooldown -> Failure 3 -> 60m cooldown (3_600_000ms)
+  now += 31 * 60_000;
+  await runTask('backoff-3', 'p1');
+  assert.equal(providerCooldownUntil(f.ledger, 'claude', now), now + 60 * 60_000);
+
+  // Advance past 60m cooldown -> claude recovers and approves review -> counter resets!
+  now += 61 * 60_000;
+  f.orca.reviewReplies.delete('claude');
+  await runTask('backoff-ok', 'p2');
+  const completedOk = f.ledger.queryEvents({ taskId: 'backoff-ok' })
+    .find((event) => event.eventType === 'task.completed')!.payload as Record<string, unknown>;
+  assert.equal(completedOk.reviewer, 'claude');
+
+  // Next 502 failure starts back at 15m!
+  now += 5 * 60_000;
+  f.orca.reviewReplies.set('claude', { type: 'escalation', subject: 'Upstream 503', body: '503 Service Unavailable' });
+  await runTask('backoff-reset', 'p1');
+  assert.equal(providerCooldownUntil(f.ledger, 'claude', now), now + 15 * 60_000);
+});
+
+test('task verifyProfile defaults to standard and skips second-model review with audit trail when set to fast', async (t) => {
+  const f = fixture(t, { reviewerProviders: ['claude', 'antigravity'] });
+  const autopilot = f.make();
+
+  // Default / invalid verifyProfile -> standard (runs reviewer).
+  f.enqueue('profile-std', 'p1', { provider: 'codex', verifyProfile: 'invalid-value' });
+  await pass(autopilot);
+  f.orca.commit('ctx_1', { 'src/app.mjs': fixedSource });
+  f.orca.post('ctx_1', 'worker_done', 'done');
+  await pass(autopilot);
+  assert.deepEqual(f.status('profile-std'), { status: 'done', reworkCount: 0, verdict: 'verified' });
+  assert.equal(f.orca.starts.filter((s) => s.taskId.startsWith('profile-std#review#')).length, 1);
+  const stdCompleted = f.ledger.queryEvents({ taskId: 'profile-std' })
+    .find((event) => event.eventType === 'task.completed')!.payload as Record<string, unknown>;
+  assert.equal(stdCompleted.verifyProfile, 'standard');
+
+  // Explicit verifyProfile: 'fast' -> skips second-model review, still runs deterministic gates, audits verifyProfile='fast'.
+  f.enqueue('profile-fast', 'p2', { provider: 'codex', verifyProfile: 'fast' });
+  await pass(autopilot);
+  const fastDispatch = `ctx_${f.orca.starts.findIndex((s) => s.taskId === 'profile-fast') + 1}`;
+  f.orca.commit(fastDispatch, { 'src/app.mjs': fixedSource });
+  f.orca.post(fastDispatch, 'worker_done', 'done');
+  await pass(autopilot);
+  assert.deepEqual(f.status('profile-fast'), { status: 'done', reworkCount: 0, verdict: 'verified' });
+  assert.equal(f.orca.starts.filter((s) => s.taskId.startsWith('profile-fast#review#')).length, 0);
+  const fastVerdict = f.ledger.queryEvents({ taskId: 'profile-fast' })
+    .find((event) => event.eventType === 'task.verdict_recorded')!.payload as { evidence: { verifyProfile?: string } };
+  assert.equal(fastVerdict.evidence.verifyProfile, 'fast');
+  const fastCompleted = f.ledger.queryEvents({ taskId: 'profile-fast' })
+    .find((event) => event.eventType === 'task.completed')!.payload as Record<string, unknown>;
+  assert.equal(fastCompleted.verifyProfile, 'fast');
+});
+
+test('autopilot automatically prunes superseded and done wsl-local ak-<uuid>-<att> worktrees while keeping git branches',
+  { skip: process.platform === 'win32' }, async (t) => {
+    const f = fixture(t, { reviewerProviders: ['claude', 'antigravity'] });
+    const autopilot = f.make();
+    const taskId = '11111111-2222-3333-4444-555555555555';
+
+    // First attempt fails -> queued for rework.
+    f.enqueue(taskId, 'p1', { provider: 'codex', verifyProfile: 'fast' }, 2);
+    await pass(autopilot);
+    const firstPath = f.orca.worktrees.get('ctx_1')!;
+    assert.ok(existsSync(firstPath));
+    f.orca.post('ctx_1', 'worker_done', 'failed attempt', { outcome: 'failed' });
+    await pass(autopilot);
+
+    // Second attempt starts -> supersedes attempt 1 worktree and prunes it while keeping branch!
+    await pass(autopilot);
+    const secondDispatch = `ctx_${f.orca.starts.findIndex((s, i) => i > 0 && s.taskId === taskId) + 1}`;
+    const secondPath = f.orca.worktrees.get(secondDispatch)!;
+    assert.equal(existsSync(firstPath), false);
+    assert.equal(existsSync(secondPath), true);
+    assert.ok(git(f.repo, 'branch', '--list', `ak-${taskId}-1`).includes(`ak-${taskId}-1`));
+
+    // Second attempt succeeds -> task becomes done -> prunes second worktree while keeping its branch!
+    f.orca.commit(secondDispatch, { 'src/app.mjs': fixedSource });
+    f.orca.post(secondDispatch, 'worker_done', 'done');
+    await pass(autopilot);
+    assert.deepEqual(f.status(taskId), { status: 'done', reworkCount: 1, verdict: 'verified' });
+    assert.equal(existsSync(secondPath), false);
+    assert.ok(git(f.repo, 'branch', '--list', `ak-${taskId}-3`).includes(`ak-${taskId}-3`));
+    const prunedEvents = f.ledger.queryEvents({ taskId }).filter((e) => e.eventType === 'worktree.pruned');
+    assert.equal(prunedEvents.length, 2);
+  });

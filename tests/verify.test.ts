@@ -5,10 +5,12 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
   statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { decideRework, verifyCommit, type VerificationCheckId, type VerifyCommitRequest } from '../src/index.js';
+import { decideRework, isDocsOnlyDiff, verifyCommit, type VerificationCheckId, type VerifyCommitRequest } from '../src/index.js';
 import { VerificationGit } from '../src/verify/git.js';
 import { acceptanceContract } from '../src/api/service.js';
 import { checkProjectBaseline } from '../src/verify/runner.js';
+import { shrinkProjectBaseline } from '../src/verify/project-contract.js';
+import { Ledger } from '../src/ledger/ledger.js';
 
 const baselineSource = "exports.greet = (input) => input.toLowerCase();\n";
 const baselineTest = [
@@ -839,4 +841,225 @@ test('refuses self-review, distinguishes reviewer failures and rejection, and ca
   assert.equal(decideRework('unverified', 1), 'rework');
   assert.equal(decideRework('falsified', 2), 'escalate_needs_decision');
   assert.equal(decideRework('verified', 3), 'accepted');
+});
+
+test('docs-only fast path skips clean_commands for pure docs, rejects mixed code/config, and keeps protectedPaths enforced', async (t) => {
+  assert.equal(isDocsOnlyDiff([]), false);
+  assert.equal(isDocsOnlyDiff(['README.md', 'docs/guide.mdx', 'docs/arch.png', 'notes/changelog.txt']), true);
+  assert.equal(isDocsOnlyDiff(['docs/diagram.svg', 'docs/photo.webp', 'docs/demo.gif']), true);
+  assert.equal(isDocsOnlyDiff(['README.md', 'src/index.ts']), false);
+  assert.equal(isDocsOnlyDiff(['README.md', 'package.json']), false);
+  assert.equal(isDocsOnlyDiff(['docs/config.yml']), false);
+  assert.equal(isDocsOnlyDiff(['requirements.txt']), false);
+  assert.equal(isDocsOnlyDiff(['.github/PULL_REQUEST_TEMPLATE.md']), false);
+  assert.equal(isDocsOnlyDiff(['assets/logo.png']), false);
+
+  const fixture = gitFixture(t);
+  let commandsExecuted = 0;
+  let reviewCalled = 0;
+  const baseContract = {
+    commands: [{
+      file: process.execPath,
+      args: ['-e', 'process.exit(1)'],
+    }],
+    protectedPaths: ['AGENTS.md'],
+  };
+
+  // Pure docs diff: skips clean_commands, runs review in standard mode, sets fastPath='docs_only'.
+  const docsHead = fixture.commit({ 'README.md': '# Hello\n', 'docs/diagram.svg': '<svg/>' });
+  const docsResult = await verifyCommit(fixture.request(docsHead, {
+    contract: baseContract,
+    executeClean: async () => { commandsExecuted += 1; return []; },
+    reviewer: async () => { reviewCalled += 1; return { decision: 'approve', summary: 'Docs look good' }; },
+  }));
+  assert.equal(docsResult.verdict, 'verified');
+  assert.equal(docsResult.evidence.fastPath, 'docs_only');
+  assert.equal(docsResult.evidence.commands.length, 0);
+  assert.equal(commandsExecuted, 0);
+  assert.equal(reviewCalled, 1);
+  const cleanCheck = docsResult.evidence.checks.find((c) => c.id === 'clean_commands');
+  assert.equal(cleanCheck?.status, 'passed');
+  assert.match(cleanCheck?.detail ?? '', /Docs-only fast path/);
+
+  // Pure docs diff + fast profile: skips both clean_commands and cross_model_review.
+  const docsFast = await verifyCommit(fixture.request(docsHead, {
+    contract: baseContract,
+    verifyProfile: 'fast',
+    executeClean: async () => { commandsExecuted += 1; return []; },
+    reviewer: async () => { reviewCalled += 1; return { decision: 'approve' }; },
+  }));
+  assert.equal(docsFast.verdict, 'verified');
+  assert.equal(docsFast.evidence.fastPath, 'docs_only');
+  assert.equal(docsFast.evidence.verifyProfile, 'fast');
+  assert.equal(commandsExecuted, 0);
+  assert.equal(reviewCalled, 1);
+
+  // Mixed diff with 1 .ts or .json file immediately falls back to full verification.
+  for (const extra of [{ 'src/extra.ts': 'export const x = 1;\n' }, { 'config.json': '{}\n' }] as Record<string, string>[]) {
+    const mixedHead = fixture.commit({ 'README.md': '# Mixed\n', ...extra });
+    let ran = false;
+    const mixed = await verifyCommit(fixture.request(mixedHead, {
+      contract: baseContract,
+      executeClean: async () => {
+        ran = true;
+        return [{ file: process.execPath, args: [], cwd: '.', exitCode: 0, timedOut: false, stdoutTail: '', stderrTail: '' }];
+      },
+      reviewer: async () => ({ decision: 'approve' }),
+    }));
+    assert.equal(ran, true);
+    assert.equal(mixed.verdict, 'verified');
+    assert.equal(mixed.evidence.fastPath, undefined);
+  }
+
+  // Protected .md file is still blocked at protected_files before fast path.
+  const protectedBase = fixture.commit({ 'AGENTS.md': 'keep\n' });
+  const protectedEdit = fixture.commit({ 'AGENTS.md': 'tampered\n' });
+  const blocked = await verifyCommit(fixture.request(protectedEdit, {
+    baseCommit: protectedBase,
+    contract: baseContract,
+  }));
+  assertBlocked(blocked, 'protected_files');
+  assert.equal(blocked.evidence.fastPath, undefined);
+});
+
+test('scoped whenPaths, alwaysFullPaths, parallelGroup ordering/isolation, baseline protection, and newTests enforcement', async (t) => {
+  const fixture = gitFixture(t);
+  const baseCommit = fixture.commit({
+    'apps/web/index.js': 'exports.web = 1;\n',
+    'apps/api/index.js': 'exports.api = 1;\n',
+    'apps/agents/index.js': 'exports.agents = 1;\n',
+    'apps/web/base.test.cjs': "const test = require('node:test'); test('web', () => {});\n",
+    'apps/api/base.test.cjs': "const test = require('node:test'); test('api', () => {});\n",
+    'packages/shared/index.js': 'exports.shared = 1;\n',
+    'package.json': '{"name":"mono"}\n',
+  });
+
+  const markerDir = join(dirname(fixture.repo), 'markers');
+  mkdirSync(markerDir);
+  const parallelScript = [
+    "const fs = require('node:fs');",
+    "const path = require('node:path');",
+    "const [dir, name, peer] = process.argv.slice(1);",
+    "fs.writeFileSync(path.join(dir, name + '.started'), String(Date.now()));",
+    "const deadline = Date.now() + 2500;",
+    "const timer = setInterval(() => {",
+    "  if (fs.existsSync(path.join(dir, peer + '.started')) || Date.now() > deadline) {",
+    "    clearInterval(timer);",
+    "    console.log(name + ':' + (fs.existsSync(path.join(dir, peer + '.started')) ? 'parallel' : 'serial'));",
+    "  }",
+    "}, 20);",
+  ].join('\n');
+
+  const scopedContract = {
+    alwaysFullPaths: ['packages/shared'],
+    commands: [
+      { file: process.execPath, args: ['-e', "console.log('install')"] },
+      { file: process.execPath, args: ['-e', parallelScript, markerDir, 'web', 'api'], whenPaths: ['apps/web/'], parallelGroup: 'tests' },
+      { file: process.execPath, args: ['-e', parallelScript, markerDir, 'api', 'web'], whenPaths: ['apps/api/'], parallelGroup: 'tests' },
+      { file: process.execPath, args: ['-e', "console.log('agents')"], whenPaths: ['apps/agents/'], parallelGroup: 'tests' },
+    ],
+  };
+
+  // 1. Subpackage web-only change: runs install + web, skips api + agents.
+  const webHead = fixture.commit({ 'apps/web/index.js': 'exports.web = 2;\n' });
+  const webRes = await verifyCommit(fixture.request(webHead, {
+    baseCommit,
+    contract: scopedContract,
+    verifyProfile: 'fast',
+  }));
+  assert.equal(webRes.verdict, 'verified', JSON.stringify(webRes.evidence));
+  assert.equal(webRes.evidence.commands.length, 4);
+  assert.equal(webRes.evidence.commands[0]?.skipped, undefined);
+  assert.equal(webRes.evidence.commands[1]?.skipped, undefined);
+  assert.equal(webRes.evidence.commands[2]?.skipped, true);
+  assert.match(webRes.evidence.commands[2]?.skipReason ?? '', /apps\/api\//);
+  assert.equal(webRes.evidence.commands[3]?.skipped, true);
+
+  // 2. Shared package / root package.json change forces ALL commands, and parallelGroup runs web & api concurrently in contract order.
+  const sharedHead = fixture.commit({ 'packages/shared/index.js': 'exports.shared = 2;\n' });
+  rmSync(markerDir, { recursive: true, force: true });
+  mkdirSync(markerDir);
+  const fullRes = await verifyCommit(fixture.request(sharedHead, {
+    baseCommit,
+    contract: scopedContract,
+    verifyProfile: 'fast',
+  }));
+  assert.equal(fullRes.verdict, 'verified', JSON.stringify(fullRes.evidence));
+  assert.equal(fullRes.evidence.commands.length, 4);
+  assert.ok(fullRes.evidence.commands.every((cmd) => !cmd.skipped));
+  assert.equal(fullRes.evidence.commands[0]?.stdoutTail, 'install');
+  assert.equal(fullRes.evidence.commands[1]?.stdoutTail, 'web:parallel');
+  assert.equal(fullRes.evidence.commands[2]?.stdoutTail, 'api:parallel');
+  assert.equal(fullRes.evidence.commands[3]?.stdoutTail, 'agents');
+
+  // 3. Skipped commands never shrink known failures baseline!
+  const ledger = new Ledger(join(dirname(fixture.repo), 'shrink.sqlite'));
+  t.after(() => ledger.close());
+  const knownContract = {
+    commands: [
+      {
+        file: 'pnpm', args: ['run', 'test:web', '--reporter={kernel-vitest-reporter}'], whenPaths: ['apps/web/'],
+        knownVitestFailures: [{ file: 'apps/web/a.test.ts', title: 'known web fail' }],
+      },
+      {
+        file: 'pnpm', args: ['run', 'test:api', '--reporter={kernel-vitest-reporter}'], whenPaths: ['apps/api/'],
+        knownVitestFailures: [{ file: 'apps/api/b.test.ts', title: 'known api fail' }],
+      },
+    ],
+  };
+  ledger.db.prepare(`INSERT INTO projects (id,name,repo_path,default_branch,verify_command,contract_json,created_at,updated_at)
+    VALUES ('mono','Mono','/repo','main','test',?,0,0)`).run(JSON.stringify(knownContract));
+  shrinkProjectBaseline(ledger, 'mono', webHead, knownContract, [
+    { testRun: { failures: [], executed: 1, passed: true } }, // web ran & passed -> shrink
+    { skipped: true, testRun: { failures: [], executed: 0, passed: true } }, // api skipped -> MUST NOT shrink
+  ]);
+  const updatedContract = JSON.parse(String(ledger.db.prepare('SELECT contract_json FROM projects WHERE id=?').get('mono')?.contract_json));
+  assert.deepEqual(updatedContract.commands[0].knownVitestFailures, []);
+  assert.deepEqual(updatedContract.commands[1].knownVitestFailures, [{ file: 'apps/api/b.test.ts', title: 'known api fail' }]);
+
+  // 4. New test in apps/web triggers the apps/web command and enforces passing run with isolated node reporters in parallel.
+  const newWebTest = 'apps/web/added.test.cjs';
+  const newApiTest = 'apps/api/added.test.cjs';
+  const bothTestsHead = fixture.commit({
+    [newWebTest]: "const test = require('node:test'); test('web new', () => {});\n",
+    [newApiTest]: "const test = require('node:test'); test('api new', () => {});\n",
+  });
+  const parallelNodeContract = {
+    commands: [
+      { file: process.execPath, args: ['--test', 'apps/web/base.test.cjs', newWebTest], whenPaths: ['apps/web/'], parallelGroup: 'node-tests' },
+      { file: process.execPath, args: ['--test', 'apps/api/base.test.cjs', newApiTest], whenPaths: ['apps/api/'], parallelGroup: 'node-tests' },
+    ],
+  };
+  const bothRes = await verifyCommit(fixture.request(bothTestsHead, {
+    baseCommit,
+    contract: parallelNodeContract,
+    verifyProfile: 'fast',
+  }));
+  assert.equal(bothRes.verdict, 'verified', JSON.stringify(bothRes.evidence));
+  assert.deepEqual(bothRes.evidence.commands[0]?.passedTestFiles, [newWebTest]);
+  assert.deepEqual(bothRes.evidence.commands[1]?.passedTestFiles, [newApiTest]);
+});
+
+test('verifyProfile fast still enforces all deterministic gates and skips only cross_model_review', async (t) => {
+  const fixture = gitFixture(t);
+  let reviewerCalls = 0;
+  const reviewer = async () => { reviewerCalls += 1; return { decision: 'approve' as const }; };
+
+  const goodHead = fixture.commit({ 'src/greet.cjs': legalSource });
+  const fastPassed = await verifyCommit(fixture.request(goodHead, { verifyProfile: 'fast', reviewer }));
+  assert.equal(fastPassed.verdict, 'verified');
+  assert.equal(fastPassed.evidence.verifyProfile, 'fast');
+  assert.equal(reviewerCalls, 0);
+  const reviewCheck = fastPassed.evidence.checks.find((c) => c.id === 'cross_model_review');
+  assert.equal(reviewCheck?.status, 'passed');
+  assert.match(reviewCheck?.detail ?? '', /Fast verify profile/);
+
+  // Deterministic gate failure (failing command) is STILL falsified under fast profile!
+  const failing = await verifyCommit(fixture.request(goodHead, {
+    verifyProfile: 'fast',
+    contract: { commands: [{ file: process.execPath, args: ['-e', 'process.exit(1)'] }] },
+    reviewer,
+  }));
+  assert.equal(failing.verdict, 'falsified');
+  assert.equal(reviewerCalls, 0);
 });

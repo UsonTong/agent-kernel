@@ -404,3 +404,58 @@ test('HTTP and MCP expose and update project targets without leaking mirror path
   assert.equal((await call('update_project_target', { projectId: 'win', execution_environment: 'win-local',
     orca_repo: 'name:host' })).execution_environment, 'win-local');
 });
+
+test('REST and MCP accept scoped contract fields and normalize verifyProfile on enqueue_task', async (t) => {
+  const { port } = await fixture(t);
+  const post = (path: string, body?: unknown) => http(port, path, { headers: auth, method: 'POST', body });
+  const rpc = (method: string, params?: unknown) => post('/mcp', { jsonrpc: '2.0', id: 1, method, params });
+
+  // Scoped contract validation: valid whenPaths/parallelGroup/alwaysFullPaths accepted, invalid rejected.
+  const goodProject = await post('/api/projects', {
+    id: 'mono', name: 'Mono', repoPath: '/repo', verifyCommand: 'pnpm test',
+    contract: {
+      alwaysFullPaths: ['packages', 'scripts/'],
+      commands: [
+        { file: 'pnpm', args: ['run', 'test:web'], whenPaths: ['apps/web/'], parallelGroup: 'tests' },
+        { file: 'pnpm', args: ['run', 'test:api'], whenPaths: ['apps/hono-api/'], parallelGroup: 'tests' },
+      ],
+    },
+  });
+  assert.equal(goodProject.status, 201);
+  assert.deepEqual(goodProject.body.contract.alwaysFullPaths, ['packages', 'scripts/']);
+  assert.deepEqual(goodProject.body.contract.commands[0].whenPaths, ['apps/web/']);
+  assert.equal(goodProject.body.contract.commands[0].parallelGroup, 'tests');
+
+  const badGroup = await post('/api/projects', {
+    id: 'bad-group', name: 'Bad', repoPath: '/repo', verifyCommand: 'test',
+    contract: { commands: [{ file: 'pnpm', args: ['test'], parallelGroup: 'bad group!' }] },
+  });
+  assert.equal(badGroup.status, 400);
+
+  const badWhen = await post('/api/projects', {
+    id: 'bad-when', name: 'Bad', repoPath: '/repo', verifyCommand: 'test',
+    contract: { commands: [{ file: 'pnpm', args: ['test'], whenPaths: ['../escape'] }] },
+  });
+  assert.equal(badWhen.status, 400);
+
+  // MCP tools/list exposes verifyProfile enum on enqueue_task.
+  const tools = (await rpc('tools/list')).body.result.tools as { name: string; inputSchema: { properties: Record<string, unknown> } }[];
+  const enqueueSchema = tools.find((tool) => tool.name === 'enqueue_task')!.inputSchema.properties;
+  assert.deepEqual(enqueueSchema.verifyProfile, { type: 'string', enum: ['standard', 'fast'] });
+
+  // REST + MCP normalize verifyProfile strictly ('fast' stays 'fast', invalid falls back to 'standard').
+  const restFast = await post('/api/tasks', { id: 't-rest-fast', projectId: 'mono', title: 'Fast', verifyProfile: 'fast', spec: { goal: 'quick' } });
+  assert.equal(restFast.status, 201);
+  assert.equal(restFast.body.spec.verifyProfile, 'fast');
+
+  const restInvalid = await post('/api/tasks', { id: 't-rest-bad', projectId: 'mono', title: 'Bad', verifyProfile: 'turbo', spec: {} });
+  assert.equal(restInvalid.status, 201);
+  assert.equal(restInvalid.body.spec.verifyProfile, 'standard');
+
+  const mcpFast = JSON.parse((await rpc('tools/call', {
+    name: 'enqueue_task',
+    arguments: { id: 't-mcp-fast', projectId: 'mono', title: 'MCP Fast', verifyProfile: 'fast', spec: { kind: 'frontend' } },
+  })).body.result.content[0].text);
+  assert.equal(mcpFast.spec.verifyProfile, 'fast');
+  assert.equal(mcpFast.spec.kind, 'frontend');
+});

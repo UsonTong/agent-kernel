@@ -16,6 +16,7 @@ export interface ReconcileOrca {
   inspectWorker(dispatchId: string): Promise<ObservedWorker>;
   stopWorker(dispatchId: string): Promise<boolean>;
   releaseWorker(dispatchId: string): Promise<boolean>;
+  removeWorktree?(selector: string, options: { force: boolean; deleteBranch: boolean }): Promise<unknown>;
 }
 
 function worker(row: OrcaRecord, expected?: string): ObservedWorker | undefined {
@@ -80,5 +81,9 @@ export class OrcaReconcileClient implements ReconcileOrca {
     const reply = await this.adapter.releaseWorker(dispatchId);
     return (reply.dispatchId === undefined || reply.dispatchId === dispatchId)
       && (reply.state === 'released' || reply.state === 'already_released');
+  }
+
+  removeWorktree(selector: string, options: { force: boolean; deleteBranch: boolean }): Promise<unknown> {
+    return this.adapter.removeWorktree(selector, { force: options.force, deleteBranch: false });
   }
 }

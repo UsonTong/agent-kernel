@@ -9,7 +9,7 @@ import { Scheduler, TaskNotDeferrableError } from '../scheduler/scheduler.js';
 import { InvalidStateTransitionError, LeaseExpiredError, StaleFencingTokenError, TaskNotFoundError } from '../state/errors.js';
 import { TaskStateMachine } from '../state/state-machine.js';
 import { TASK_STATUSES } from '../state/status.js';
-import type { AcceptanceContract, TestIdentity } from '../verify/contract.js';
+import type { AcceptanceContract, TestIdentity, VerifyProfile } from '../verify/contract.js';
 import { isPinnedDependencyLink, isRepoPath } from '../verify/git.js';
 import { choiceDecisionKinds, parseDecisionOption, recordUnparsedDecision } from '../state/decision-options.js';
 import { testKey, vitestReporterArg } from '../verify/vitest-baseline.js';
@@ -66,6 +66,16 @@ function knownFailures(input: unknown): TestIdentity[] {
   return failures;
 }
 
+function pathPrefixList(input: unknown, label: string): string[] {
+  if (!Array.isArray(input) || !input.length || input.length > 50) throw new ApiError(400, `Invalid ${label}`);
+  return input.map((item) => {
+    if (typeof item !== 'string' || !item.trim() || item.length > 1000) throw new ApiError(400, `Invalid ${label}`);
+    const normalized = item.replace(/\/+$/, '');
+    if (!isRepoPath(normalized)) throw new ApiError(400, `Invalid ${label}`);
+    return item;
+  });
+}
+
 export function acceptanceContract(input: unknown): AcceptanceContract {
   const data = object(input);
   if (!Array.isArray(data.commands) || !data.commands.length || data.commands.length > 30) throw new ApiError(400, 'Invalid acceptance commands');
@@ -78,7 +88,19 @@ export function acceptanceContract(input: unknown): AcceptanceContract {
     }
     if (typeof cwd !== 'string' || (cwd !== '.' && !isRepoPath(cwd))) throw new ApiError(400, 'Invalid acceptance command cwd');
     if (typeof continueAfterFailure !== 'boolean') throw new ApiError(400, 'Invalid continueAfterFailure');
-    const base = { file, args: args as string[], cwd, timeoutMs: integer(timeoutMs, 'timeoutMs', 1, 2_147_483_647), continueAfterFailure };
+    const whenPaths = command.whenPaths === undefined ? undefined : pathPrefixList(command.whenPaths, 'whenPaths');
+    let parallelGroup: string | undefined;
+    if (command.parallelGroup !== undefined) {
+      if (typeof command.parallelGroup !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(command.parallelGroup)) {
+        throw new ApiError(400, 'Invalid parallelGroup');
+      }
+      parallelGroup = command.parallelGroup;
+    }
+    const base = {
+      file, args: args as string[], cwd, timeoutMs: integer(timeoutMs, 'timeoutMs', 1, 2_147_483_647), continueAfterFailure,
+      ...(whenPaths === undefined ? {} : { whenPaths }),
+      ...(parallelGroup === undefined ? {} : { parallelGroup }),
+    };
     const reporters = args.filter((arg) => arg === vitestReporterArg).length;
     if (command.vitestTmpfs !== undefined && (typeof command.vitestTmpfs !== 'boolean' || !reporters)) {
       throw new ApiError(400, 'Invalid Vitest temporary directory setting');
@@ -130,11 +152,13 @@ export function acceptanceContract(input: unknown): AcceptanceContract {
     !isRepoPath(path) || path === '.gitmodules' || typeof oid !== 'string' || !/^[0-9a-f]{40}$/.test(oid))) {
     throw new ApiError(400, 'Invalid pinned gitlink');
   }
+  const alwaysFullPaths = data.alwaysFullPaths === undefined ? undefined : pathPrefixList(data.alwaysFullPaths, 'alwaysFullPaths');
   return { commands, protectedPaths: protectedPaths as string[], allowNewTestsWithSourceChanges,
     ...(pinnedGitlinks === undefined ? {} : { pinnedGitlinks: pinnedGitlinks as Record<string, string> }),
     ...(links === undefined ? {} : { pinnedDependencyLinks: links as Record<string, string> }),
     ...(externalVerification === undefined ? {} : { externalVerification: externalVerification as string[] }),
-    ...(externalTestDirectories === undefined ? {} : { externalTestDirectories: externalTestDirectories as string[] }) };
+    ...(externalTestDirectories === undefined ? {} : { externalTestDirectories: externalTestDirectories as string[] }),
+    ...(alwaysFullPaths === undefined ? {} : { alwaysFullPaths }) };
 }
 
 function projectRoutes(input: unknown) {
@@ -364,7 +388,19 @@ export class KernelApiService {
     const id = data.id === undefined ? randomUUID() : stringField(data, 'id', 200);
     const projectId = stringField(data, 'projectId', 200);
     const title = stringField(data, 'title', 500);
-    const spec = JSON.stringify(data.spec ?? {});
+    const rawSpec = data.spec !== null && typeof data.spec === 'object' && !Array.isArray(data.spec)
+      ? { ...(data.spec as Record<string, unknown>) }
+      : data.spec === undefined ? {} : data.spec;
+    let normalizedSpec: unknown = rawSpec;
+    if (rawSpec !== null && typeof rawSpec === 'object' && !Array.isArray(rawSpec)) {
+      const specRecord = rawSpec as Record<string, unknown>;
+      if (data.verifyProfile !== undefined || specRecord.verifyProfile !== undefined) {
+        const candidate = data.verifyProfile !== undefined ? data.verifyProfile : specRecord.verifyProfile;
+        const verifyProfile: VerifyProfile = candidate === 'fast' ? 'fast' : 'standard';
+        normalizedSpec = { ...specRecord, verifyProfile };
+      }
+    }
+    const spec = JSON.stringify(normalizedSpec ?? {});
     const priority = integer(data.priority ?? 0, 'priority', -Number.MAX_SAFE_INTEGER);
     const maxRework = integer(data.maxRework ?? 2, 'maxRework', 0);
     const now = Date.now();

@@ -21,6 +21,7 @@ import { canDeliverPendingExternalTests, decideRework } from '../verify/contract
 import { projectContract } from '../verify/project-contract.js';
 import { verifyCommit } from '../verify/runner.js';
 import { passedCommand } from '../verify/vitest-baseline.js';
+import { pruneManagedWorktrees } from '../reconcile/worktree-cleanup.js';
 import { buildReworkMessage, buildWorkerBrief } from './brief.js';
 import { projectModels, readModelSettings } from './model-settings.js';
 import { BranchDeliveryError, deliverVerifiedBranch, importHostBranch, syncProjectBaseline, type ProjectOrigin } from './origin.js';
@@ -72,7 +73,15 @@ export interface AutopilotOptions {
   reviewReader?: string;
   workerStallMs?: number;
   maxAutomaticRetries?: number;
-  cooldownMs?: { quota?: number; rateLimit?: number; circuit?: number };
+  cooldownMs?: {
+    quota?: number;
+    rateLimit?: number;
+    circuit?: number;
+    /** Exponential backoff schedule (ms) for reviewer upstream 5xx / start-blocked failures. Default: [15m, 30m, 60m]. */
+    reviewerUnavailableBackoff?: readonly number[];
+    /** Lookback window (ms) for counting consecutive reviewer unavailable cooldowns. Default: 3 hours. */
+    reviewerBackoffWindowMs?: number;
+  };
   /** The Orca selector the mailbox terminal lives in, persisted so a restart can reuse the mailbox. */
   mailboxWorktree?: string;
   clock?: () => number;
@@ -108,7 +117,18 @@ type RecordedVerdict = { verdict: VerificationResult['verdict']; evidence: Submi
 type ReviewerCandidate = Route & { sameProviderFallback?: boolean };
 const REVIEWER_POOL = ['claude', 'antigravity', 'codex'] as const;
 const REVIEWER_UPSTREAM_UNAVAILABLE_RE = /\b(?:HTTP(?:\/\d(?:\.\d)?)?|status(?: code)?|API Error)\s*[:=]?\s*(50[234]|529)\b|\b(?:api_error|overloaded_error|bad gateway|service unavailable|gateway timeout)\b|\b50[234]\s+(?:bad gateway|service unavailable|gateway timeout)\b/i;
+const REVIEWER_START_BLOCKED_RE = /\bstart[-_]blocked\b|needs a person before it can start/i;
+const DEFAULT_REVIEWER_UNAVAILABLE_BACKOFF_MS = [15 * 60_000, 30 * 60_000, 60 * 60_000] as const;
+const DEFAULT_REVIEWER_BACKOFF_WINDOW_MS = 3 * 60 * 60_000;
 const kinds = ['worker_question', 'worker_escalation', ...choiceDecisionKinds];
+
+function providerAliases(provider: string): string[] {
+  const canonical = providerName(provider);
+  if (canonical === 'claude') return ['claude', 'claude-code'];
+  if (canonical === 'codex') return ['codex', 'codex-app'];
+  if (canonical === 'antigravity') return ['antigravity', 'agy'];
+  return [canonical];
+}
 
 function message(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).slice(0, 2000);
@@ -596,8 +616,26 @@ export class Autopilot {
             model: plan.model ?? null, effort: plan.effort ?? null, routeSource: route.source, fallbackFrom: route.fallbackFrom ?? null,
             executionEnvironment: task.executionEnvironment, kind: spec.kind, branch, worktreePath, baseBranch, baseCommit, attempt, ...(baseline ? { baseline } : {}) } });
       });
+      if (task.executionEnvironment === 'wsl-local') {
+        await this.cleanupWorktrees(task.taskId, plan.task.fencingToken);
+      }
     } catch (error) {
       await this.startFailed(task, plan, execution, error);
+    }
+  }
+
+  private async cleanupWorktrees(taskId: string, onlySupersededBelowToken?: number): Promise<void> {
+    try {
+      await pruneManagedWorktrees(this.ledger, {
+        taskId,
+        ...(onlySupersededBelowToken === undefined ? {} : { onlySupersededBelowToken }),
+        orca: this.orca,
+        clock: this.clock,
+        ...(this.options.tempRoot ? { tempRoot: this.options.tempRoot } : {}),
+        onError: (error) => this.options.onError?.(error),
+      });
+    } catch (error) {
+      this.options.onError?.(error);
     }
   }
 
@@ -698,12 +736,15 @@ export class Autopilot {
     const summary = {
       branch, commit: headCommit, baseCommit, worktreePath: execution.worktreePath, dispatchId,
       provider: execution.provider, reviewer: evidence.review.reviewerProvider, verdict: pendingDecisionId ? 'unverified' : 'verified', merged: false,
+      verifyProfile: evidence.verifyProfile ?? 'standard',
+      ...(evidence.fastPath ? { fastPath: evidence.fastPath } : {}),
       checks: evidence.checks.map(({ id, status }) => ({ id, status })),
       review: evidence.review.summary?.slice(0, 2000) ?? null, reworkCount: task.reworkCount,
       ...(pendingDecisionId ? { deliveryStatus: 'pending_external_verification', pendingExternalTests: evidence.pendingExternalTests!,
         pendingDecisionId } : {}),
     };
     const origin = this.options.projectOrigins?.get(task.projectId);
+    let completed = false;
     try {
       if (origin) {
         await deliverVerifiedBranch(origin, task.repoPath, task.taskId, headCommit, (publish) =>
@@ -714,6 +755,7 @@ export class Autopilot {
           new Error('No original repository is configured for this project'));
         this.state.completeVerifiedTask(task.taskId, executionResult, summary, this.credentials(task));
       }
+      completed = true;
       if (origin) {
         try { flushMemory(this.ledger, task.projectId); } catch (error) { this.options.onError?.(error); }
       }
@@ -726,6 +768,9 @@ export class Autopilot {
       this.credentials(task), { ...executionResult, failureClass: 'delivery_failed' }, { type: 'task.delivery_failed', payload });
     }
     if (execution.dispatchId) await this.client(execution.executionEnvironment).releaseWorker(execution.dispatchId).catch(() => undefined);
+    if (completed && execution.executionEnvironment === 'wsl-local') {
+      await this.cleanupWorktrees(task.taskId);
+    }
   }
 
   private automaticRetries(taskId: string): number {
@@ -980,13 +1025,47 @@ export class Autopilot {
       : { provider: authorCanonical, sameProviderFallback: true }];
   }
 
-  private recordReviewerUnavailableCooldown(provider: string, summary: string | undefined, taskId: string): { category: string; until: number } | undefined {
+  private reviewerUnavailableBackoffMs(provider: string, now: number): { durationMs: number; consecutive: number } {
+    const canonical = providerName(provider);
+    const aliases = providerAliases(provider);
+    const steps = this.options.cooldownMs?.reviewerUnavailableBackoff?.length
+      ? this.options.cooldownMs.reviewerUnavailableBackoff
+      : DEFAULT_REVIEWER_UNAVAILABLE_BACKOFF_MS;
+    const windowMs = this.options.cooldownMs?.reviewerBackoffWindowMs ?? DEFAULT_REVIEWER_BACKOFF_WINDOW_MS;
+    const windowStart = Math.max(0, now - windowMs);
+    const placeholders = aliases.map(() => '?').join(',');
+    const providerResetSeq = Number(this.ledger.db.prepare(`SELECT COALESCE(MAX(seq), 0) AS seq FROM events
+      WHERE entity_type = 'provider' AND entity_id = ? AND ts <= ?
+        AND event_type IN ('routing.cooldown_cleared', 'verify.reviewer_succeeded')`)
+      .get(canonical, now)?.seq ?? 0);
+    const reviewResetSeq = Number(this.ledger.db.prepare(`SELECT COALESCE(MAX(seq), 0) AS seq FROM events
+      WHERE event_type = 'task.verdict_recorded' AND ts <= ?
+        AND json_extract(payload_json, '$.evidence.review.status') IN ('approved', 'rejected')
+        AND lower(json_extract(payload_json, '$.evidence.review.reviewerProvider')) IN (${placeholders})`)
+      .get(now, ...aliases)?.seq ?? 0);
+    const execResetSeq = Number(this.ledger.db.prepare(`SELECT COALESCE(MAX(e.seq), 0) AS seq FROM events e
+      WHERE e.event_type = 'execution.recorded' AND e.ts <= ?
+        AND json_extract(e.payload_json, '$.status') = 'completed'
+        AND EXISTS (SELECT 1 FROM executions ex WHERE ex.id = e.entity_id AND lower(ex.provider) IN (${placeholders}))`)
+      .get(now, ...aliases)?.seq ?? 0);
+    const cutoffSeq = Math.max(providerResetSeq, reviewResetSeq, execResetSeq);
+    const prior = Number(this.ledger.db.prepare(`SELECT COUNT(*) AS total FROM events
+      WHERE entity_type = 'provider' AND entity_id = ? AND event_type = 'routing.cooldown_set'
+        AND ts >= ? AND ts <= ? AND seq > ?
+        AND json_extract(payload_json, '$.reason') IN ('provider_unavailable', 'start_blocked')`)
+      .get(canonical, windowStart, now, cutoffSeq)?.total ?? 0);
+    const durationMs = steps[Math.min(prior, steps.length - 1)]!;
+    return { durationMs, consecutive: prior + 1 };
+  }
+
+  private recordReviewerUnavailableCooldown(provider: string, summary: string | undefined, taskId: string): { category: string; until: number; consecutive?: number } | undefined {
     if (!summary) return undefined;
     const now = this.clock();
     const classification = classifyFailure({ provider, message: summary, nowMs: now });
     const cooldown = { quota: 3_600_000, rateLimit: 300_000, circuit: 3_600_000, ...this.options.cooldownMs };
     let category: string | undefined;
     let until: number | undefined;
+    let backoff: { durationMs: number; consecutive: number } | undefined;
     if (classification.category === 'quota_exhausted') {
       const parsedReset = classification.resetAt ? Date.parse(classification.resetAt) : NaN;
       category = 'quota_exhausted';
@@ -999,19 +1078,27 @@ export class Autopilot {
       until = now + cooldown.circuit;
     } else if (REVIEWER_UPSTREAM_UNAVAILABLE_RE.test(summary)) {
       category = 'provider_unavailable';
-      until = now + cooldown.rateLimit;
+      backoff = this.reviewerUnavailableBackoffMs(provider, now);
+      until = now + backoff.durationMs;
+    } else if (REVIEWER_START_BLOCKED_RE.test(summary)) {
+      category = 'start_blocked';
+      backoff = this.reviewerUnavailableBackoffMs(provider, now);
+      until = now + backoff.durationMs;
     }
     if (!category || until === undefined) return undefined;
     const canonical = providerName(provider);
     writeTransaction(this.ledger.db, () => {
-      recordProviderCooldown(this.ledger, canonical, until, now, { reason: category, role: 'reviewer' });
+      recordProviderCooldown(this.ledger, canonical, until, now, {
+        reason: category, role: 'reviewer',
+        ...(backoff ? { consecutiveFailures: backoff.consecutive, backoffMs: backoff.durationMs } : {}),
+      });
       if (category === 'auth_invalid') {
         this.ledger.appendEvent({ ts: now, entityType: 'provider', entityId: canonical, taskId,
           eventType: 'circuit.tripped', payload: { category: 'auth_invalid', action: 'trip_circuit', provider, role: 'reviewer',
             detail: summary.slice(0, 2000) } });
       }
     });
-    return { category, until };
+    return { category, until, ...(backoff ? { consecutive: backoff.consecutive } : {}) };
   }
 
   /** Tries reviewer candidates in order; one stuck at an interactive prompt is stopped, cooled down and skipped. */
@@ -1037,9 +1124,14 @@ export class Autopilot {
               this.ledger.appendEvent({ ts: this.clock(), entityType: 'task', entityId: task.taskId, taskId: task.taskId,
                 fencingToken: task.fencingToken, eventType: 'verify.reviewer_unavailable',
                 payload: { reviewer: candidate, environment, headCommit, sameProviderFallback,
-                  ...(cooldown ? { category: cooldown.category, cooldownUntil: cooldown.until } : {}) } });
+                  ...(cooldown ? { category: cooldown.category, cooldownUntil: cooldown.until,
+                    ...(cooldown.consecutive === undefined ? {} : { consecutiveFailures: cooldown.consecutive }) } : {}) } });
               continue;
             }
+          } else {
+            this.ledger.appendEvent({ ts: this.clock(), entityType: 'provider', entityId: providerName(candidate), taskId: task.taskId,
+              fencingToken: task.fencingToken, eventType: 'verify.reviewer_succeeded',
+              payload: { decision: result.decision, headCommit, environment, sameProviderFallback } });
           }
           used.provider = candidate;
           return result;
@@ -1051,11 +1143,19 @@ export class Autopilot {
             await orca.releaseWorker(error.dispatchId).catch(() => undefined);
           }
           const now = this.clock();
+          const isStartBlocked = error.blockedReason === 'start-blocked';
+          const backoff = isStartBlocked ? this.reviewerUnavailableBackoffMs(candidate, now) : undefined;
+          const cooldownUntil = backoff ? now + backoff.durationMs : now + (this.options.cooldownMs?.circuit ?? 3_600_000);
           writeTransaction(this.ledger.db, () => {
-            recordProviderCooldown(this.ledger, candidate, now + (this.options.cooldownMs?.circuit ?? 3_600_000), now, { reason: 'auth_invalid' });
+            recordProviderCooldown(this.ledger, candidate, cooldownUntil, now, {
+              reason: isStartBlocked ? 'start_blocked' : 'auth_invalid',
+              role: 'reviewer',
+              ...(backoff ? { consecutiveFailures: backoff.consecutive, backoffMs: backoff.durationMs } : {}),
+            });
             this.ledger.appendEvent({ ts: now, entityType: 'provider', entityId: providerName(candidate), taskId: task.taskId,
-              eventType: 'circuit.tripped', payload: { category: 'auth_invalid', action: 'trip_circuit', provider: candidate, role: 'reviewer',
-                detail: `Reviewer start blocked (${error.blockedReason})`, screen: error.screen?.slice(-1500) ?? null } });
+              eventType: 'circuit.tripped', payload: { category: isStartBlocked ? 'start_blocked' : 'auth_invalid', action: 'trip_circuit', provider: candidate, role: 'reviewer',
+                detail: `Reviewer start blocked (${error.blockedReason})`, screen: error.screen?.slice(-1500) ?? null,
+                ...(backoff ? { consecutiveFailures: backoff.consecutive, backoffMs: backoff.durationMs } : {}) } });
           });
         }
       }
@@ -1084,6 +1184,7 @@ export class Autopilot {
     }
     const contract: AcceptanceContract = projectContract(this.ledger, task.projectId) ?? { commands: [] };
     const spec = parseTaskSpec(JSON.parse(task.specJson) as JsonValue, task.title);
+    const verifyProfile = spec.verifyProfile;
     const worktreePath = execution.worktreePath;
     const baseCommit = execution.baseCommit;
     const host = this.options.targets?.get(execution.executionEnvironment)?.host;
@@ -1092,11 +1193,13 @@ export class Autopilot {
     const readHead = () => host && origin ? importHostBranch(task.repoPath, origin, branch, this.options.tempRoot) : withKernelGit(this.options.tempRoot, (git) => git.commitOid(worktreePath, `refs/heads/${branch}`));
     const headCommit = branch ? await readHead().catch(() => null) : null;
     this.ledger.appendEvent({ ts: this.clock(), entityType: 'task', entityId: taskId, taskId, fencingToken: task.fencingToken,
-      eventType: 'task.verification_started', payload: { branch, headCommit, baseCommit, dispatchId: execution.dispatchId } });
+      eventType: 'task.verification_started', payload: { branch, headCommit, baseCommit, dispatchId: execution.dispatchId, verifyProfile } });
     let candidates: ReviewerCandidate[] = [];
     let reviewerError: string | undefined;
-    try { candidates = this.reviewerCandidates(task, execution.provider); }
-    catch (error) { reviewerError = message(error); }
+    if (verifyProfile !== 'fast') {
+      try { candidates = this.reviewerCandidates(task, execution.provider); }
+      catch (error) { reviewerError = message(error); }
+    }
     const used = { provider: candidates[0]?.provider ?? '' };
     const reviewerProvider = used.provider;
     const allowSameProviderReview = candidates.some((candidate) => candidate.sameProviderFallback);
@@ -1105,16 +1208,17 @@ export class Autopilot {
       result = { verdict: 'unverified', evidence: { baseCommit: execution.baseCommit, headCommit: summary.expectedCommit,
         protectedFingerprints: {}, commands: [], checks: [{ id: 'new_commit', status: 'unverified',
           detail: `The recorded commit ${summary.expectedCommit} is no longer the branch tip (${headCommit ?? 'unreadable'})` }],
-        review: { status: 'not_run', authorProvider: execution.provider, reviewerProvider } } };
+        review: { status: 'not_run', authorProvider: execution.provider, reviewerProvider }, verifyProfile } };
     } else if (!headCommit) {
       result = { verdict: 'unverified', evidence: { baseCommit, headCommit: '', protectedFingerprints: {}, commands: [],
         checks: [{ id: 'new_commit', status: 'unverified', detail: `The task branch ${branch || '(unknown)'} could not be read` }],
-        review: { status: 'not_run', authorProvider: execution.provider, reviewerProvider } } };
+        review: { status: 'not_run', authorProvider: execution.provider, reviewerProvider }, verifyProfile } };
     } else {
       const context = { taskId, fencingToken: task.fencingToken, title: task.title, spec, branch,
         ...(host?.reviewExchange ? { windows: host.reviewExchange } : this.options.reviewReader ? { reader: this.options.reviewReader } : {}),
         worktreeSelector: summary.worktreeSelector ?? `path:${worktreePath}`, timeoutMs: this.options.reviewTimeoutMs ?? 20 * 60_000 };
-      const reviewer = candidates.length ? this.reviewerChain(task, candidates, context, headCommit, used, execution.executionEnvironment) : undefined;
+      const reviewer = verifyProfile === 'fast' || !candidates.length
+        ? undefined : this.reviewerChain(task, candidates, context, headCommit, used, execution.executionEnvironment);
       result = await verifyCommit({ repoPath: host ? task.repoPath : worktreePath, baseCommit, headCommit, contract,
         ...(host ? { executeClean: async (commit, commands, tests) => {
           try { return await host.accept(worktreePath, commit, commands, tests); }
@@ -1124,7 +1228,7 @@ export class Autopilot {
               exitCode: null, error: message(error), stdoutTail: '', stderrTail: '' }];
           }
         } } : {}),
-        authorProvider: execution.provider, reviewerProvider,
+        authorProvider: execution.provider, reviewerProvider, verifyProfile,
         ...(allowSameProviderReview ? { allowSameProviderReview: true } : {}),
         ...(reviewer ? { reviewer } : {}),
         ...(this.options.tempRoot ? { tempRoot: this.options.tempRoot } : {}) });

@@ -3,6 +3,9 @@
 
 import type { Verdict } from '../state/state-machine.js';
 
+export const VERIFY_PROFILES = ['standard', 'fast'] as const;
+export type VerifyProfile = (typeof VERIFY_PROFILES)[number];
+
 export interface VerificationCommand {
   vitestTmpfs?: boolean;
   file: string;
@@ -14,6 +17,10 @@ export interface VerificationCommand {
   /** Repository-relative Gradle/JUnit report directory and roots for conventional fully qualified test classes. */
   junitTestReport?: { directory: string; sourceDirectories: readonly string[] };
   continueAfterFailure?: boolean;
+  /** Optional repository-relative path prefixes; when set, runs only if diff or new tests touch a matching path (unless forced full). */
+  whenPaths?: readonly string[];
+  /** Adjacent commands sharing the same parallelGroup run with bounded concurrency while preserving contract order. */
+  parallelGroup?: string;
 }
 
 export type TestIdentity = { file: string; title: string };
@@ -30,6 +37,8 @@ export interface AcceptanceContract {
   externalVerification?: readonly string[];
   /** Test sources covered only by the project manager's external acceptance run. */
   externalTestDirectories?: readonly string[];
+  /** Optional path prefixes that force all scoped commands to run when modified. */
+  alwaysFullPaths?: readonly string[];
 }
 
 export const verificationCheckIds = [
@@ -56,6 +65,8 @@ export type CommandEvidence = {
   testRun?: { failures: TestIdentity[]; executed: number; passed: boolean; reason?: string };
   passedTestFiles?: string[];
   incompleteTestFiles?: string[];
+  skipped?: boolean;
+  skipReason?: string;
 };
 
 export type ReviewEvidence = {
@@ -74,6 +85,8 @@ export type VerificationEvidence = {
   review: ReviewEvidence;
   externalVerification?: string[];
   pendingExternalTests?: string[];
+  fastPath?: 'docs_only';
+  verifyProfile?: VerifyProfile;
   cleanupError?: string;
 };
 
@@ -83,7 +96,8 @@ export interface VerificationResult {
 }
 
 export function canDeliverPendingExternalTests(evidence: VerificationEvidence): boolean {
-  return evidence.review.status === 'approved' && (evidence.pendingExternalTests?.length ?? 0) > 0
+  return (evidence.review.status === 'approved' || evidence.verifyProfile === 'fast')
+    && (evidence.pendingExternalTests?.length ?? 0) > 0
     && verificationCheckIds.every((id) => evidence.checks.find((check) => check.id === id)?.status === 'passed');
 }
 
@@ -111,6 +125,8 @@ export interface VerifyCommitRequest {
   reviewerProvider: string;
   /** Opt-in emergency fallback when no distinct cross-model reviewer is available. Defaults to false. */
   allowSameProviderReview?: boolean;
+  /** Verification rigor profile: 'standard' runs second-model review; 'fast' runs all deterministic gates and skips second-model review. */
+  verifyProfile?: VerifyProfile;
   reviewer?: CrossModelReviewer;
   executeClean?: (head: string, commands: readonly VerificationCommand[], addedTests: readonly string[]) => Promise<CommandEvidence[]>;
   tempRoot?: string;

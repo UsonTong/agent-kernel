@@ -9,10 +9,11 @@ export function projectContract(ledger: Ledger, projectId: string): AcceptanceCo
 
 /** The caller holds the transaction that accepts the verified branch head. */
 export function shrinkProjectBaseline(
-  ledger: Ledger, projectId: string, commit: string, contract: AcceptanceContract, evidence: readonly Pick<CommandEvidence, 'testRun'>[],
+  ledger: Ledger, projectId: string, commit: string, contract: AcceptanceContract, evidence: readonly Pick<CommandEvidence, 'testRun' | 'skipped'>[],
 ): void {
   const removed: { command: number; file: string; title: string }[] = [];
   const commands = contract.commands.map((command, index) => {
+    if (evidence[index]?.skipped) return command;
     const run = evidence[index]?.testRun;
     const known = command.knownVitestFailures ?? command.nodeTestBaseline?.failures;
     if (!known || !run?.passed) return command;

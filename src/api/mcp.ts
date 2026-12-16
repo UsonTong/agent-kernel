@@ -32,6 +32,7 @@ function tools(service: KernelApiService) {
     list_tasks: tool('List tasks by project and status', { projectId: str, status: str }, [], (a) => service.listTasks(a)),
     enqueue_task: tool('Enqueue a task in a registered project', {
       id: str, projectId: str, title: str, spec: obj, priority: num, maxRework: num,
+      verifyProfile: { type: 'string', enum: ['standard', 'fast'] },
     }, ['projectId', 'title'], (a) => service.enqueueTask(a)),
     defer_task: tool('Defer a queued task to the tail', { taskId: str }, ['taskId'], (a) => service.taskAction(stringField(a, 'taskId'), 'defer')),
     pause_task: tool('Pause a task', { taskId: str, ownerId: str, fencingToken: num }, ['taskId'],

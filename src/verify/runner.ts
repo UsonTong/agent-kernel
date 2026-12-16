@@ -8,11 +8,11 @@ import { isAbsolute, join, resolve } from 'node:path';
 import type { Verdict } from '../state/state-machine.js';
 import type {
   AcceptanceContract, CommandEvidence, VerificationCheck, VerificationCheckId, VerificationCommand,
-  VerificationEvidence, VerificationResult, VerifyCommitRequest,
+  VerificationEvidence, VerificationResult, VerifyCommitRequest, VerifyProfile,
 } from './contract.js';
 import { verificationCheckIds as checks } from './contract.js';
-import { isInside, VerificationGit, type TreeEntry } from './git.js';
-import { checkProtectedFiles, sensitivePaths } from './protected-tests.js';
+import { isInside, isRepoPath, VerificationGit, type TreeEntry } from './git.js';
+import { checkProtectedFiles, isTestPath, sensitivePaths } from './protected-tests.js';
 import { checkSourceTestRefs } from './tamper.js';
 import { passedCommand, prepareVitestReporter, readVitestBaseline, vitestReporterArg } from './vitest-baseline.js';
 import { prepareNodeReporter } from './node-baseline.js';
@@ -175,9 +175,86 @@ async function copyPrismaEntry(source: string, destination: string): Promise<voi
   }
 }
 
+const DOCS_TEXT_EXT_RE = /\.(?:md|mdx|txt)$/i;
+const DOCS_ASSET_EXT_RE = /\.(?:md|mdx|txt|png|jpe?g|svg|webp|gif)$/i;
+const DISALLOWED_TXT_BASENAME_RE = /^(?:cmakelists|requirements(?:-[^/]+)?|constraints(?:-[^/]+)?)\.txt$/i;
+const BUILTIN_FULL_PREFIXES = ['scripts', 'packages', 'shared', 'libs', 'common', 'config', '.github'] as const;
+
+export function isDocsOnlyDiff(paths: readonly string[]): boolean {
+  if (!paths.length) return false;
+  return paths.every((path) => {
+    if (!isRepoPath(path)) return false;
+    const parts = path.split('/');
+    if (parts.some((part) => part.startsWith('.'))) return false;
+    if (sensitivePaths([path]).length > 0 || isTestPath(path)) return false;
+    const basename = parts[parts.length - 1]!;
+    if (DISALLOWED_TXT_BASENAME_RE.test(basename)) return false;
+    if (parts[0] === 'docs' && parts.length >= 2) return DOCS_ASSET_EXT_RE.test(basename);
+    return DOCS_TEXT_EXT_RE.test(basename);
+  });
+}
+
+function normalizePrefix(prefix: string): string {
+  return prefix.replaceAll('\\', '/').replace(/\/+$/, '');
+}
+
+function matchesPathPrefix(path: string, prefix: string): boolean {
+  const normalized = normalizePrefix(prefix);
+  return Boolean(normalized) && (path === normalized || path.startsWith(`${normalized}/`));
+}
+
+export function shouldForceFullVerification(changedPaths: readonly string[], alwaysFullPaths?: readonly string[]): boolean {
+  if (!changedPaths.length) return true;
+  return changedPaths.some((path) =>
+    (!path.includes('/') && !isDocsOnlyDiff([path]))
+    || BUILTIN_FULL_PREFIXES.some((prefix) => matchesPathPrefix(path, prefix))
+    || Boolean(alwaysFullPaths?.some((prefix) => matchesPathPrefix(path, prefix))));
+}
+
+export function shouldRunCommand(
+  command: Pick<VerificationCommand, 'whenPaths'>,
+  changedPaths: readonly string[],
+  newTests: ReadonlySet<string>,
+  alwaysFullPaths?: readonly string[],
+): boolean {
+  if (!command.whenPaths?.length) return true;
+  if (shouldForceFullVerification(changedPaths, alwaysFullPaths)) return true;
+  if (changedPaths.some((path) => command.whenPaths!.some((prefix) => matchesPathPrefix(path, prefix)))) return true;
+  for (const testPath of newTests) {
+    if (command.whenPaths.some((prefix) => matchesPathPrefix(testPath, prefix))) return true;
+  }
+  return false;
+}
+
+function skippedCommandEvidence(command: VerificationCommand): CommandEvidence {
+  return {
+    file: command.file,
+    args: [...(command.args ?? [])],
+    cwd: command.cwd ?? '.',
+    exitCode: 0,
+    timedOut: false,
+    stdoutTail: '',
+    stderrTail: '',
+    skipped: true,
+    skipReason: `Scoped skip: no changed paths matched whenPaths (${(command.whenPaths ?? []).join(', ')})`,
+  };
+}
+
+function parallelMax(): number {
+  const raw = process.env.KERNEL_VERIFY_PARALLEL_MAX?.trim();
+  if (raw && /^\d+$/.test(raw)) return Math.min(8, Math.max(1, Number(raw)));
+  return 2;
+}
+
+export interface CleanCommandScope {
+  changedPaths: readonly string[];
+  alwaysFullPaths?: readonly string[];
+}
+
 export async function runCleanCommands(
   git: VerificationGit, entries: ReadonlyMap<string, TreeEntry>, commands: readonly VerificationCommand[],
   directory: string, hooks: string, results: CommandEvidence[], newTests: ReadonlySet<string> = new Set(),
+  scope?: CleanCommandScope,
 ): Promise<void> {
   const tree = join(directory, 'tree');
   // A unique home avoids matching common source terms in repository privacy checks.
@@ -192,10 +269,52 @@ export async function runCleanCommands(
     await mkdir(tree);
     await git.exportTree(entries, tree);
     const env = commandEnv(scratch, hooks);
-    for (const command of commands) {
-      const result = await runCommand(command, tree, env, results.length, newTests, entries);
+    const activeFlags = commands.map((command) =>
+      scope ? shouldRunCommand(command, scope.changedPaths, newTests, scope.alwaysFullPaths) : true);
+    const maxConcurrency = parallelMax();
+    for (let index = 0; index < commands.length; ) {
+      const command = commands[index]!;
+      const group = command.parallelGroup;
+      if (group) {
+        let end = index;
+        while (end + 1 < commands.length && commands[end + 1]!.parallelGroup === group) end += 1;
+        const batchResults = new Array<CommandEvidence>(end - index + 1);
+        const queue: number[] = [];
+        for (let k = index; k <= end; k += 1) {
+          if (activeFlags[k]) queue.push(k);
+          else batchResults[k - index] = skippedCommandEvidence(commands[k]!);
+        }
+        let cursor = 0;
+        const workers = Math.min(maxConcurrency, queue.length);
+        await Promise.all(Array.from({ length: workers }, async () => {
+          while (cursor < queue.length) {
+            const k = queue[cursor]!;
+            cursor += 1;
+            const cmdTmp = join(scratch, `tmp-${k}`);
+            await mkdir(cmdTmp, { mode: 0o700 });
+            const childEnv = { ...env, TMPDIR: cmdTmp, TEMP: cmdTmp, TMP: cmdTmp };
+            batchResults[k - index] = await runCommand(commands[k]!, tree, childEnv, k, newTests, entries);
+          }
+        }));
+        let shouldBreak = false;
+        for (let offset = 0; offset < batchResults.length; offset += 1) {
+          const res = batchResults[offset]!;
+          results.push(res);
+          if (!passedCommand(res) && !commands[index + offset]!.continueAfterFailure) shouldBreak = true;
+        }
+        if (shouldBreak) break;
+        index = end + 1;
+        continue;
+      }
+      if (!activeFlags[index]) {
+        results.push(skippedCommandEvidence(command));
+        index += 1;
+        continue;
+      }
+      const result = await runCommand(command, tree, env, index, newTests, entries);
       results.push(result);
       if (!passedCommand(result) && !command.continueAfterFailure) break;
+      index += 1;
     }
   } finally {
     if (cache) await rm(scratch, { recursive: true, force: true, maxRetries: 3 });
@@ -243,11 +362,13 @@ function providerIdentity(provider: string): string {
 }
 
 export async function verifyCommit(request: VerifyCommitRequest): Promise<VerificationResult> {
+  const verifyProfile: VerifyProfile = request.verifyProfile === 'fast' ? 'fast' : 'standard';
   const evidence: VerificationEvidence = {
     baseCommit: request.baseCommit, headCommit: request.headCommit,
     checks: checks.map((id) => ({ id, status: 'not_run', detail: 'Awaiting earlier checks' })),
     commands: [], protectedFingerprints: {},
     review: { status: 'not_run', authorProvider: request.authorProvider, reviewerProvider: request.reviewerProvider },
+    verifyProfile,
   };
   let current: VerificationCheckId = 'new_commit';
   let directory: string | undefined;
@@ -294,27 +415,66 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     setCheck('passed', 'Production changes introduced no detected test-specific branches or references');
 
     current = 'clean_commands';
-    if (!contract.commands.length) return finish('unverified', 'No trusted acceptance commands were configured');
-    if (request.executeClean) {
-      evidence.commands = await request.executeClean(head, contract.commands, protectedFiles.addedTests);
-      if (evidence.commands.length !== contract.commands.length && evidence.commands.every(passedCommand)) {
-        return finish('unverified', 'Incomplete acceptance evidence from target');
-      }
+    let pending: string[] = [];
+    const docsOnly = isDocsOnlyDiff(changed)
+      && protectedFiles.addedTests.length === 0
+      && changed.every((path) => {
+        const entry = headTree.get(path);
+        return !entry || (entry.type === 'blob' && entry.mode !== '120000' && entry.mode !== '100755');
+      });
+    if (docsOnly) {
+      evidence.fastPath = 'docs_only';
+      setCheck('passed', 'Docs-only fast path: skipped build/test commands');
     } else {
-      await runCleanCommands(git, headTree, contract.commands, directory, hooks, evidence.commands, new Set(protectedFiles.addedTests));
+      if (!contract.commands.length) return finish('unverified', 'No trusted acceptance commands were configured');
+      const newTests = new Set(protectedFiles.addedTests);
+      const scope: CleanCommandScope = {
+        changedPaths: changed,
+        ...(contract.alwaysFullPaths ? { alwaysFullPaths: contract.alwaysFullPaths } : {}),
+      };
+      if (request.executeClean) {
+        const activeFlags = contract.commands.map((command) =>
+          shouldRunCommand(command, scope.changedPaths, newTests, scope.alwaysFullPaths));
+        const activeCommands = contract.commands.filter((_, i) => activeFlags[i]);
+        const executed = activeCommands.length
+          ? await request.executeClean(head, activeCommands, protectedFiles.addedTests)
+          : [];
+        if (executed.length !== activeCommands.length && executed.every(passedCommand)) {
+          return finish('unverified', 'Incomplete acceptance evidence from target');
+        }
+        let execCursor = 0;
+        for (let i = 0; i < contract.commands.length; i += 1) {
+          if (!activeFlags[i]) {
+            evidence.commands.push(skippedCommandEvidence(contract.commands[i]!));
+          } else if (execCursor < executed.length) {
+            evidence.commands.push(executed[execCursor++]!);
+          }
+        }
+      } else {
+        await runCleanCommands(git, headTree, contract.commands, directory, hooks, evidence.commands, newTests, scope);
+      }
+      const failure = evidence.commands.find((command) => !passedCommand(command));
+      if (failure?.timedOut) return finish('unverified', 'Acceptance command timed out');
+      if (failure?.exitCode === null) return finish('unverified', `Acceptance command could not complete (${failure.error ?? 'process error'})`);
+      if (failure) return finish('falsified', failure.testRun?.reason ?? `Acceptance command exited ${failure.exitCode}`);
+      const missingTests = missingTestFiles(protectedFiles.addedTests, evidence.commands);
+      pending = missingTests.filter((file) => contract.externalTestDirectories?.some((dir) => file.startsWith(`${dir}/`)));
+      const missingLocal = missingTests.filter((file) => !pending.includes(file));
+      if (missingLocal.length) return finish('unverified', 'New test files lack a passing run in the acceptance reports', missingLocal);
+      if (pending.length) evidence.pendingExternalTests = pending;
+      setCheck('passed', 'All acceptance commands passed in the clean commit export');
     }
-    const failure = evidence.commands.find((command) => !passedCommand(command));
-    if (failure?.timedOut) return finish('unverified', 'Acceptance command timed out');
-    if (failure?.exitCode === null) return finish('unverified', `Acceptance command could not complete (${failure.error ?? 'process error'})`);
-    if (failure) return finish('falsified', failure.testRun?.reason ?? `Acceptance command exited ${failure.exitCode}`);
-    const missingTests = missingTestFiles(protectedFiles.addedTests, evidence.commands);
-    const pending = missingTests.filter((file) => contract.externalTestDirectories?.some((directory) => file.startsWith(`${directory}/`)));
-    const missingLocal = missingTests.filter((file) => !pending.includes(file));
-    if (missingLocal.length) return finish('unverified', 'New test files lack a passing run in the acceptance reports', missingLocal);
-    if (pending.length) evidence.pendingExternalTests = pending;
-    setCheck('passed', 'All acceptance commands passed in the clean commit export');
 
     current = 'cross_model_review';
+    if (verifyProfile === 'fast') {
+      const fastDetail = 'Fast verify profile: skipped second-model review after all deterministic gates passed';
+      evidence.review.summary = fastDetail;
+      if (pending.length) {
+        setCheck('passed', fastDetail);
+        return { verdict: 'unverified', evidence };
+      }
+      return finish('verified', fastDetail);
+    }
     const author = providerIdentity(request.authorProvider);
     const reviewer = providerIdentity(request.reviewerProvider);
     if (!author || !reviewer || (author === reviewer && !request.allowSameProviderReview)) {

@@ -1,4 +1,5 @@
 import type { JsonValue } from '../ledger/events.js';
+import type { VerifyProfile } from '../verify/contract.js';
 
 export const TASK_KINDS = ['backend', 'frontend', 'test', 'research'] as const;
 export type TaskKind = (typeof TASK_KINDS)[number];
@@ -12,6 +13,7 @@ export interface TaskSpec {
   provider?: string;
   model?: string;
   effort?: string;
+  verifyProfile: VerifyProfile;
   /** False for specs the autopilot must never dispatch, such as read-only pilot probes. */
   dispatchable: boolean;
 }
@@ -56,6 +58,7 @@ export function parseTaskSpec(spec: JsonValue, title: string): TaskSpec {
     ...(provider ? { provider } : {}),
     ...(model ? { model } : {}),
     ...(effort ? { effort } : {}),
+    verifyProfile: data.verifyProfile === 'fast' ? 'fast' : 'standard',
     dispatchable: data.kind !== 'read_only_probe',
   };
 }

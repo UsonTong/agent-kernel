@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Ledger, Reconciler, runWithWatchdog, StaleFencingTokenError, TaskStateMachine, WorktreeWriterLock,
+import { isSafeManagedWorktreePath, Ledger, Reconciler, runWithWatchdog, StaleFencingTokenError, TaskStateMachine, WorktreeWriterLock,
   type ObservedWorker, type ReconcileOrca } from '../src/index.js';
 
 function fixture(t: TestContext) {
@@ -239,3 +239,95 @@ test('execution snapshots survive project moves and route reconciliation to the 
   assert.deepEqual({ ...f.ledger.db.prepare('SELECT execution_environment,dispatch_id FROM executions').get() },
     { execution_environment: 'win-local', dispatch_id: 'ctx_next' });
 });
+
+test('isSafeManagedWorktreePath strictly enforces wsl-local ak-<uuid>-<att> safety boundaries', () => {
+  const uuid = 'c2b4a3ff-4207-4a0d-a334-62ece82a3019';
+  const repos = new Set(['/opt/kernel-pilots/aigc-canvas-studio']);
+  assert.equal(isSafeManagedWorktreePath(`/home/agent/orca/workspaces/aigc-canvas-studio/ak-${uuid}-15`, '/opt/kernel-pilots/aigc-canvas-studio', repos), true);
+  assert.equal(isSafeManagedWorktreePath(`/opt/kernel-pilots/aigc-canvas-studio/ak-${uuid}-15`, '/opt/kernel-pilots/aigc-canvas-studio', repos), false);
+  assert.equal(isSafeManagedWorktreePath(`/srv/kernel/cache/ak-${uuid}-15`, '/opt/kernel-pilots/aigc-canvas-studio', repos), false);
+  assert.equal(isSafeManagedWorktreePath(`/tmp/systemd-private-123/ak-${uuid}-15`, '/opt/kernel-pilots/aigc-canvas-studio', repos), false);
+  assert.equal(isSafeManagedWorktreePath(`/dev/shm/ak-${uuid}-15`, '/opt/kernel-pilots/aigc-canvas-studio', repos), false);
+  assert.equal(isSafeManagedWorktreePath(`/home/agent/orca/workspaces/aigc-canvas-studio/e2e-codex-123`, '/opt/kernel-pilots/aigc-canvas-studio', repos), false);
+  assert.equal(isSafeManagedWorktreePath(`/home/agent/orca/workspaces/aigc-canvas-studio/ak-short-1`, '/opt/kernel-pilots/aigc-canvas-studio', repos), false);
+  assert.equal(isSafeManagedWorktreePath(`C:\\Users\\demo\\ak-${uuid}-1`, '/opt/kernel-pilots/aigc-canvas-studio', repos), false);
+  assert.equal(isSafeManagedWorktreePath(`/home/agent/orca/workspaces/repo/../ak-${uuid}-1`, '/opt/kernel-pilots/aigc-canvas-studio', repos), false);
+});
+
+test('reconciler prunes only done and superseded wsl-local ak-<uuid>-<att> worktrees and never touches active, paused, non-ak, or git branches',
+  { skip: process.platform === 'win32' }, async (t) => {
+    const f = fixture(t);
+    const wsRoot = join(f.scratch, 'workspaces', 'project');
+    mkdirSync(wsRoot, { recursive: true });
+    const makeWt = (name: string) => {
+      const wtPath = join(wsRoot, name);
+      f.git('worktree', 'add', '--quiet', '-b', name, wtPath, 'main');
+      return wtPath;
+    };
+
+    const doneId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+    const activeId = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+    const pausedId = 'cccccccc-cccc-cccc-cccc-cccccccccccc';
+    const doneWt = makeWt(`ak-${doneId}-1`);
+    const oldAttemptWt = makeWt(`ak-${activeId}-1`);
+    const currentAttemptWt = makeWt(`ak-${activeId}-3`);
+    const pausedWt = makeWt(`ak-${pausedId}-1`);
+    const foreignWt = makeWt('manual-branch-worktree');
+
+    // Done task -> eligible for cleanup.
+    f.task(doneId);
+    let lease = f.state.claimTask(doneId, 'owner', 60_000, 1);
+    f.state.transitionTask(doneId, 'running', { ownerId: 'owner', fencingToken: lease.fencingToken, nowMs: 2 });
+    f.state.recordExecution(doneId, { id: 'e-done', provider: 'codex', status: 'completed', startedAt: 2, finishedAt: 3, worktreePath: doneWt },
+      { ownerId: 'owner', fencingToken: lease.fencingToken, nowMs: 3 });
+    f.state.transitionTask(doneId, 'verifying', { ownerId: 'owner', fencingToken: lease.fencingToken, nowMs: 4 });
+    f.state.recordVerdict(doneId, 'verified', { headCommit: f.base }, { ownerId: 'owner', fencingToken: lease.fencingToken, nowMs: 4 });
+    f.state.completeVerifiedTask(doneId, { id: 'e-done', provider: 'codex', status: 'completed', startedAt: 2, finishedAt: 5, worktreePath: doneWt },
+      { branch: `ak-${doneId}-1` }, { ownerId: 'owner', fencingToken: lease.fencingToken, nowMs: 5 });
+
+    // Active task with old superseded attempt (token 1) + current running attempt (token 3).
+    f.task(activeId);
+    lease = f.state.claimTask(activeId, 'owner', 60_000, 10);
+    f.state.transitionTask(activeId, 'running', { ownerId: 'owner', fencingToken: lease.fencingToken, nowMs: 11 });
+    f.state.recordExecution(activeId, { id: 'e-old', provider: 'codex', status: 'failed', startedAt: 11, finishedAt: 12, worktreePath: oldAttemptWt },
+      { ownerId: 'owner', fencingToken: lease.fencingToken, nowMs: 12 });
+    f.state.releaseForRetry(activeId, { reason: 'retry', countRework: false }, { ownerId: 'owner', fencingToken: lease.fencingToken, nowMs: 13 });
+    lease = f.state.claimTask(activeId, 'owner', 60_000, 14);
+    f.state.transitionTask(activeId, 'running', { ownerId: 'owner', fencingToken: lease.fencingToken, nowMs: 15 });
+    f.state.recordExecution(activeId, { id: 'e-cur', provider: 'codex', status: 'running', startedAt: 15, worktreePath: currentAttemptWt },
+      { ownerId: 'owner', fencingToken: lease.fencingToken, nowMs: 15 });
+
+    // Paused task -> latest worktree MUST NOT be pruned.
+    f.task(pausedId);
+    lease = f.state.claimTask(pausedId, 'owner', 60_000, 20);
+    f.state.recordExecution(pausedId, { id: 'e-paused', provider: 'codex', status: 'failed', startedAt: 20, finishedAt: 21, worktreePath: pausedWt },
+      { ownerId: 'owner', fencingToken: lease.fencingToken, nowMs: 21 });
+    f.state.transitionTask(pausedId, 'paused', { ownerId: 'owner', fencingToken: lease.fencingToken, nowMs: 22 });
+
+    // Non-ak worktree -> MUST NOT be pruned even if attached to a done task.
+    f.task('non-ak-done');
+    lease = f.state.claimTask('non-ak-done', 'owner', 60_000, 30);
+    f.state.transitionTask('non-ak-done', 'running', { ownerId: 'owner', fencingToken: lease.fencingToken, nowMs: 31 });
+    f.state.transitionTask('non-ak-done', 'verifying', { ownerId: 'owner', fencingToken: lease.fencingToken, nowMs: 32 });
+    f.state.recordVerdict('non-ak-done', 'verified', { headCommit: f.base }, { ownerId: 'owner', fencingToken: lease.fencingToken, nowMs: 32 });
+    f.state.completeVerifiedTask('non-ak-done', { id: 'e-foreign', provider: 'codex', status: 'completed', startedAt: 31, finishedAt: 33, worktreePath: foreignWt },
+      { branch: 'manual-branch-worktree' }, { ownerId: 'owner', fencingToken: lease.fencingToken, nowMs: 33 });
+
+    const orca = new FixtureOrca();
+    const reconciler = new Reconciler(f.ledger, orca, { clock: () => 50, tempRoot: f.scratch });
+    const report = await reconciler.reconcile('periodic');
+
+    assert.deepEqual(report.prunedWorktrees.sort(), [doneWt, oldAttemptWt].sort());
+    assert.equal(existsSync(doneWt), false);
+    assert.equal(existsSync(oldAttemptWt), false);
+    assert.equal(existsSync(currentAttemptWt), true);
+    assert.equal(existsSync(pausedWt), true);
+    assert.equal(existsSync(foreignWt), true);
+
+    // Git branches are 100% preserved!
+    for (const branch of [`ak-${doneId}-1`, `ak-${activeId}-1`, `ak-${activeId}-3`, `ak-${pausedId}-1`, 'manual-branch-worktree']) {
+      assert.ok(f.git('branch', '--list', branch).includes(branch), `branch ${branch} must be preserved`);
+    }
+    const events = f.ledger.queryEvents().filter((e) => e.eventType === 'worktree.pruned');
+    assert.equal(events.length, 2);
+  });

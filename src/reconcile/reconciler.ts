@@ -9,6 +9,7 @@ import { TaskStateMachine } from '../state/state-machine.js';
 import type { TaskStatus } from '../state/status.js';
 import { followDispatch } from '../orca/observation.js';
 import type { ObservedWorker, ReconcileOrca } from './orca.js';
+import { pruneManagedWorktrees } from './worktree-cleanup.js';
 
 export type ReconcileReason = 'periodic' | 'wake_from_sleep' | 'startup';
 
@@ -35,6 +36,7 @@ export interface ReconcileReport {
   recoveredMerges: string[];
   settledExecutions: string[];
   cleanedWorkers: string[];
+  prunedWorktrees: string[];
   errors: { subject: string; message: string }[];
 }
 
@@ -105,7 +107,7 @@ export class Reconciler {
 
   private async run(reason: ReconcileReason, now: number): Promise<ReconcileReport> {
     const report: ReconcileReport = { reason, reclaimed: this.state.reclaimExpiredLeases(now).map(({ id }) => id),
-      recoveredMerges: [], settledExecutions: [], cleanedWorkers: [], errors: [] };
+      recoveredMerges: [], settledExecutions: [], cleanedWorkers: [], prunedWorktrees: [], errors: [] };
     const reportError = (subject: string, error: unknown): void => {
       const message = error instanceof Error ? error.message : String(error);
       report.errors.push({ subject, message: message.slice(0, 1200) });
@@ -188,9 +190,21 @@ export class Reconciler {
         }
       } catch (error) { reportError(dispatchId, error); }
     }
+    try {
+      const pruned = await pruneManagedWorktrees(this.ledger, {
+        orca: this.orca,
+        clock: this.clock,
+        ...(this.options.tempRoot ? { tempRoot: this.options.tempRoot } : {}),
+        onError: (error) => reportError('worktree_prune', error),
+      });
+      report.prunedWorktrees.push(...pruned.map((item) => item.worktreePath));
+    } catch (error) {
+      reportError('worktree_prune', error);
+    }
     this.ledger.appendEvent({ ts: this.clock(), entityType: 'kernel', entityId: 'reconciler', eventType: 'reconcile.cycle_completed',
       payload: { reason, reclaimed: report.reclaimed.length, recoveredMerges: report.recoveredMerges.length,
-        settledExecutions: report.settledExecutions.length, cleanedWorkers: report.cleanedWorkers.length, errors: report.errors.length } });
+        settledExecutions: report.settledExecutions.length, cleanedWorkers: report.cleanedWorkers.length,
+        prunedWorktrees: report.prunedWorktrees.length, errors: report.errors.length } });
     return report;
   }
 
