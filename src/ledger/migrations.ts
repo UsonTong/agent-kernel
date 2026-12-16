@@ -140,6 +140,24 @@ const migrations = [
       ALTER TABLE projects ADD COLUMN pilot_since TEXT;
     `,
   },
+  {
+    version: 3,
+    sql: `
+      CREATE TABLE IF NOT EXISTS signals (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(id),
+        kind TEXT NOT NULL CHECK (kind IN ('follow_up', 'steer', 'cancel', 'pause', 'resume', 'reprioritize')),
+        payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'applied', 'failed')),
+        created_at INTEGER NOT NULL,
+        delivered_at INTEGER,
+        result_json TEXT CHECK (result_json IS NULL OR json_valid(result_json))
+      ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS signals_task ON signals(task_id, created_at, id);
+      CREATE INDEX IF NOT EXISTS signals_pending ON signals(task_id, status, created_at) WHERE status = 'pending';
+    `,
+  },
 ] as const;
 
 export function migrate(database: DatabaseSync): void {

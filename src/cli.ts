@@ -11,8 +11,10 @@ import { readProjectOrigins, syncProjectBaseline } from './autopilot/origin.js';
 import { kernelEndpoint, loadKernelClientConfig, runMcpStdio } from './api/mcp-stdio.js';
 import { createKernelApiServer } from './api/server.js';
 import { acceptanceContract, object, stringField } from './api/service.js';
+import { ProcessRegistry } from './control/process-registry.js';
 import type { JsonValue } from './ledger/events.js';
 import { Ledger } from './ledger/ledger.js';
+import { PolicyStore } from './policy/policy.js';
 import { WindowsRunner, type WindowsConfig } from './orca/windows.js';
 import { ExecFileOrcaCommandRunner } from './orca/runner.js';
 import { OrcaAdapter } from './orca/adapter.js';
@@ -54,6 +56,8 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   const projectOrigins = readProjectOrigins(env.KERNEL_PROJECT_ORIGINS);
   const targets = hostTargets(env);
   const ledger = new ObservableLedger(dbPath, env.KERNEL_PROJECT_DOCS_DIR);
+  const policyStore = new PolicyStore(env.KERNEL_POLICY_PATH);
+  const processRegistry = new ProcessRegistry();
   const scheduler = new Scheduler(ledger);
   const orcaOptions = { executable: env.KERNEL_ORCA_BIN ?? (process.platform === 'win32' ? 'orca' : 'orca-ide'),
     environment: 'wsl-local' };
@@ -74,14 +78,21 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
         workerStallMs: config.workerStallMs, reviewTimeoutMs: config.reviewTimeoutMs, reviewerProviders: config.reviewerProviders,
         reviewerExclude: config.reviewerExclude, allowSameProviderReviewFallback: config.allowSameProviderReviewFallback,
         maxPerProvider: config.maxPerProvider,
+        policyStore,
+        processRegistry,
         router: { defaultRoutes: config.defaultRoutes, fallbackProviders: config.fallbackProviders }, mailboxWorktree, onError,
       });
     } else onError(new Error('Autopilot disabled: none of KERNEL_AUTOPILOT_PROJECTS is registered'));
   }
   const autopilotProjects = autopilot ? [...config.projectIds] : [];
   const api = createKernelApiServer({ ledger, scheduler, token, port, host: env.KERNEL_HOST ?? '127.0.0.1', onError, autopilotProjects,
+    policyStore, processRegistry,
     hooks: { taskEnqueued: () => autopilot?.trigger(), decisionAnswered: () => autopilot?.trigger(),
-      concurrencyUpdated: () => autopilot?.trigger() },
+      concurrencyUpdated: () => autopilot?.trigger(),
+      deliverSteer: async (request) => autopilot
+        ? autopilot.deliverSteer(request)
+        : { delivered: false, detail: 'Autopilot is not running' },
+      cancelDispatch: async (request) => { await autopilot?.cancelDispatch(request.dispatchId, request.executionEnvironment); } },
     ...(env.KERNEL_ALLOWED_HOSTS ? { allowedHosts: env.KERNEL_ALLOWED_HOSTS.split(',').map((value) => value.trim()) } : {}),
     ...(env.KERNEL_ALLOWED_ORIGINS ? { allowedOrigins: env.KERNEL_ALLOWED_ORIGINS.split(',').map((value) => value.trim()) } : {}) });
   let closed: Promise<void> | undefined;

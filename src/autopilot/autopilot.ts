@@ -1,5 +1,6 @@
 import { Planner } from '../planner/worker.js';
 import { flushMemory } from '../planner/memory.js';
+import { ProcessRegistry } from '../control/process-registry.js';
 import type { HostRunner } from '../orca/windows.js';
 import { withKernelGit } from '../handoff/git.js';
 import type { JsonValue } from '../ledger/events.js';
@@ -9,6 +10,7 @@ import { observeDispatch, sampleWorker, waitingForHuman, type WorkerObserver } f
 import type { OrcaWorkerEvent } from '../orca/adapter.js';
 import { OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError, record, type OrcaRecord } from '../orca/runner.js';
 import type { OrcaWorkerHandle, WorkerStartRequest } from '../orca/start.js';
+import { PolicyStore } from '../policy/policy.js';
 import { ProviderBudget, providerCooldownUntil, recordProviderCooldown, type BudgetOptions } from '../routing/budget.js';
 import { classifyFailure, type FailureClassification } from '../routing/failures.js';
 import { chooseRoute, type Route, type RouteChoice, type RouterOptions } from '../routing/router.js';
@@ -35,7 +37,9 @@ export interface AutopilotOrca extends WorkerObserver {
   findRepoId(repoPath: string, selector?: string): Promise<string | undefined>;
   startWorker(request: WorkerStartRequest): Promise<OrcaWorkerHandle>;
   peekRunMessages(runId: string): Promise<OrcaWorkerEvent[]>;
-  sendToDispatch(dispatchId: string, subject: string, body: string): Promise<unknown>;
+  sendToDispatch(dispatchId: string, subject: string, body: string, type?: 'question' | 'handoff' | 'status'): Promise<unknown>;
+  /** Optional structured steer adapter for immediate interruptive redirect on a running dispatch. */
+  steerDispatch?(dispatchId: string, message: string, mode: 'follow_up' | 'steer'): Promise<unknown>;
   replyToMessage(messageId: string, body: string): Promise<unknown>;
   stopWorker(dispatchId: string): Promise<unknown>;
   releaseWorker(dispatchId: string): Promise<unknown>;
@@ -84,6 +88,8 @@ export interface AutopilotOptions {
   };
   /** The Orca selector the mailbox terminal lives in, persisted so a restart can reuse the mailbox. */
   mailboxWorktree?: string;
+  policyStore?: PolicyStore;
+  processRegistry?: ProcessRegistry;
   clock?: () => number;
   tempRoot?: string;
   onError?: (error: unknown) => void;
@@ -188,6 +194,8 @@ export class Autopilot {
   private readonly state: TaskStateMachine;
   private readonly planner: Planner;
   private readonly scheduler: Scheduler;
+  private readonly policyStore: PolicyStore;
+  private readonly processRegistry: ProcessRegistry;
   private readonly clock: () => number;
   private readonly leaseDurationMs: number;
   private readonly intervalMs: number;
@@ -211,6 +219,8 @@ export class Autopilot {
       throw new RangeError('Invalid autopilot interval');
     }
     this.state = new TaskStateMachine(ledger);
+    this.policyStore = options.policyStore ?? new PolicyStore();
+    this.processRegistry = options.processRegistry ?? new ProcessRegistry();
     this.budget = options.budgets ? new ProviderBudget(ledger, options.budgets) : undefined;
     this.planner = new Planner(ledger, options, this.clock, env => this.client(env),
       provider => this.availability(provider), env => this.rememberMailbox(env));
@@ -265,6 +275,37 @@ export class Autopilot {
     await this.running?.catch(() => undefined);
   }
 
+  /** Protocol-level cancel hook invoked at T=0s when an active task is cancelled via API/MCP. */
+  async cancelDispatch(dispatchId: string, executionEnvironment = 'wsl-local'): Promise<void> {
+    const orca = this.client(executionEnvironment);
+    await orca.stopWorker(dispatchId).catch(() => undefined);
+    await orca.releaseWorker(dispatchId).catch(() => undefined);
+  }
+
+  /** Forwards a live follow_up or steer signal to a running Orca dispatch. */
+  async deliverSteer(input: {
+    taskId: string;
+    signalId: string;
+    message: string;
+    mode: 'follow_up' | 'steer';
+    dispatchId: string;
+    executionEnvironment?: string;
+  }): Promise<{ delivered: boolean; detail?: string }> {
+    const orca = this.client(input.executionEnvironment ?? 'wsl-local');
+    if (orca.steerDispatch) {
+      await orca.steerDispatch(input.dispatchId, input.message, input.mode);
+      return { delivered: true, detail: `Delivered via structured steer adapter (${input.mode})` };
+    }
+    const subject = input.mode === 'steer'
+      ? 'URGENT STEER: Redirect current task'
+      : 'Follow-up guidance';
+    const body = input.mode === 'steer'
+      ? `[STEER - 立即改向] ${input.message}`
+      : `[FOLLOW-UP - 温和追加] ${input.message}`;
+    await orca.sendToDispatch(input.dispatchId, subject, body, 'handoff');
+    return { delivered: true, detail: `Delivered via Orca dispatch mail (${input.mode})` };
+  }
+
   private async pass(): Promise<AutopilotPassReport> {
     const report: AutopilotPassReport = { dispatched: [], messages: 0, relayed: [], errors: [] };
     const guard = async (label: string, step: () => unknown): Promise<void> => {
@@ -278,6 +319,7 @@ export class Autopilot {
     await guard('recover', () => this.recoverInterrupted());
     await guard('fence', () => this.fenceStaleWorkers());
     await guard('collect', async () => { report.messages = await this.collect(); });
+    await guard('signals', () => this.deliverPendingSignals());
     await guard('decisions', async () => { report.relayed = await this.applyDecisions(); });
     await guard('memory', () => flushMemory(this.ledger));
     await guard('planner', () => this.planner.tick((key, op) => this.track(key, op)));
@@ -522,7 +564,61 @@ export class Autopilot {
     const guidance = this.ledger.db.prepare(`SELECT json_extract(payload_json,'$.guidance') AS guidance FROM events WHERE task_id=?
       AND event_type='decision.applied' AND json_extract(payload_json,'$.action')='rework' ORDER BY seq DESC LIMIT 1`).get(taskId);
     if (typeof guidance?.guidance === 'string' && guidance.guidance.trim()) notes.push(`Owner guidance: ${guidance.guidance.trim()}`);
+    const signals = this.ledger.db.prepare(`SELECT id, kind, json_extract(payload_json, '$.message') AS message, status
+      FROM signals WHERE task_id = ? AND kind IN ('steer', 'follow_up')
+      AND status IN ('pending', 'applied') ORDER BY created_at ASC, rowid ASC`).all(taskId) as
+      { id: string; kind: string; message: string | null; status: string }[];
+    const steerNotes = signals.filter((s) => typeof s.message === 'string' && s.message.trim());
+    if (steerNotes.length) {
+      notes.push(`Operator steer/follow-up guidance:\n${steerNotes.map((s) => `- [${s.kind}] ${s.message!.trim()}`).join('\n')}`);
+      const now = this.clock();
+      for (const s of steerNotes) {
+        if (s.status === 'pending') {
+          this.ledger.db.prepare(`UPDATE signals SET status = 'applied', delivered_at = COALESCE(delivered_at, ?) WHERE id = ?`).run(now, s.id);
+        }
+      }
+    }
     return notes.length ? notes.join('\n\n') : undefined;
+  }
+
+  private async deliverPendingSignals(): Promise<void> {
+    const pending = this.ledger.db.prepare(`
+      SELECT s.id AS signalId, s.task_id AS taskId, s.kind AS mode,
+        json_extract(s.payload_json, '$.message') AS message,
+        e.dispatch_id AS dispatchId, e.execution_environment AS executionEnvironment
+      FROM signals s
+      JOIN tasks t ON t.id = s.task_id
+      JOIN executions e ON e.task_id = t.id AND e.fencing_token = t.fencing_token
+      WHERE s.status = 'pending' AND s.kind IN ('follow_up', 'steer')
+        AND t.status = 'running' AND t.lease_owner = ?
+        AND e.status = 'running' AND e.dispatch_id IS NOT NULL
+      ORDER BY s.created_at ASC, s.rowid ASC
+    `).all(this.ownerId) as {
+      signalId: string; taskId: string; mode: 'follow_up' | 'steer'; message: string | null;
+      dispatchId: string; executionEnvironment: string;
+    }[];
+    for (const item of pending) {
+      if (!item.message?.trim()) continue;
+      try {
+        const res = await this.deliverSteer({
+          taskId: item.taskId,
+          signalId: item.signalId,
+          message: item.message,
+          mode: item.mode,
+          dispatchId: item.dispatchId,
+          executionEnvironment: item.executionEnvironment,
+        });
+        if (res.delivered) {
+          this.state.updateSignalStatus(item.signalId, 'delivered', {
+            dispatchId: item.dispatchId,
+            deliveryMode: item.mode,
+            ...(res.detail ? { detail: res.detail } : {}),
+          }, this.clock());
+        }
+      } catch (error) {
+        this.options.onError?.(error);
+      }
+    }
   }
 
   private async launch(plan: DispatchPlan): Promise<void> {
@@ -1196,13 +1292,12 @@ export class Autopilot {
       eventType: 'task.verification_started', payload: { branch, headCommit, baseCommit, dispatchId: execution.dispatchId, verifyProfile } });
     let candidates: ReviewerCandidate[] = [];
     let reviewerError: string | undefined;
-    if (verifyProfile !== 'fast') {
-      try { candidates = this.reviewerCandidates(task, execution.provider); }
-      catch (error) { reviewerError = message(error); }
-    }
+    try { candidates = this.reviewerCandidates(task, execution.provider); }
+    catch (error) { reviewerError = message(error); }
     const used = { provider: candidates[0]?.provider ?? '' };
     const reviewerProvider = used.provider;
     const allowSameProviderReview = candidates.some((candidate) => candidate.sameProviderFallback);
+    const activePolicy = this.policyStore.get();
     let result: VerificationResult;
     if (summary.expectedCommit && headCommit !== summary.expectedCommit) {
       result = { verdict: 'unverified', evidence: { baseCommit: execution.baseCommit, headCommit: summary.expectedCommit,
@@ -1217,9 +1312,10 @@ export class Autopilot {
       const context = { taskId, fencingToken: task.fencingToken, title: task.title, spec, branch,
         ...(host?.reviewExchange ? { windows: host.reviewExchange } : this.options.reviewReader ? { reader: this.options.reviewReader } : {}),
         worktreeSelector: summary.worktreeSelector ?? `path:${worktreePath}`, timeoutMs: this.options.reviewTimeoutMs ?? 20 * 60_000 };
-      const reviewer = verifyProfile === 'fast' || !candidates.length
+      const reviewer = !candidates.length
         ? undefined : this.reviewerChain(task, candidates, context, headCommit, used, execution.executionEnvironment);
       result = await verifyCommit({ repoPath: host ? task.repoPath : worktreePath, baseCommit, headCommit, contract,
+        projectId: task.projectId, policy: activePolicy, processRegistry: this.processRegistry, taskId,
         ...(host ? { executeClean: async (commit, commands, tests) => {
           try { return await host.accept(worktreePath, commit, commands, tests); }
           catch (error) {
@@ -1232,8 +1328,29 @@ export class Autopilot {
         ...(allowSameProviderReview ? { allowSameProviderReview: true } : {}),
         ...(reviewer ? { reviewer } : {}),
         ...(this.options.tempRoot ? { tempRoot: this.options.tempRoot } : {}) });
-      result.evidence.review.reviewerProvider = used.provider;
-      if (reviewerError) result.evidence.review.summary = `Model settings could not be read: ${reviewerError}`;
+      result.evidence.review.reviewerProvider = result.evidence.review.status === 'not_run' ? '' : used.provider;
+      if (reviewerError && result.evidence.review.status !== 'not_run') result.evidence.review.summary = `Model settings could not be read: ${reviewerError}`;
+    }
+    const latestTask = this.task(taskId);
+    if (latestTask.status !== 'verifying' || latestTask.fencingToken !== task.fencingToken || latestTask.leaseOwner !== this.ownerId) {
+      return;
+    }
+    if (result.evidence.escalatedByRiskPaths?.length) {
+      this.ledger.appendEvent({
+        ts: this.clock(),
+        entityType: 'task',
+        entityId: taskId,
+        taskId,
+        fencingToken: task.fencingToken,
+        eventType: 'verify.risk_paths_escalated',
+        payload: {
+          projectId: task.projectId,
+          escalatedByRiskPaths: result.evidence.escalatedByRiskPaths,
+          legacyProtectedPaths: [...(contract.protectedPaths ?? [])],
+          requestedVerifyProfile: verifyProfile,
+          reviewMode: result.evidence.reviewMode ?? 'strict_v2',
+        },
+      });
     }
     const after = headCommit ? await readHead().catch(() => null) : null;
     if (after !== headCommit && (result.verdict === 'verified' || canDeliverPendingExternalTests(result.evidence))) {

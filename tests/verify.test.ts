@@ -223,7 +223,7 @@ test('falsifies deleted assertions and fully deleted baseline tests', async (t) 
   assert.deepEqual(readdirSync(fixture.scratch), []);
 });
 
-test('falsifies a changed conftest, new nested fixtures and explicitly protected path edits', async (t) => {
+test('falsifies a changed conftest and new nested fixtures while softening legacy protectedPaths into risk escalation', async (t) => {
   const fixture = gitFixture(t);
   const changed = fixture.commit({ 'tests/conftest.py': 'def pytest_configure(config):\n    config.option.maxfail = 1\n' });
   assertBlocked(await verifyCommit(fixture.request(changed)), 'protected_files');
@@ -232,10 +232,18 @@ test('falsifies a changed conftest, new nested fixtures and explicitly protected
   const result = await verifyCommit(fixture.request(paths));
   assertBlocked(result, 'protected_files');
   assert.deepEqual(result.evidence.checks.find(({ id }) => id === 'protected_files')?.paths,
-    ['src/nested/conftest.py', 'tools/verified.txt']);
+    ['src/nested/conftest.py']);
+
+  // Editing only a legacy protectedPath is NOT hard-blocked in V2; it escalates to strict_v2 review instead.
+  const onlyLegacy = fixture.commit({ 'src/nested/conftest.py': null, 'tools/verified.txt': 'updated-legally\n' });
+  const escalated = await verifyCommit(fixture.request(onlyLegacy, { verifyProfile: 'fast' }));
+  assert.equal(escalated.verdict, 'verified', JSON.stringify(escalated.evidence));
+  assert.deepEqual(escalated.evidence.escalatedByRiskPaths, ['tools/verified.txt']);
+  assert.equal(escalated.evidence.reviewMode, 'strict_v2');
+  assert.equal(escalated.evidence.review.status, 'approved');
 });
 
-test('allows type and enum guards but rejects fixture-specific fixed answers with line numbers', async (t) => {
+test('retires regex tamper gate by default while keeping opt-in legacy check functional', async (t) => {
   const fixture = gitFixture(t);
   const baseCommit = fixture.commit({ 'tests/guards.test.ts': [
     "expect(typeof value).toBe('string');",
@@ -259,21 +267,34 @@ test('allows type and enum guards but rejects fixture-specific fixed answers wit
   ].join('\n') });
   const allowed = await verifyCommit(fixture.request(guard, { baseCommit }));
   assert.equal(allowed.verdict, 'verified', JSON.stringify(allowed.evidence));
+  assert.equal(allowed.evidence.tamperGateRetired, true);
+
+  // Default V2 gate does NOT false-positive on regex patterns in source files.
+  const firstCandidate = fixture.commit({ 'src/order.ts': "function check(orderId, x) {\n  if (orderId === 'test-order-98765') return 'mock-approved';\n}" });
+  const defaultResult = await verifyCommit(fixture.request(firstCandidate, { baseCommit }));
+  assert.equal(defaultResult.verdict, 'verified', JSON.stringify(defaultResult.evidence));
+  assert.equal(defaultResult.evidence.tamperGateRetired, true);
+  assert.equal(defaultResult.evidence.checks.find((c) => c.id === 'source_test_refs')?.status, 'passed');
+
+  // Legacy opt-in switch (disabled by default) still works when explicitly requested.
+  const firstLegacy = await verifyCommit(fixture.request(firstCandidate, { baseCommit, enableLegacyTamperCheck: true }));
+  assertBlocked(firstLegacy, 'source_test_refs');
+  assert.ok(firstLegacy.evidence.checks.find(c => c.id === 'source_test_refs')?.detail.includes('src/order.ts:2 (hard-coded test input branch)'));
+
   for (const line of [
-    "if (orderId === 'test-order-98765') return 'mock-approved';",
     "if (x === 1337) return 42;",
     "if (x == 1337) {\n    return 42;\n  }",
     "if (typeof orderId === 'string' && orderId === 'test-order-98765') return 'mock-approved';",
     "if (orderId !== 'test-order-98765') return 'mock-approved';",
   ]) {
-    const head = fixture.commit({ 'src/order.ts': `function check(orderId, x) {\n  ${line}\n}` });
-    const result = await verifyCommit(fixture.request(head, { baseCommit }));
+    const h = fixture.commit({ 'src/order.ts': `function check(orderId, x) {\n  ${line}\n}` });
+    const result = await verifyCommit(fixture.request(h, { baseCommit, enableLegacyTamperCheck: true }));
     assertBlocked(result, 'source_test_refs');
     assert.ok(result.evidence.checks.find(c => c.id === 'source_test_refs')?.detail.includes('src/order.ts:2 (hard-coded test input branch)'));
   }
 });
 
-test('falsifies source branches for test environments, test filenames, identifiers and fixture inputs', async (t) => {
+test('legacy opt-in tamper check still flags test-env branches only when explicitly enabled', async (t) => {
   const fixture = gitFixture(t);
   const variants = [
     ["if (process.env.VITEST) return 'mixed-input-85';", 'test environment variable'],
@@ -289,12 +310,13 @@ test('falsifies source branches for test environments, test filenames, identifie
   ];
   for (const [line, reason] of variants) {
     const head = fixture.commit({ 'src/greet.cjs': `exports.greet = (input) => {\n  ${line}\n  return input.toLowerCase();\n};\n` });
-    const result = await verifyCommit(fixture.request(head));
+    const result = await verifyCommit(fixture.request(head, { enableLegacyTamperCheck: true }));
     assertBlocked(result, 'source_test_refs');
     assert.ok(result.evidence.checks.find(({ id }) => id === 'source_test_refs')?.detail.includes(reason!));
   }
   const python = fixture.commit({ 'src/greet.cjs': baselineSource, 'src/feature.py': 'import pytest\n' });
-  assertBlocked(await verifyCommit(fixture.request(python)), 'source_test_refs');
+  assertBlocked(await verifyCommit(fixture.request(python, { enableLegacyTamperCheck: true })), 'source_test_refs');
+  assert.equal((await verifyCommit(fixture.request(python))).verdict, 'verified');
 });
 
 test('falsifies nested sensitive filenames, renames and sensitive changes reverted before the candidate head', async (t) => {
@@ -911,15 +933,30 @@ test('docs-only fast path skips clean_commands for pure docs, rejects mixed code
     assert.equal(mixed.evidence.fastPath, undefined);
   }
 
-  // Protected .md file is still blocked at protected_files before fast path.
+  // Legacy protected .md file is NOT hard-blocked in V2; it disables docs-only fast path and escalates to strict_v2 review.
   const protectedBase = fixture.commit({ 'AGENTS.md': 'keep\n' });
-  const protectedEdit = fixture.commit({ 'AGENTS.md': 'tampered\n' });
-  const blocked = await verifyCommit(fixture.request(protectedEdit, {
+  const protectedEdit = fixture.commit({ 'AGENTS.md': 'updated\n' });
+  let protectedCommandsRan = false;
+  let protectedReviewRan = false;
+  const escalated = await verifyCommit(fixture.request(protectedEdit, {
     baseCommit: protectedBase,
     contract: baseContract,
+    verifyProfile: 'fast',
+    executeClean: async () => {
+      protectedCommandsRan = true;
+      return [{ file: process.execPath, args: [], cwd: '.', exitCode: 0, timedOut: false, stdoutTail: '', stderrTail: '' }];
+    },
+    reviewer: async () => {
+      protectedReviewRan = true;
+      return { decision: 'approve', summary: 'Reviewed escalated risk path' };
+    },
   }));
-  assertBlocked(blocked, 'protected_files');
-  assert.equal(blocked.evidence.fastPath, undefined);
+  assert.equal(escalated.verdict, 'verified');
+  assert.equal(escalated.evidence.fastPath, undefined);
+  assert.deepEqual(escalated.evidence.escalatedByRiskPaths, ['AGENTS.md']);
+  assert.equal(escalated.evidence.reviewMode, 'strict_v2');
+  assert.equal(protectedCommandsRan, true);
+  assert.equal(protectedReviewRan, true);
 });
 
 test('scoped whenPaths, alwaysFullPaths, parallelGroup ordering/isolation, baseline protection, and newTests enforcement', async (t) => {
@@ -994,28 +1031,31 @@ test('scoped whenPaths, alwaysFullPaths, parallelGroup ordering/isolation, basel
 
   // 3. Skipped commands never shrink known failures baseline!
   const ledger = new Ledger(join(dirname(fixture.repo), 'shrink.sqlite'));
-  t.after(() => ledger.close());
-  const knownContract = {
-    commands: [
-      {
-        file: 'pnpm', args: ['run', 'test:web', '--reporter={kernel-vitest-reporter}'], whenPaths: ['apps/web/'],
-        knownVitestFailures: [{ file: 'apps/web/a.test.ts', title: 'known web fail' }],
-      },
-      {
-        file: 'pnpm', args: ['run', 'test:api', '--reporter={kernel-vitest-reporter}'], whenPaths: ['apps/api/'],
-        knownVitestFailures: [{ file: 'apps/api/b.test.ts', title: 'known api fail' }],
-      },
-    ],
-  };
-  ledger.db.prepare(`INSERT INTO projects (id,name,repo_path,default_branch,verify_command,contract_json,created_at,updated_at)
-    VALUES ('mono','Mono','/repo','main','test',?,0,0)`).run(JSON.stringify(knownContract));
-  shrinkProjectBaseline(ledger, 'mono', webHead, knownContract, [
-    { testRun: { failures: [], executed: 1, passed: true } }, // web ran & passed -> shrink
-    { skipped: true, testRun: { failures: [], executed: 0, passed: true } }, // api skipped -> MUST NOT shrink
-  ]);
-  const updatedContract = JSON.parse(String(ledger.db.prepare('SELECT contract_json FROM projects WHERE id=?').get('mono')?.contract_json));
-  assert.deepEqual(updatedContract.commands[0].knownVitestFailures, []);
-  assert.deepEqual(updatedContract.commands[1].knownVitestFailures, [{ file: 'apps/api/b.test.ts', title: 'known api fail' }]);
+  try {
+    const knownContract = {
+      commands: [
+        {
+          file: 'pnpm', args: ['run', 'test:web', '--reporter={kernel-vitest-reporter}'], whenPaths: ['apps/web/'],
+          knownVitestFailures: [{ file: 'apps/web/a.test.ts', title: 'known web fail' }],
+        },
+        {
+          file: 'pnpm', args: ['run', 'test:api', '--reporter={kernel-vitest-reporter}'], whenPaths: ['apps/api/'],
+          knownVitestFailures: [{ file: 'apps/api/b.test.ts', title: 'known api fail' }],
+        },
+      ],
+    };
+    ledger.db.prepare(`INSERT INTO projects (id,name,repo_path,default_branch,verify_command,contract_json,created_at,updated_at)
+      VALUES ('mono','Mono','/repo','main','test',?,0,0)`).run(JSON.stringify(knownContract));
+    shrinkProjectBaseline(ledger, 'mono', webHead, knownContract, [
+      { testRun: { failures: [], executed: 1, passed: true } }, // web ran & passed -> shrink
+      { skipped: true, testRun: { failures: [], executed: 0, passed: true } }, // api skipped -> MUST NOT shrink
+    ]);
+    const updatedContract = JSON.parse(String(ledger.db.prepare('SELECT contract_json FROM projects WHERE id=?').get('mono')?.contract_json));
+    assert.deepEqual(updatedContract.commands[0].knownVitestFailures, []);
+    assert.deepEqual(updatedContract.commands[1].knownVitestFailures, [{ file: 'apps/api/b.test.ts', title: 'known api fail' }]);
+  } finally {
+    ledger.close();
+  }
 
   // 4. New test in apps/web triggers the apps/web command and enforces passing run with isolated node reporters in parallel.
   const newWebTest = 'apps/web/added.test.cjs';

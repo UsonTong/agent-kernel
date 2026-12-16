@@ -1,7 +1,9 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { ProcessRegistry } from '../control/process-registry.js';
 import type { Ledger } from '../ledger/ledger.js';
+import { PolicyStore } from '../policy/policy.js';
 import type { Scheduler } from '../scheduler/scheduler.js';
 import { CompletionEventHub, type CompletionEventHubOptions } from './event-hub.js';
 import { createMcpHandler, rpcError } from './mcp.js';
@@ -18,6 +20,9 @@ export interface KernelApiOptions extends CompletionEventHubOptions {
   allowedOrigins?: readonly string[];
   hooks?: KernelApiHooks;
   autopilotProjects?: readonly string[];
+  policyPath?: string;
+  policyStore?: PolicyStore;
+  processRegistry?: ProcessRegistry;
 }
 
 const loopback = new Set(['localhost', '127.0.0.1', '[::1]']);
@@ -79,7 +84,17 @@ export function createKernelApiServer(options: KernelApiOptions) {
   const allowedOrigins = options.allowedOrigins === undefined ? undefined : new Set(options.allowedOrigins);
   const sockets = new Set<EventSocket>();
   const hub = new CompletionEventHub(options.ledger, options);
-  const service = new KernelApiService(options.ledger, options.scheduler, () => hub.notify(), options.hooks, options.autopilotProjects);
+  const policyStore = options.policyStore ?? new PolicyStore(options.policyPath);
+  const processRegistry = options.processRegistry ?? new ProcessRegistry();
+  const service = new KernelApiService(
+    options.ledger,
+    options.scheduler,
+    () => hub.notify(),
+    options.hooks,
+    options.autopilotProjects,
+    policyStore,
+    processRegistry,
+  );
   const mcp = createMcpHandler(service);
   const server = createServer({ headersTimeout: 15_000, requestTimeout: 15_000, keepAliveTimeout: 5000, maxHeaderSize: 16_384 }, handle);
 
@@ -126,7 +141,7 @@ export function createKernelApiServer(options: KernelApiOptions) {
         if (error instanceof ApiError && error.status === 400) { json(response, 400, rpcError(null, -32700, 'Parse error')); return; }
         throw error;
       }
-      const result = mcp(body);
+      const result = await mcp(body);
       if (result.body) json(response, result.status, result.body);
       else { response.writeHead(result.status); response.end(); }
       return;
@@ -136,9 +151,12 @@ export function createKernelApiServer(options: KernelApiOptions) {
       if (memory) { json(response, 200, service.getProjectMemory(idFromPath(memory[1]!))); return; }
       const plan = /^\/api\/requests\/([^/]+)$/.exec(path);
       if (plan) { json(response, 200, service.getRequest(idFromPath(plan[1]!))); return; }
+      const taskSignals = /^\/api\/tasks\/([^/]+)\/signals$/.exec(path);
+      if (taskSignals) { json(response, 200, service.listTaskSignals(idFromPath(taskSignals[1]!))); return; }
       const task = /^\/api\/tasks\/([^/]+)$/.exec(path);
       if (task) { json(response, 200, service.getTask(idFromPath(task[1]!))); return; }
       switch (path) {
+        case '/api/policy': json(response, 200, service.getPolicy()); return;
         case '/api/requests': json(response, 200, service.listRequests(query)); return;
         case '/health': json(response, 200, service.health()); return;
         case '/api/projects': json(response, 200, service.listProjects()); return;
@@ -146,6 +164,10 @@ export function createKernelApiServer(options: KernelApiOptions) {
         case '/api/decisions': json(response, 200, service.listDecisions(query)); return;
         case '/api/events': json(response, 200, service.pollEvents(query)); return;
       }
+    }
+    if (method === 'PUT' && path === '/api/policy') {
+      json(response, 200, service.updatePolicy(object(await readBody(request))));
+      return;
     }
     const projectTarget = method === 'PUT' ? /^\/api\/projects\/([^/]+)\/target$/.exec(path) : null;
     if (projectTarget) {
@@ -168,8 +190,12 @@ export function createKernelApiServer(options: KernelApiOptions) {
         return;
       }
       if (path === '/api/tasks') { json(response, 201, service.enqueueTask(object(await readBody(request)))); return; }
+      const steer = /^\/api\/tasks\/([^/]+)\/steer$/.exec(path);
+      if (steer) { json(response, 200, await service.steerTask(idFromPath(steer[1]!), object(await readBody(request)))); return; }
+      const reprioritize = /^\/api\/tasks\/([^/]+)\/reprioritize$/.exec(path);
+      if (reprioritize) { json(response, 200, service.reprioritizeTask(idFromPath(reprioritize[1]!), object(await readBody(request)))); return; }
       const action = /^\/api\/tasks\/([^/]+)\/(defer|pause|resume|cancel|fail)$/.exec(path);
-      if (action) { json(response, 200, service.taskAction(idFromPath(action[1]!), action[2] as 'defer' | 'pause' | 'resume' | 'cancel' | 'fail',
+      if (action) { json(response, 200, await service.taskAction(idFromPath(action[1]!), action[2] as 'defer' | 'pause' | 'resume' | 'cancel' | 'fail',
         object((await readBody(request)) ?? {}))); return; }
       const decision = /^\/api\/decisions\/([^/]+)\/answer$/.exec(path);
       if (decision) { json(response, 200, service.answerDecision(idFromPath(decision[1]!), object(await readBody(request)))); return; }
@@ -199,7 +225,7 @@ export function createKernelApiServer(options: KernelApiOptions) {
   });
 
   return {
-    server, hub,
+    server, hub, policyStore, processRegistry,
     listen(): Promise<AddressInfo> {
       return new Promise((resolve, reject) => {
         server.once('error', reject);

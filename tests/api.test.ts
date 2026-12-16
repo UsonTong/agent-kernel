@@ -300,7 +300,20 @@ test('closes only idle tasks through REST and MCP, with reasons and decision cle
       const events = ledger.queryEvents({ taskId: id });
       const audit = events.filter((event) => event.eventType === `task.${terminal}`);
       assert.equal(audit.length, 1);
-      assert.deepEqual(audit[0]!.payload, { fromStatus: from, toStatus: terminal, reason, previousFencingToken: result.fencingToken - 1 });
+      if (action === 'cancel') {
+        const payload = audit[0]!.payload as Record<string, unknown>;
+        assert.equal(payload.fromStatus, from);
+        assert.equal(payload.toStatus, 'cancelled');
+        assert.equal(payload.reason, reason);
+        assert.equal(payload.previousFencingToken, result.fencingToken - 1);
+        assert.deepEqual(payload.terminatedPids, []);
+        assert.equal(payload.lockReleased, false);
+        assert.equal(payload.indexLockCleaned, false);
+        assert.equal(payload.worktreePreserved, true);
+        assert.equal(typeof payload.elapsedMs, 'number');
+      } else {
+        assert.deepEqual(audit[0]!.payload, { fromStatus: from, toStatus: terminal, reason, previousFencingToken: result.fencingToken - 1 });
+      }
       if (from === 'needs_decision') {
         assert.ok(events.some((event) => event.eventType === 'decision.superseded'));
         assert.equal((await post(`/api/decisions/card-${id}/answer`, { answer: 'yes' })).status, 409);
@@ -309,8 +322,12 @@ test('closes only idle tasks through REST and MCP, with reasons and decision cle
   }
   await post('/api/tasks', { id: 'claimed', projectId: 'p', title: 'Claimed' });
   state.claimTask('claimed', 'kernel', 60_000, Date.now());
-  assert.equal((await post('/api/tasks/claimed/cancel', { reason: 'Attempt' })).status, 409);
   assert.equal((await post('/api/tasks/claimed/fail', { reason: 'Attempt' })).status, 409);
+  const cancelledClaimed = await post('/api/tasks/claimed/cancel', { reason: 'Force cancel active claimed task' });
+  assert.equal(cancelledClaimed.status, 200);
+  assert.equal(cancelledClaimed.body.status, 'cancelled');
+  assert.equal(cancelledClaimed.body.lockReleased, true);
+  assert.equal(cancelledClaimed.body.leaseOwner, null);
   assert.equal((await post('/api/tasks/unknown/fail', { reason: 'Attempt' })).status, 404);
 });
 

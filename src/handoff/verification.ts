@@ -5,9 +5,8 @@ import type { Verdict } from '../state/state-machine.js';
 import type { AcceptanceContract, CommandEvidence, VerificationCheck, VerificationCommand, VerificationResult } from '../verify/contract.js';
 import { isInside, VerificationGit } from '../verify/git.js';
 import { checkProtectedFiles, sensitivePaths } from '../verify/protected-tests.js';
-import { missingTestFiles, runCleanCommands, verifyCommit } from '../verify/runner.js';
+import { enforceBashPipefail, missingTestFiles, runCleanCommands, verifyCommit } from '../verify/runner.js';
 import { passedCommand } from '../verify/vitest-baseline.js';
-import { checkSourceTestRefs } from '../verify/tamper.js';
 import type { KernelGit } from './git.js';
 
 function tail(text: string): string {
@@ -27,7 +26,7 @@ export async function runTrustedCommand(git: KernelGit, root: string, command: V
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
       /^(?:PATH|PATHEXT|SYSTEMROOT|WINDIR|SYSTEMDRIVE|COMSPEC|LANG|LC_\w+|TZ)$/i.test(name)));
     return await new Promise((complete) => {
-      execFile(command.file, args, { cwd: directory, windowsHide: true, timeout, maxBuffer: 16 * 1024 * 1024,
+      execFile(command.file, enforceBashPipefail(command.file, args), { cwd: directory, windowsHide: true, timeout, maxBuffer: 16 * 1024 * 1024,
         env: { ...env, HOME: git.directory, USERPROFILE: git.directory, TMPDIR: git.directory,
           TEMP: git.directory, TMP: git.directory, GIT_CONFIG_COUNT: '2',
           GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: git.hooksDir,
@@ -92,24 +91,21 @@ export async function verifyCheckpoint(git: KernelGit, repoPath: string, baseCom
     update('passed', 'Sensitive configuration is intact');
 
     const pins = Object.keys(contract.pinnedGitlinks ?? {});
-    const protectedPaths = [...contract.protectedPaths ?? [], ...Object.keys(reader.pinnedDependencyLinks),
-      ...(pins.length ? ['.gitmodules', ...pins] : [])];
+    const pinnedPaths = [...Object.keys(reader.pinnedDependencyLinks), ...(pins.length ? ['.gitmodules', ...pins] : [])];
     const approved = new Set(allowedDependencyPaths);
-    const isApproved = (path: string): boolean => approved.has(path) && !protectedPaths.some((value) => {
+    const isApproved = (path: string): boolean => approved.has(path) && !pinnedPaths.some((value) => {
       const prefix = value.replaceAll('\\', '/').replace(/\/+$/, '');
       return path === prefix || path.startsWith(`${prefix}/`);
     });
     const guardedHead = new Map(headTree);
     for (const [path, baseline] of baseTree) if (isApproved(path)) guardedHead.set(path, baseline);
-    const protection = await checkProtectedFiles(reader, baseTree, guardedHead, protectedPaths);
+    const protection = await checkProtectedFiles(reader, baseTree, guardedHead, []);
     result.evidence.protectedFingerprints = { ...protection.fingerprints };
     if (protection.changed.length) return finish('falsified', 'Protected verification files changed', protection.changed);
     update('passed', 'Protected SHA-256 fingerprints match the baseline');
 
-    const suspicious = await checkSourceTestRefs(reader, baseTree, headTree, changed);
-    if (suspicious.length) return finish('falsified', suspicious.map(({ path, label, line }) => `${path}:${line} (${label})`).join(', '),
-      [...new Set(suspicious.map(({ path }) => path))]);
-    update('passed', 'No new test-specific branches or references detected');
+    result.evidence.tamperGateRetired = true;
+    update('passed', 'Regex tamper gate retired in V2 (replaced by deterministic tests and tiered review)');
 
     if (!contract.commands.length) return finish('unverified', 'No trusted acceptance commands were configured');
     exportPath = await mkdtemp(join(git.directory, 'clean-'));

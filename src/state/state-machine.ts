@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { JsonValue } from '../ledger/events.js';
 import type { Ledger } from '../ledger/ledger.js';
 import { writeTransaction } from '../ledger/transaction.js';
@@ -60,8 +61,53 @@ export interface DecisionCardInput {
   details?: JsonValue;
 }
 
+export const SIGNAL_KINDS = ['follow_up', 'steer', 'cancel', 'pause', 'resume', 'reprioritize'] as const;
+export type SignalKind = (typeof SIGNAL_KINDS)[number];
+
+export const SIGNAL_STATUSES = ['pending', 'delivered', 'applied', 'failed'] as const;
+export type SignalStatus = (typeof SIGNAL_STATUSES)[number];
+
+export interface TaskSignalRecord {
+  id: string;
+  taskId: string;
+  kind: SignalKind;
+  payload: JsonValue;
+  status: SignalStatus;
+  createdAt: number;
+  deliveredAt: number | null;
+  result: JsonValue;
+}
+
+export interface ForceCancelReceipt {
+  terminatedPids: number[];
+  lockReleased: boolean;
+  indexLockCleaned: boolean;
+  worktreePreserved: boolean;
+  elapsedMs: number;
+}
+
+export interface ForceCancelResult extends TaskLeaseState, ForceCancelReceipt {
+  reason: string;
+  signalId: string;
+}
+
+export interface ReprioritizeResult {
+  taskId: string;
+  projectId: string;
+  status: TaskStatus;
+  previousPriority: number;
+  priority: number;
+  previousQueueOrder: number;
+  queueOrder: number;
+  pinToTop: boolean;
+  position: number;
+  signalId: string;
+}
+
 const taskFields = `id, status, lease_owner AS leaseOwner, lease_expires_at AS leaseExpiresAt,
   fencing_token AS fencingToken, updated_at AS updatedAt`;
+const signalFields = `id, task_id AS taskId, kind, payload_json AS payloadJson, status,
+  created_at AS createdAt, delivered_at AS deliveredAt, result_json AS resultJson`;
 
 function timestamp(nowMs = Date.now()): number {
   if (!Number.isSafeInteger(nowMs) || nowMs < 0) {
@@ -481,6 +527,344 @@ export class TaskStateMachine {
         expiresAt, previousFencingToken: task.fencingToken, details });
       return updated;
     });
+  }
+
+  listSignals(taskId: string): TaskSignalRecord[] {
+    this.getTask(taskId);
+    const rows = this.ledger.db.prepare(`SELECT ${signalFields} FROM signals WHERE task_id = ? ORDER BY created_at ASC, rowid ASC`).all(taskId);
+    return rows.map((row) => this.parseSignalRow(row));
+  }
+
+  updateSignalStatus(signalId: string, status: SignalStatus, result?: JsonValue, deliveredAt?: number | null): TaskSignalRecord {
+    return writeTransaction(this.ledger.db, () => {
+      const ts = deliveredAt === undefined ? (status === 'delivered' || status === 'applied' ? Date.now() : null) : deliveredAt;
+      const row = this.ledger.db.prepare(`UPDATE signals SET status = ?, delivered_at = COALESCE(?, delivered_at),
+        result_json = COALESCE(?, result_json) WHERE id = ? RETURNING ${signalFields}`)
+        .get(status, ts, result === undefined ? null : JSON.stringify(result), signalId);
+      if (!row) throw new Error(`Signal ${signalId} not found`);
+      return this.parseSignalRow(row);
+    });
+  }
+
+  /**
+   * Cancels any non-terminal task inside a single transaction, releasing any active lease,
+   * settling active executions, superseding open decisions, recording a cancel signal, and
+   * emitting task.cancelled with the structured process-cleanup receipt.
+   */
+  forceCancelTask(
+    taskId: string,
+    input: {
+      reason: string;
+      receipt: Omit<ForceCancelReceipt, 'lockReleased'>;
+      nowMs?: number;
+      signalId?: string;
+    },
+  ): ForceCancelResult {
+    const reason = input.reason.trim();
+    if (!reason || reason.length > 4000 || reason.includes('\0')) throw new TypeError('Invalid reason');
+    return writeTransaction(this.ledger.db, () => {
+      const nowMs = timestamp(input.nowMs);
+      const task = this.getTask(taskId);
+      if (task.status === 'cancelled') {
+        const previous = this.ledger.db.prepare(`SELECT json_extract(payload_json, '$.reason') AS reason FROM events
+          WHERE task_id = ? AND event_type = 'task.cancelled' ORDER BY seq DESC LIMIT 1`).get(taskId);
+        if (previous?.reason === reason) {
+          const existingSignal = this.ledger.db.prepare(`SELECT id FROM signals WHERE task_id = ? AND kind = 'cancel'
+            ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(taskId) as { id: string } | undefined;
+          return {
+            ...task,
+            terminatedPids: input.receipt.terminatedPids,
+            lockReleased: false,
+            indexLockCleaned: input.receipt.indexLockCleaned,
+            worktreePreserved: input.receipt.worktreePreserved,
+            elapsedMs: input.receipt.elapsedMs,
+            reason,
+            signalId: existingSignal?.id ?? input.signalId ?? randomUUID(),
+          };
+        }
+        throw new InvalidStateTransitionError(taskId, task.status, 'cancelled');
+      }
+      if (task.status === 'done' || task.status === 'failed') {
+        throw new InvalidStateTransitionError(taskId, task.status, 'cancelled');
+      }
+
+      const lockReleased = holdsLease(task.status) || task.leaseOwner !== null || task.leaseExpiresAt !== null;
+      const updated = this.setTaskState(taskId, 'cancelled', null, null, true, nowMs);
+      this.ledger.db.prepare(`UPDATE executions SET status = 'cancelled', finished_at = ?
+        WHERE task_id = ? AND status IN ('starting', 'running', 'reverifying')`).run(nowMs, taskId);
+      this.supersedeDecisions(taskId, updated.fencingToken, nowMs, 'task_cancelled');
+
+      const receipt: ForceCancelReceipt = {
+        terminatedPids: [...input.receipt.terminatedPids],
+        lockReleased,
+        indexLockCleaned: input.receipt.indexLockCleaned,
+        worktreePreserved: input.receipt.worktreePreserved,
+        elapsedMs: input.receipt.elapsedMs,
+      };
+      const signalId = input.signalId ?? randomUUID();
+      this.insertSignal(taskId, {
+        id: signalId,
+        kind: 'cancel',
+        payload: { reason, fromStatus: task.status },
+        status: 'applied',
+        createdAt: nowMs,
+        deliveredAt: nowMs,
+        result: receipt as unknown as JsonValue,
+      });
+
+      const payload = {
+        fromStatus: task.status,
+        toStatus: 'cancelled',
+        reason,
+        previousFencingToken: task.fencingToken,
+        ...receipt,
+      };
+      this.appendTaskEvent(updated, 'task.transitioned', payload);
+      this.appendTaskEvent(updated, 'task.cancelled', payload);
+      return { ...updated, ...receipt, reason, signalId };
+    });
+  }
+
+  /** Persists a follow_up or steer signal and appends a task.steered audit event. */
+  recordSteerSignal(
+    taskId: string,
+    input: { message: string; mode: 'follow_up' | 'steer'; interruptVerify: boolean; nowMs?: number; signalId?: string },
+  ): { task: TaskLeaseState; signal: TaskSignalRecord } {
+    const message = input.message.trim();
+    if (!message || message.length > 16_000 || message.includes('\0')) throw new TypeError('Invalid steer message');
+    return writeTransaction(this.ledger.db, () => {
+      const nowMs = timestamp(input.nowMs);
+      const task = this.getTask(taskId);
+      if (task.status === 'done' || task.status === 'failed' || task.status === 'cancelled') {
+        throw new InvalidStateTransitionError(taskId, task.status, task.status);
+      }
+      const signalId = input.signalId ?? randomUUID();
+      const signal = this.insertSignal(taskId, {
+        id: signalId,
+        kind: input.mode,
+        payload: { message, mode: input.mode, interruptVerify: input.interruptVerify },
+        status: 'pending',
+        createdAt: nowMs,
+        deliveredAt: null,
+        result: null,
+      });
+      this.ledger.appendEvent({
+        entityType: 'task',
+        entityId: taskId,
+        taskId,
+        ts: nowMs,
+        fencingToken: task.fencingToken,
+        eventType: 'task.steered',
+        payload: {
+          signalId,
+          mode: input.mode,
+          message,
+          interruptVerify: input.interruptVerify,
+          taskStatus: task.status,
+        },
+      });
+      return { task, signal };
+    });
+  }
+
+  /**
+   * Transitions a verifying task back to rework_queued, releases its lease, pins it strictly
+   * to the top of its project queue, and marks the triggering steer signal applied.
+   */
+  interruptVerifyForSteer(
+    taskId: string,
+    input: {
+      signalId: string;
+      message: string;
+      termination: Omit<ForceCancelReceipt, 'lockReleased'>;
+      nowMs?: number;
+    },
+  ): { task: TaskLeaseState; position: number; priority: number; queueOrder: number } {
+    return writeTransaction(this.ledger.db, () => {
+      const nowMs = timestamp(input.nowMs);
+      const row = this.ledger.db.prepare(`SELECT id, project_id AS projectId, status, priority, queue_order AS queueOrder,
+        lease_owner AS leaseOwner, lease_expires_at AS leaseExpiresAt, fencing_token AS fencingToken, updated_at AS updatedAt
+        FROM tasks WHERE id = ?`).get(taskId) as
+        | (TaskLeaseState & { projectId: string; priority: number; queueOrder: number })
+        | undefined;
+      if (!row) throw new TaskNotFoundError(taskId);
+      if (row.status !== 'verifying') {
+        throw new InvalidStateTransitionError(taskId, row.status, 'rework_queued');
+      }
+
+      const top = this.computePinnedOrder(row.projectId, taskId, row.priority, row.queueOrder);
+      const updated = this.setTaskState(taskId, 'rework_queued', null, null, true, nowMs);
+      this.ledger.db.prepare('UPDATE tasks SET priority = ?, queue_order = ?, updated_at = ? WHERE id = ?')
+        .run(top.priority, top.queueOrder, nowMs, taskId);
+      this.ledger.db.prepare(`UPDATE executions SET status = 'interrupted', finished_at = ?
+        WHERE task_id = ? AND status IN ('starting', 'running', 'reverifying')`).run(nowMs, taskId);
+      this.supersedeWorkerQuestions(taskId, row.fencingToken, nowMs, 'steer_interrupt_verify');
+
+      const position = this.queuePosition(row.projectId, taskId);
+      const receipt = {
+        interruptedVerify: true,
+        pinnedToTop: true,
+        position,
+        priority: top.priority,
+        queueOrder: top.queueOrder,
+        ...input.termination,
+      };
+      this.ledger.db.prepare(`UPDATE signals SET status = 'applied', delivered_at = ?, result_json = ? WHERE id = ?`)
+        .run(nowMs, JSON.stringify(receipt), input.signalId);
+
+      this.appendTaskEvent(updated, 'task.transitioned', {
+        fromStatus: 'verifying',
+        toStatus: 'rework_queued',
+        previousFencingToken: row.fencingToken,
+        reason: 'steer_interrupt_verify',
+        signalId: input.signalId,
+        message: input.message,
+        ...receipt,
+      });
+      return { task: updated, position, priority: top.priority, queueOrder: top.queueOrder };
+    });
+  }
+
+  /** Atomically updates priority / queue_order for queued, rework_queued, or paused tasks. */
+  reprioritizeTask(
+    taskId: string,
+    input: { priority?: number; pinToTop?: boolean; nowMs?: number; signalId?: string },
+  ): ReprioritizeResult {
+    return writeTransaction(this.ledger.db, () => {
+      const nowMs = timestamp(input.nowMs);
+      const row = this.ledger.db.prepare(`SELECT id, project_id AS projectId, status, priority, queue_order AS queueOrder,
+        fencing_token AS fencingToken FROM tasks WHERE id = ?`).get(taskId) as
+        | { id: string; projectId: string; status: TaskStatus; priority: number; queueOrder: number; fencingToken: number }
+        | undefined;
+      if (!row) throw new TaskNotFoundError(taskId);
+      if (row.status !== 'queued' && row.status !== 'rework_queued' && row.status !== 'paused') {
+        throw new InvalidStateTransitionError(taskId, row.status, row.status);
+      }
+
+      const pinToTop = input.pinToTop === true;
+      let nextPriority = input.priority ?? row.priority;
+      let nextQueueOrder = row.queueOrder;
+      if (pinToTop) {
+        const pinned = this.computePinnedOrder(row.projectId, taskId, nextPriority, row.queueOrder);
+        nextPriority = pinned.priority;
+        nextQueueOrder = pinned.queueOrder;
+      }
+
+      this.ledger.db.prepare('UPDATE tasks SET priority = ?, queue_order = ?, updated_at = ? WHERE id = ?')
+        .run(nextPriority, nextQueueOrder, nowMs, taskId);
+      const position = this.queuePosition(row.projectId, taskId);
+
+      const signalId = input.signalId ?? randomUUID();
+      const payload = {
+        projectId: row.projectId,
+        previousPriority: row.priority,
+        priority: nextPriority,
+        previousQueueOrder: row.queueOrder,
+        queueOrder: nextQueueOrder,
+        pinToTop,
+        position,
+      };
+      this.insertSignal(taskId, {
+        id: signalId,
+        kind: 'reprioritize',
+        payload: {
+          ...(input.priority === undefined ? {} : { priority: input.priority }),
+          pinToTop,
+        },
+        status: 'applied',
+        createdAt: nowMs,
+        deliveredAt: nowMs,
+        result: payload,
+      });
+      this.ledger.appendEvent({
+        entityType: 'task',
+        entityId: taskId,
+        taskId,
+        ts: nowMs,
+        fencingToken: row.fencingToken,
+        eventType: 'task.reprioritized',
+        payload,
+      });
+      return {
+        taskId,
+        projectId: row.projectId,
+        status: row.status,
+        previousPriority: row.priority,
+        priority: nextPriority,
+        previousQueueOrder: row.queueOrder,
+        queueOrder: nextQueueOrder,
+        pinToTop,
+        position,
+        signalId,
+      };
+    });
+  }
+
+  private computePinnedOrder(projectId: string, taskId: string, basePriority: number, baseQueueOrder: number): { priority: number; queueOrder: number } {
+    const siblings = this.ledger.db.prepare(`
+      SELECT MAX(priority) AS maxPriority, MIN(queue_order) AS minQueueOrder, COUNT(*) AS siblingCount
+      FROM tasks
+      WHERE project_id = ? AND status IN ('queued', 'rework_queued', 'paused') AND id != ?
+    `).get(projectId, taskId) as { maxPriority: number | null; minQueueOrder: number | null; siblingCount: number };
+    if (!siblings.siblingCount || siblings.maxPriority === null || siblings.minQueueOrder === null) {
+      return { priority: basePriority, queueOrder: baseQueueOrder };
+    }
+    return {
+      priority: Math.max(basePriority, siblings.maxPriority + 1),
+      queueOrder: Math.min(baseQueueOrder, siblings.minQueueOrder - 1),
+    };
+  }
+
+  private queuePosition(projectId: string, taskId: string): number {
+    const rows = this.ledger.db.prepare(`
+      SELECT id FROM tasks
+      WHERE project_id = ? AND status IN ('queued', 'rework_queued', 'paused')
+      ORDER BY priority DESC, queue_order ASC, created_at ASC, id ASC
+    `).all(projectId) as { id: string }[];
+    const idx = rows.findIndex((item) => item.id === taskId);
+    return idx === -1 ? 0 : idx + 1;
+  }
+
+  private parseSignalRow(row: Record<string, unknown>): TaskSignalRecord {
+    return {
+      id: String(row.id),
+      taskId: String(row.taskId),
+      kind: row.kind as SignalKind,
+      payload: typeof row.payloadJson === 'string' ? JSON.parse(row.payloadJson) as JsonValue : null,
+      status: row.status as SignalStatus,
+      createdAt: Number(row.createdAt),
+      deliveredAt: row.deliveredAt === null || row.deliveredAt === undefined ? null : Number(row.deliveredAt),
+      result: typeof row.resultJson === 'string' ? JSON.parse(row.resultJson) as JsonValue : null,
+    };
+  }
+
+  private insertSignal(
+    taskId: string,
+    input: {
+      id: string;
+      kind: SignalKind;
+      payload: JsonValue;
+      status: SignalStatus;
+      createdAt: number;
+      deliveredAt: number | null;
+      result: JsonValue;
+    },
+  ): TaskSignalRecord {
+    const row = this.ledger.db.prepare(`
+      INSERT INTO signals (id, task_id, kind, payload_json, status, created_at, delivered_at, result_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      RETURNING ${signalFields}
+    `).get(
+      input.id,
+      taskId,
+      input.kind,
+      JSON.stringify(input.payload),
+      input.status,
+      input.createdAt,
+      input.deliveredAt,
+      input.result === null ? null : JSON.stringify(input.result),
+    )!;
+    return this.parseSignalRow(row);
   }
 
   /** Open worker questions belong to the attempt that is ending; nobody is left to receive their answers. */

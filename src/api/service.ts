@@ -1,17 +1,20 @@
-import { flushMemory, readMemory } from '../planner/memory.js';
-import { migratePlanner } from '../planner/schema.js';
-import { requestEvent, requestFields, requestRow, resumeRequest, statuses } from '../planner/requests.js';
 import { randomUUID } from 'node:crypto';
+import { ZodError } from 'zod';
+import { ProcessRegistry } from '../control/process-registry.js';
 import type { JsonValue } from '../ledger/events.js';
 import type { Ledger } from '../ledger/ledger.js';
 import { writeTransaction } from '../ledger/transaction.js';
+import { flushMemory, readMemory } from '../planner/memory.js';
+import { requestEvent, requestFields, requestRow, resumeRequest, statuses } from '../planner/requests.js';
+import { migratePlanner } from '../planner/schema.js';
+import { PolicyStore, type KernelPolicy } from '../policy/policy.js';
 import { Scheduler, TaskNotDeferrableError } from '../scheduler/scheduler.js';
+import { choiceDecisionKinds, parseDecisionOption, recordUnparsedDecision } from '../state/decision-options.js';
 import { InvalidStateTransitionError, LeaseExpiredError, StaleFencingTokenError, TaskNotFoundError } from '../state/errors.js';
 import { TaskStateMachine } from '../state/state-machine.js';
 import { TASK_STATUSES } from '../state/status.js';
 import type { AcceptanceContract, TestIdentity, VerifyProfile } from '../verify/contract.js';
 import { isPinnedDependencyLink, isRepoPath } from '../verify/git.js';
-import { choiceDecisionKinds, parseDecisionOption, recordUnparsedDecision } from '../state/decision-options.js';
 import { testKey, vitestReporterArg } from '../verify/vitest-baseline.js';
 
 export class ApiError extends Error {
@@ -39,6 +42,10 @@ export function integer(value: unknown, field: string, min: number, max = Number
 
 export function apiError(error: unknown): ApiError {
   if (error instanceof ApiError) return error;
+  if (error instanceof ZodError) {
+    const detail = error.issues.map((issue) => `${issue.path.join('.') || 'policy'}: ${issue.message}`).join('; ');
+    return new ApiError(400, `Invalid policy: ${detail}`);
+  }
   if (error instanceof TaskNotFoundError) return new ApiError(404, 'Task not found');
   if (error instanceof InvalidStateTransitionError || error instanceof TaskNotDeferrableError || error instanceof StaleFencingTokenError
     || error instanceof LeaseExpiredError) return new ApiError(409, error.message);
@@ -79,6 +86,9 @@ function summarizeVerdictEvidence(evidence: JsonValue): JsonValue {
     ...(typeof record.baseCommit === 'string' ? { baseCommit: record.baseCommit } : {}),
     ...(typeof record.headCommit === 'string' ? { headCommit: record.headCommit } : {}),
     ...(typeof record.verifyProfile === 'string' ? { verifyProfile: record.verifyProfile } : {}),
+    ...(typeof record.reviewMode === 'string' ? { reviewMode: record.reviewMode } : {}),
+    ...(Array.isArray(record.escalatedByRiskPaths) && record.escalatedByRiskPaths.length
+      ? { escalatedByRiskPaths: record.escalatedByRiskPaths } : {}),
     ...(typeof record.fastPath === 'string' ? { fastPath: record.fastPath } : {}),
     ...(typeof review?.status === 'string' ? { reviewStatus: review.status } : {}),
     commandCount: commands.length,
@@ -192,7 +202,16 @@ export function acceptanceContract(input: unknown): AcceptanceContract {
     throw new ApiError(400, 'Invalid pinned gitlink');
   }
   const alwaysFullPaths = data.alwaysFullPaths === undefined ? undefined : pathPrefixList(data.alwaysFullPaths, 'alwaysFullPaths');
+  let riskPaths: string[] | undefined;
+  if (data.riskPaths !== undefined) {
+    if (!Array.isArray(data.riskPaths) || data.riskPaths.length > 100
+      || data.riskPaths.some((item) => typeof item !== 'string' || !item.trim() || item.length > 500 || item.includes('\0'))) {
+      throw new ApiError(400, 'Invalid riskPaths');
+    }
+    riskPaths = data.riskPaths as string[];
+  }
   return { commands, protectedPaths: protectedPaths as string[], allowNewTestsWithSourceChanges,
+    ...(riskPaths === undefined ? {} : { riskPaths }),
     ...(pinnedGitlinks === undefined ? {} : { pinnedGitlinks: pinnedGitlinks as Record<string, string> }),
     ...(links === undefined ? {} : { pinnedDependencyLinks: links as Record<string, string> }),
     ...(externalVerification === undefined ? {} : { externalVerification: externalVerification as string[] }),
@@ -225,22 +244,45 @@ function projectRow(row: Record<string, unknown>) {
   return { ...row, contract: jsonColumn(row.contract), routes: jsonColumn(row.routes) };
 }
 
+export interface SteerDispatchRequest {
+  taskId: string;
+  signalId: string;
+  message: string;
+  mode: 'follow_up' | 'steer';
+  dispatchId: string;
+  executionEnvironment: string;
+}
+
+export interface CancelDispatchRequest {
+  taskId: string;
+  dispatchId: string;
+  executionEnvironment: string;
+}
+
 export interface KernelApiHooks {
   /** Called after a task is enqueued, for example to wake the autopilot immediately. */
   taskEnqueued?: () => void;
   decisionAnswered?: () => void;
   concurrencyUpdated?: () => void;
+  policyUpdated?: (policy: KernelPolicy) => void;
+  deliverSteer?: (request: SteerDispatchRequest) => Promise<{ delivered: boolean; detail?: string }>;
+  cancelDispatch?: (request: CancelDispatchRequest) => Promise<void>;
 }
 
 export class KernelApiService {
   private readonly state: TaskStateMachine;
   private readonly autopilotProjects: ReadonlySet<string>;
+  readonly policyStore: PolicyStore;
+  readonly processRegistry: ProcessRegistry;
+
   constructor(private readonly ledger: Ledger, private readonly scheduler = new Scheduler(ledger),
     private readonly notify: () => void = () => {}, private readonly hooks: KernelApiHooks = {},
-    autopilotProjects: readonly string[] = []) {
+    autopilotProjects: readonly string[] = [], policyStore = new PolicyStore(), processRegistry = new ProcessRegistry()) {
     migratePlanner(ledger);
     this.state = new TaskStateMachine(ledger);
     this.autopilotProjects = new Set(autopilotProjects);
+    this.policyStore = policyStore;
+    this.processRegistry = processRegistry;
   }
 
   private autopilotEnabled(project: { id?: unknown; status?: unknown }): boolean {
@@ -472,10 +514,236 @@ export class KernelApiService {
     return result;
   }
 
+  getPolicy(): KernelPolicy {
+    return this.policyStore.get();
+  }
+
+  updatePolicy(data: Record<string, unknown>): KernelPolicy {
+    const reason = data.reason === undefined ? undefined : stringField(data, 'reason', 4000).trim();
+    const rawPolicy = data.policy !== undefined ? object(data.policy) : Object.fromEntries(
+      Object.entries(data).filter(([key]) => key !== 'reason'),
+    );
+    const { previous, next } = this.policyStore.update(rawPolicy);
+    this.ledger.appendEvent({
+      ts: Date.now(),
+      entityType: 'policy',
+      entityId: 'global',
+      eventType: 'policy.updated',
+      payload: {
+        previous: previous as unknown as JsonValue,
+        next: next as unknown as JsonValue,
+        ...(reason ? { reason } : {}),
+      },
+    });
+    this.notify();
+    this.hooks.policyUpdated?.(next);
+    return next;
+  }
+
+  listTaskSignals(id: string) {
+    return this.state.listSignals(id);
+  }
+
+  private taskExecutionContext(taskId: string): {
+    worktreePaths: string[];
+    activeDispatch: { dispatchId: string; executionEnvironment: string } | null;
+  } {
+    const rows = this.ledger.db.prepare(`
+      SELECT worktree_path AS worktreePath, dispatch_id AS dispatchId, execution_environment AS executionEnvironment, status
+      FROM executions
+      WHERE task_id = ?
+      ORDER BY fencing_token DESC, started_at DESC
+    `).all(taskId) as { worktreePath: string | null; dispatchId: string | null; executionEnvironment: string; status: string }[];
+    const worktreePaths = [...new Set(rows.map((r) => r.worktreePath).filter((p): p is string => Boolean(p?.trim())))];
+    const live = rows.find((r) => Boolean(r.dispatchId) && ['starting', 'running', 'reverifying'].includes(r.status));
+    return {
+      worktreePaths,
+      activeDispatch: live?.dispatchId ? { dispatchId: live.dispatchId, executionEnvironment: live.executionEnvironment } : null,
+    };
+  }
+
+  async cancelTask(id: string, data: Record<string, unknown> = {}) {
+    const reason = data.reason === undefined ? 'Cancelled by operator' : stringField(data, 'reason').trim();
+    const existing = this.state.getTask(id);
+    if (existing.status === 'done' || existing.status === 'failed') {
+      throw new InvalidStateTransitionError(id, existing.status, 'cancelled');
+    }
+    if (existing.status === 'cancelled') {
+      return this.state.forceCancelTask(id, {
+        reason,
+        receipt: { terminatedPids: [], indexLockCleaned: false, worktreePreserved: true, elapsedMs: 0 },
+        nowMs: Date.now(),
+      });
+    }
+
+    const { worktreePaths, activeDispatch } = this.taskExecutionContext(id);
+    const termination = await this.processRegistry.terminateTask(id, {
+      worktreePaths,
+      ...(activeDispatch && this.hooks.cancelDispatch ? {
+        onProtocolCancel: () => this.hooks.cancelDispatch!({
+          taskId: id,
+          dispatchId: activeDispatch.dispatchId,
+          executionEnvironment: activeDispatch.executionEnvironment,
+        }),
+      } : {}),
+    });
+
+    const result = this.state.forceCancelTask(id, {
+      reason,
+      receipt: {
+        terminatedPids: termination.terminatedPids,
+        indexLockCleaned: termination.indexLockCleaned,
+        worktreePreserved: termination.worktreePreserved,
+        elapsedMs: termination.elapsedMs,
+      },
+      nowMs: Date.now(),
+    });
+    this.notify();
+    return result;
+  }
+
+  async steerTask(id: string, data: Record<string, unknown> = {}) {
+    const message = stringField(data, 'message', 16_000).trim();
+    const rawMode = data.mode === undefined ? 'follow_up' : data.mode;
+    if (rawMode !== 'follow_up' && rawMode !== 'steer') throw new ApiError(400, 'Invalid mode');
+    const mode: 'follow_up' | 'steer' = rawMode;
+    const interruptVerify = data.interruptVerify === undefined ? false : booleanFlag(data.interruptVerify, 'interruptVerify');
+    const nowMs = Date.now();
+
+    const { task, signal } = this.state.recordSteerSignal(id, { message, mode, interruptVerify, nowMs });
+
+    if (task.status === 'verifying' && mode === 'steer' && interruptVerify) {
+      const { worktreePaths } = this.taskExecutionContext(id);
+      const termination = await this.processRegistry.terminateTask(id, {
+        kinds: ['verify', 'review'],
+        worktreePaths,
+      });
+      const interrupted = this.state.interruptVerifyForSteer(id, {
+        signalId: signal.id,
+        message,
+        termination: {
+          terminatedPids: termination.terminatedPids,
+          indexLockCleaned: termination.indexLockCleaned,
+          worktreePreserved: termination.worktreePreserved,
+          elapsedMs: termination.elapsedMs,
+        },
+        nowMs: Date.now(),
+      });
+      const updatedSignal = this.state.listSignals(id).find((item) => item.id === signal.id) ?? signal;
+      this.notify();
+      this.hooks.taskEnqueued?.();
+      return {
+        signal: updatedSignal,
+        task: interrupted.task,
+        taskStatus: interrupted.task.status,
+        action: 'interrupted_verify_and_requeued',
+        position: interrupted.position,
+        priority: interrupted.priority,
+        queueOrder: interrupted.queueOrder,
+        termination: {
+          terminatedPids: termination.terminatedPids,
+          indexLockCleaned: termination.indexLockCleaned,
+          worktreePreserved: termination.worktreePreserved,
+          elapsedMs: termination.elapsedMs,
+        },
+      };
+    }
+
+    if (task.status === 'running') {
+      const { activeDispatch } = this.taskExecutionContext(id);
+      if (activeDispatch && this.hooks.deliverSteer) {
+        try {
+          const delivered = await this.hooks.deliverSteer({
+            taskId: id,
+            signalId: signal.id,
+            message,
+            mode,
+            dispatchId: activeDispatch.dispatchId,
+            executionEnvironment: activeDispatch.executionEnvironment,
+          });
+          if (delivered.delivered) {
+            const updatedSignal = this.state.updateSignalStatus(signal.id, 'delivered', {
+              dispatchId: activeDispatch.dispatchId,
+              deliveryMode: mode,
+              ...(delivered.detail ? { detail: delivered.detail } : {}),
+            }, Date.now());
+            this.notify();
+            return {
+              signal: updatedSignal,
+              taskStatus: task.status,
+              action: mode === 'steer' ? 'steered_live_dispatch' : 'delivered_follow_up',
+              dispatchId: activeDispatch.dispatchId,
+            };
+          }
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          const failedSignal = this.state.updateSignalStatus(signal.id, 'failed', {
+            dispatchId: activeDispatch.dispatchId,
+            deliveryMode: mode,
+            error: detail.slice(0, 1000),
+          }, null);
+          this.notify();
+          return {
+            signal: failedSignal,
+            taskStatus: task.status,
+            action: 'delivery_failed',
+            dispatchId: activeDispatch.dispatchId,
+          };
+        }
+      }
+      this.notify();
+      return {
+        signal,
+        taskStatus: task.status,
+        action: 'queued_for_delivery',
+        dispatchId: activeDispatch?.dispatchId ?? null,
+      };
+    }
+
+    if (task.status === 'verifying') {
+      const updatedSignal = this.state.updateSignalStatus(signal.id, 'pending', {
+        deferredForNextRework: true,
+        mode,
+      }, null);
+      this.notify();
+      return {
+        signal: updatedSignal,
+        taskStatus: task.status,
+        action: 'persisted_for_next_rework',
+      };
+    }
+
+    this.notify();
+    return {
+      signal,
+      taskStatus: task.status,
+      action: 'persisted_for_next_attempt',
+    };
+  }
+
+  reprioritizeTask(id: string, data: Record<string, unknown> = {}) {
+    const priority = data.priority === undefined ? undefined : integer(data.priority, 'priority', -Number.MAX_SAFE_INTEGER);
+    const pinToTop = data.pinToTop === undefined ? undefined : booleanFlag(data.pinToTop, 'pinToTop');
+    if (priority === undefined && pinToTop === undefined) {
+      throw new ApiError(400, 'Expected priority or pinToTop');
+    }
+    const result = this.state.reprioritizeTask(id, {
+      ...(priority === undefined ? {} : { priority }),
+      ...(pinToTop === undefined ? {} : { pinToTop }),
+      nowMs: Date.now(),
+    });
+    this.notify();
+    this.hooks.taskEnqueued?.();
+    return result;
+  }
+
   taskAction(id: string, action: 'defer' | 'pause' | 'resume' | 'cancel' | 'fail', data: Record<string, unknown> = {}) {
     const nowMs = Date.now();
-    if (action === 'cancel' || action === 'fail') {
-      const result = this.state.closeTask(id, action === 'cancel' ? 'cancelled' : 'failed', stringField(data, 'reason').trim(), nowMs);
+    if (action === 'cancel') {
+      return this.cancelTask(id, data);
+    }
+    if (action === 'fail') {
+      const result = this.state.closeTask(id, 'failed', stringField(data, 'reason').trim(), nowMs);
       this.notify();
       return result;
     }

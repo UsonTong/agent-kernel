@@ -1,10 +1,13 @@
 // Adapted from Enderfga/claw-orchestrator src/verify/runner.ts, bf42e42981f18c09654501d4f20d7adbcac05aac (MIT).
 // Copyright (c) 2026 enderfga. See THIRD_PARTY_NOTICES.md.
 
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { chmod, constants, copyFile, lstat, mkdir, mkdtemp, open, readdir, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
+import type { ProcessRegistry } from '../control/process-registry.js';
+import { matchRiskPaths } from '../policy/policy.js';
+import { killProcessGroup } from '../reconcile/watchdog.js';
 import type { Verdict } from '../state/state-machine.js';
 import type {
   AcceptanceContract, CommandEvidence, VerificationCheck, VerificationCheckId, VerificationCommand,
@@ -86,14 +89,49 @@ async function installEnv(file: string, args: string[], scratch: string): Promis
   };
 }
 
+const MAX_COMMAND_BUFFER = 16 * 1024 * 1024;
+
+function isBashExecutable(file: string): boolean {
+  const base = file.trim().replace(/^.*[\\/]/, '').toLowerCase();
+  return base === 'bash' || base === 'bash.exe';
+}
+
+/**
+ * Ensures every bash verification command enables `set -o pipefail` so pipelines
+ * like `cmd | tail` never mask a real non-zero exit code.
+ */
+export function enforceBashPipefail(file: string, args: readonly string[]): string[] {
+  if (!isBashExecutable(file)) return [...args];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === '--' || arg === '-c' || (arg.startsWith('-') && !arg.startsWith('--') && arg.includes('c'))) {
+      break;
+    }
+    if (arg === '-o' && args[i + 1] === 'pipefail') {
+      return [...args];
+    }
+  }
+  return ['-o', 'pipefail', ...args];
+}
+
+export interface CommandRuntimeContext {
+  processRegistry?: ProcessRegistry;
+  taskId?: string;
+  worktreePath?: string;
+  signal?: AbortSignal;
+}
+
 async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.ProcessEnv, sequence: number,
-  newTests: ReadonlySet<string>, entries: ReadonlyMap<string, TreeEntry>): Promise<CommandEvidence> {
+  newTests: ReadonlySet<string>, entries: ReadonlyMap<string, TreeEntry>, runtime?: CommandRuntimeContext): Promise<CommandEvidence> {
   const cwd = check.cwd ?? '.';
   const args = [...(check.args ?? [])];
   const timeout = check.timeoutMs ?? 120_000;
   const base = { file: check.file, args, cwd, exitCode: null, timedOut: false, stdoutTail: '', stderrTail: '' };
   let temporary: string | undefined;
   try {
+    if (runtime?.signal?.aborted) {
+      return { ...base, error: 'Verification aborted' };
+    }
     if (isAbsolute(cwd) || !isInside(tree, resolve(tree, cwd))) throw new Error('Acceptance command cwd is outside the clean checkout');
     const directory = await realpath(resolve(tree, cwd));
     if (!isInside(tree, directory)) throw new Error('Acceptance command cwd resolves outside the clean checkout');
@@ -115,14 +153,119 @@ async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.
     // Node cannot exec a .bat directly. Never interpolate arbitrary arguments into cmd.
     const gradle = process.platform === 'win32' && check.file === 'gradlew.bat';
     if (gradle && argv.some((arg) => !/^[a-zA-Z0-9_.=-]+$/.test(arg))) throw new Error('Invalid Gradle argument');
+    const spawnFile = gradle ? process.env.ComSpec! : check.file;
+    const spawnArgs = gradle ? ['/d', '/c', '.\\gradlew.bat', ...argv] : enforceBashPipefail(check.file, argv);
     const result = await new Promise<CommandEvidence>((complete) => {
-      execFile(gradle ? process.env.ComSpec! : check.file, gradle ? ['/d', '/c', '.\\gradlew.bat', ...argv] : argv, { cwd: directory, env: childEnv, windowsHide: true, timeout, maxBuffer: 16 * 1024 * 1024 },
-        (error, stdout, stderr) => complete({
-          ...base, exitCode: error ? typeof error.code === 'number' ? error.code : null : 0,
-          timedOut: error?.killed === true, stdoutTail: tail(stdout), stderrTail: tail(stderr),
-          // execFile errors include the raw command and captured stderr. Keep that output in its bounded evidence fields.
-          ...(error && typeof error.code !== 'number' ? { error: String(error.code ?? error.signal ?? 'process error') } : {}),
-        }));
+      const child = spawn(spawnFile, spawnArgs, {
+        cwd: directory,
+        env: childEnv,
+        detached: process.platform !== 'win32',
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdoutBuf: Buffer = Buffer.alloc(0);
+      let stderrBuf: Buffer = Buffer.alloc(0);
+      let stdoutLen = 0;
+      let stderrLen = 0;
+      let timedOut = false;
+      let aborted = false;
+      let maxBufferExceeded = false;
+      let settled = false;
+      let killPromise: Promise<void> | undefined;
+
+      const killChildTree = () => {
+        if (killPromise || !child.pid) return;
+        killPromise = killProcessGroup(child.pid, 500).catch(() => undefined);
+      };
+
+      const abortController = new AbortController();
+      const unregister = runtime?.processRegistry && runtime.taskId
+        ? runtime.processRegistry.register({
+            taskId: runtime.taskId,
+            kind: 'verify',
+            ...(child.pid === undefined ? {} : { pid: child.pid }),
+            child,
+            ...(runtime.worktreePath ? { worktreePath: runtime.worktreePath } : {}),
+            abortController,
+          })
+        : undefined;
+
+      const onAbort = () => {
+        aborted = true;
+        killChildTree();
+      };
+      abortController.signal.addEventListener('abort', onAbort, { once: true });
+      runtime?.signal?.addEventListener('abort', onAbort, { once: true });
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        killChildTree();
+      }, timeout);
+      timer.unref();
+
+      const finishRun = (payload: CommandEvidence) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        abortController.signal.removeEventListener('abort', onAbort);
+        runtime?.signal?.removeEventListener('abort', onAbort);
+        unregister?.();
+        complete(payload);
+      };
+
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdoutLen += chunk.length;
+        if (stdoutLen > MAX_COMMAND_BUFFER) {
+          maxBufferExceeded = true;
+          killChildTree();
+          return;
+        }
+        stdoutBuf = Buffer.concat([stdoutBuf, chunk]).subarray(-65_536);
+      });
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderrLen += chunk.length;
+        if (stderrLen > MAX_COMMAND_BUFFER) {
+          maxBufferExceeded = true;
+          killChildTree();
+          return;
+        }
+        stderrBuf = Buffer.concat([stderrBuf, chunk]).subarray(-65_536);
+      });
+
+      child.once('error', (error: NodeJS.ErrnoException) => {
+        finishRun({
+          ...base,
+          exitCode: null,
+          timedOut: false,
+          stdoutTail: tail(stdoutBuf.toString('utf8')),
+          stderrTail: tail(stderrBuf.toString('utf8')),
+          error: String(error.code ?? error.message ?? 'process error'),
+        });
+      });
+
+      child.once('close', (code, signal) => {
+        const finalize = () => {
+          const errorField = aborted
+            ? { error: 'Verification aborted' }
+            : maxBufferExceeded
+              ? { error: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' }
+              : timedOut
+                ? { error: String(signal ?? 'SIGTERM') }
+                : code === null
+                  ? { error: String(signal ?? 'process error') }
+                  : {};
+          finishRun({
+            ...base,
+            exitCode: timedOut || aborted || maxBufferExceeded ? null : code,
+            timedOut,
+            stdoutTail: tail(stdoutBuf.toString('utf8')),
+            stderrTail: tail(stderrBuf.toString('utf8')),
+            ...errorField,
+          });
+        };
+        if (killPromise) void killPromise.finally(finalize);
+        else finalize();
+      });
     });
     const testRun = vitest ? await readVitestBaseline(vitest.report, result.exitCode, check.knownVitestFailures!, newTests)
       : node ? await node.read(result.exitCode) : await wrapped?.(result.exitCode);
@@ -254,7 +397,7 @@ export interface CleanCommandScope {
 export async function runCleanCommands(
   git: VerificationGit, entries: ReadonlyMap<string, TreeEntry>, commands: readonly VerificationCommand[],
   directory: string, hooks: string, results: CommandEvidence[], newTests: ReadonlySet<string> = new Set(),
-  scope?: CleanCommandScope,
+  scope?: CleanCommandScope, runtime?: CommandRuntimeContext,
 ): Promise<void> {
   const tree = join(directory, 'tree');
   // A unique home avoids matching common source terms in repository privacy checks.
@@ -273,6 +416,7 @@ export async function runCleanCommands(
       scope ? shouldRunCommand(command, scope.changedPaths, newTests, scope.alwaysFullPaths) : true);
     const maxConcurrency = parallelMax();
     for (let index = 0; index < commands.length; ) {
+      if (runtime?.signal?.aborted) break;
       const command = commands[index]!;
       const group = command.parallelGroup;
       if (group) {
@@ -288,17 +432,19 @@ export async function runCleanCommands(
         const workers = Math.min(maxConcurrency, queue.length);
         await Promise.all(Array.from({ length: workers }, async () => {
           while (cursor < queue.length) {
+            if (runtime?.signal?.aborted) break;
             const k = queue[cursor]!;
             cursor += 1;
             const cmdTmp = join(scratch, `tmp-${k}`);
             await mkdir(cmdTmp, { mode: 0o700 });
             const childEnv = { ...env, TMPDIR: cmdTmp, TEMP: cmdTmp, TMP: cmdTmp };
-            batchResults[k - index] = await runCommand(commands[k]!, tree, childEnv, k, newTests, entries);
+            batchResults[k - index] = await runCommand(commands[k]!, tree, childEnv, k, newTests, entries, runtime);
           }
         }));
         let shouldBreak = false;
         for (let offset = 0; offset < batchResults.length; offset += 1) {
-          const res = batchResults[offset]!;
+          const res = batchResults[offset];
+          if (!res) { shouldBreak = true; continue; }
           results.push(res);
           if (!passedCommand(res) && !commands[index + offset]!.continueAfterFailure) shouldBreak = true;
         }
@@ -311,7 +457,7 @@ export async function runCleanCommands(
         index += 1;
         continue;
       }
-      const result = await runCommand(command, tree, env, index, newTests, entries);
+      const result = await runCommand(command, tree, env, index, newTests, entries, runtime);
       results.push(result);
       if (!passedCommand(result) && !command.continueAfterFailure) break;
       index += 1;
@@ -403,20 +549,41 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     setCheck('passed', 'Sensitive configuration is intact');
 
     current = 'protected_files';
-    const protectedFiles = await checkProtectedFiles(git, baseTree, headTree, contract.protectedPaths);
+    // V2: legacy contract.protectedPaths are softened into riskPaths escalation rather than hard-blocking edits.
+    // Structural guards (baseline tests, pinnedGitlinks, pinnedDependencyLinks) remain enforced.
+    const protectedFiles = await checkProtectedFiles(git, baseTree, headTree, []);
     evidence.protectedFingerprints = protectedFiles.fingerprints;
     if (protectedFiles.changed.length) return finish('falsified', 'Protected tests, fixtures or verification configuration changed', protectedFiles.changed);
-    setCheck('passed', 'Protected file SHA-256 fingerprints match the baseline');
+    const escalatedByRiskPaths = matchRiskPaths(changed, {
+      ...(request.projectId ? { projectId: request.projectId } : {}),
+      ...(contract.riskPaths ? { contractRiskPaths: contract.riskPaths } : {}),
+      ...(contract.protectedPaths ? { legacyProtectedPaths: contract.protectedPaths } : {}),
+      ...(request.policy ? { policy: request.policy } : {}),
+    });
+    if (escalatedByRiskPaths.length) {
+      evidence.escalatedByRiskPaths = escalatedByRiskPaths;
+      evidence.reviewMode = 'strict_v2';
+      setCheck('passed', `Risk paths touched (${escalatedByRiskPaths.length}); escalated to strict V2 review without blocking edits`, escalatedByRiskPaths);
+    } else {
+      evidence.reviewMode = verifyProfile;
+      setCheck('passed', 'Protected file SHA-256 fingerprints match the baseline');
+    }
 
     current = 'source_test_refs';
-    const suspicious = await checkSourceTestRefs(git, baseTree, headTree, changed);
-    if (suspicious.length) return finish('falsified', suspicious.map(({ path, label, line }) => `${path}:${line} (${label})`).join(', '),
-      [...new Set(suspicious.map(({ path }) => path))]);
-    setCheck('passed', 'Production changes introduced no detected test-specific branches or references');
+    if (request.enableLegacyTamperCheck === true) {
+      const suspicious = await checkSourceTestRefs(git, baseTree, headTree, changed);
+      if (suspicious.length) return finish('falsified', suspicious.map(({ path, label, line }) => `${path}:${line} (${label})`).join(', '),
+        [...new Set(suspicious.map(({ path }) => path))]);
+      setCheck('passed', 'Production changes introduced no detected test-specific branches or references');
+    } else {
+      evidence.tamperGateRetired = true;
+      setCheck('passed', 'Regex tamper gate retired in V2 (replaced by deterministic tests and tiered review)');
+    }
 
     current = 'clean_commands';
     let pending: string[] = [];
-    const docsOnly = isDocsOnlyDiff(changed)
+    const docsOnly = escalatedByRiskPaths.length === 0
+      && isDocsOnlyDiff(changed)
       && protectedFiles.addedTests.length === 0
       && changed.every((path) => {
         const entry = headTree.get(path);
@@ -431,6 +598,12 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
       const scope: CleanCommandScope = {
         changedPaths: changed,
         ...(contract.alwaysFullPaths ? { alwaysFullPaths: contract.alwaysFullPaths } : {}),
+      };
+      const runtime: CommandRuntimeContext = {
+        ...(request.processRegistry ? { processRegistry: request.processRegistry } : {}),
+        ...(request.taskId ? { taskId: request.taskId } : {}),
+        worktreePath: resolve(request.repoPath),
+        ...(request.signal ? { signal: request.signal } : {}),
       };
       if (request.executeClean) {
         const activeFlags = contract.commands.map((command) =>
@@ -451,7 +624,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
           }
         }
       } else {
-        await runCleanCommands(git, headTree, contract.commands, directory, hooks, evidence.commands, newTests, scope);
+        await runCleanCommands(git, headTree, contract.commands, directory, hooks, evidence.commands, newTests, scope, runtime);
       }
       const failure = evidence.commands.find((command) => !passedCommand(command));
       if (failure?.timedOut) return finish('unverified', 'Acceptance command timed out');
@@ -466,7 +639,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     }
 
     current = 'cross_model_review';
-    if (verifyProfile === 'fast') {
+    if (verifyProfile === 'fast' && escalatedByRiskPaths.length === 0) {
       const fastDetail = 'Fast verify profile: skipped second-model review after all deterministic gates passed';
       evidence.review.summary = fastDetail;
       if (pending.length) {

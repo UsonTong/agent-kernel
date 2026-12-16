@@ -2,8 +2,11 @@ export { Ledger } from './ledger/ledger.js';
 export { restoreFromBackup, verifyBackup } from './ledger/backup.js';
 export type { BackupVerification } from './ledger/backup.js';
 export type { EventInput, EventQuery, JsonValue, LedgerEvent } from './ledger/events.js';
-export { TaskStateMachine } from './state/state-machine.js';
-export type { ExecutionInput, LeaseWriteOptions, TaskLeaseState, TransitionOptions, Verdict } from './state/state-machine.js';
+export { TaskStateMachine, SIGNAL_KINDS, SIGNAL_STATUSES } from './state/state-machine.js';
+export type {
+  ExecutionInput, ForceCancelReceipt, ForceCancelResult, LeaseWriteOptions, ReprioritizeResult,
+  SignalKind, SignalStatus, TaskLeaseState, TaskSignalRecord, TransitionOptions, Verdict,
+} from './state/state-machine.js';
 export { LEASED_TASK_STATUSES, TASK_STATUSES, TASK_TRANSITIONS } from './state/status.js';
 export type { TaskStatus } from './state/status.js';
 export {
@@ -38,7 +41,19 @@ export type {
   ReviewEvidence, ReworkDecision, VerificationCheck, VerificationCheckId, VerificationCommand, VerificationEvidence,
   VerificationResult, VerifyCommitRequest, VerifyProfile,
 } from './verify/contract.js';
-export { isDocsOnlyDiff, shouldForceFullVerification, shouldRunCommand, verifyCommit } from './verify/runner.js';
+export { enforceBashPipefail, isDocsOnlyDiff, shouldForceFullVerification, shouldRunCommand, verifyCommit } from './verify/runner.js';
+export {
+  createDefaultPolicy, DEFAULT_POLICY, DEFAULT_RISK_PATHS, evaluateCommandPolicy, HARD_DENY_RULE_IDS,
+  KernelPolicySchema, matchRiskPaths, parsePolicy, PolicyStore, TRUST_MODES,
+} from './policy/policy.js';
+export type {
+  CommandPolicyContext, CommandPolicyDecision, HardDenyRuleId, KernelPolicy, MatchRiskPathsOptions,
+  SessionGrant, TrustMode,
+} from './policy/policy.js';
+export { cleanupWorktreeIndexLocks, ProcessRegistry } from './control/process-registry.js';
+export type {
+  ProcessKind, RegisteredProcess, RegisteredProcessInput, TerminateTaskOptions, TerminationReport,
+} from './control/process-registry.js';
 export { WorktreeWriterLock, WorktreeBusyError, InvalidWorktreeWriterError } from './handoff/writer-lock.js';
 export type { WriterCredentials, WorktreeWriteLease } from './handoff/writer-lock.js';
 export { createWipCheckpoint } from './handoff/checkpoint.js';

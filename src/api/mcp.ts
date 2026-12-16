@@ -6,11 +6,24 @@ const num = { type: 'integer' };
 const obj = { type: 'object' };
 
 function tools(service: KernelApiService) {
-  function tool(description: string, properties: Record<string, object>, required: string[], call: (a: Record<string, unknown>) => unknown) {
+  function tool(description: string, properties: Record<string, object>, required: string[], call: (a: Record<string, unknown>) => unknown | Promise<unknown>) {
     return { description, inputSchema: { type: 'object', properties, required }, call };
   }
   return new Map(Object.entries({
     kernel_status: tool('Read kernel health and counts', {}, [], () => service.health()),
+    get_policy: tool('Read the active declarative permission policy', {}, [], () => service.getPolicy()),
+    update_policy: tool('Validate and update the declarative permission policy with an audit event', {
+      version: num,
+      trustMode: { type: 'string', enum: ['trusted-fast', 'balanced', 'strict-unattended'] },
+      defaultProjectConcurrency: { ...num, minimum: 1, maximum: 6 },
+      targets: obj,
+      hardDeny: { type: 'array', items: str },
+      riskPaths: { type: 'array', items: str },
+      projectRiskPaths: obj,
+      sessionGrants: { type: 'array', items: obj },
+      policy: obj,
+      reason: str,
+    }, [], (a) => service.updatePolicy(a)),
     get_project_memory: tool('Read profile, state and decisions', { projectId: str }, ['projectId'],
       a => service.getProjectMemory(stringField(a, 'projectId'))),
     submit_request: tool('Plan a request, optionally clarifying first', { projectId: str, prompt: str,
@@ -42,8 +55,22 @@ function tools(service: KernelApiService) {
     pause_task: tool('Pause a task', { taskId: str, ownerId: str, fencingToken: num }, ['taskId'],
       (a) => service.taskAction(stringField(a, 'taskId'), 'pause', a)),
     resume_task: tool('Return a paused task to the queue', { taskId: str }, ['taskId'], (a) => service.taskAction(stringField(a, 'taskId'), 'resume')),
-    cancel_task: tool('Cancel a queued, paused or needs_decision task with an audit reason', { taskId: str, reason: str }, ['taskId', 'reason'],
-      (a) => service.taskAction(stringField(a, 'taskId'), 'cancel', a)),
+    cancel_task: tool('Force-cancel any non-terminal task with 3-stage process termination, lock cleanup and audit receipt', {
+      taskId: str, reason: str,
+    }, ['taskId'], (a) => service.cancelTask(stringField(a, 'taskId'), a)),
+    steer_task: tool('Send a real-time follow_up or steer signal to a task (optionally interrupting verification)', {
+      taskId: str,
+      message: str,
+      mode: { type: 'string', enum: ['follow_up', 'steer'] },
+      interruptVerify: { type: 'boolean' },
+    }, ['taskId', 'message'], (a) => service.steerTask(stringField(a, 'taskId'), a)),
+    reprioritize_task: tool('Atomically update priority or pin a queued/rework_queued/paused task to the top of its project queue', {
+      taskId: str,
+      priority: num,
+      pinToTop: { type: 'boolean' },
+    }, ['taskId'], (a) => service.reprioritizeTask(stringField(a, 'taskId'), a)),
+    list_task_signals: tool('List persisted control and steer signals for a task', { taskId: str }, ['taskId'],
+      (a) => service.listTaskSignals(stringField(a, 'taskId'))),
     fail_task: tool('Close a queued, paused or needs_decision task as failed with an audit reason', { taskId: str, reason: str }, ['taskId', 'reason'],
       (a) => service.taskAction(stringField(a, 'taskId'), 'fail', a)),
     list_decisions: tool('List open decisions in queue order', { projectId: str, limit: num }, [], (a) => service.listDecisions(a)),
@@ -59,7 +86,7 @@ export function rpcError(id: string | number | null, code: number, message: stri
 
 export function createMcpHandler(service: KernelApiService) {
   const available = tools(service);
-  return (body: unknown): { status: number; body?: object } => {
+  return async (body: unknown): Promise<{ status: number; body?: object }> => {
     if (!body || typeof body !== 'object' || Array.isArray(body)) return { status: 400, body: rpcError(null, -32600, 'Invalid Request') };
     const request = body as Record<string, unknown>;
     const hasId = Object.hasOwn(request, 'id');
@@ -87,7 +114,7 @@ export function createMcpHandler(service: KernelApiService) {
         if (!tool) return { status: 200, body: rpcError(id, -32602, 'Unknown tool') };
         const args = params.arguments === undefined ? {} : object(params.arguments);
         try {
-          const value = tool.call(args);
+          const value = await tool.call(args);
           return result({ content: [{ type: 'text', text: JSON.stringify(value) }] });
         } catch (error) {
           return result({ isError: true, content: [{ type: 'text', text: apiError(error).message }] });

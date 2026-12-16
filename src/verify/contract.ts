@@ -1,6 +1,8 @@
 // Adapted from Enderfga/claw-orchestrator src/verify/contract.ts, bf42e42981f18c09654501d4f20d7adbcac05aac (MIT).
 // Copyright (c) 2026 enderfga. See THIRD_PARTY_NOTICES.md.
 
+import type { ProcessRegistry } from '../control/process-registry.js';
+import type { KernelPolicy } from '../policy/policy.js';
 import type { Verdict } from '../state/state-machine.js';
 
 export const VERIFY_PROFILES = ['standard', 'fast'] as const;
@@ -28,7 +30,10 @@ export type TestIdentity = { file: string; title: string };
 /** The kernel supplies this contract from trusted project configuration. */
 export interface AcceptanceContract {
   commands: readonly VerificationCommand[];
+  /** Legacy protected paths: softened in V2 into riskPaths escalation (never hard-blocks edits). */
   protectedPaths?: readonly string[];
+  /** Project-level risk path prefixes/keywords that escalate verification to strict V2 review. */
+  riskPaths?: readonly string[];
   /** Offline gitlinks exported as empty directories, keyed by exact repository path. */
   pinnedGitlinks?: Readonly<Record<string, string>>;
   /** Exact dependency symlink paths and raw relative targets in the trusted baseline. */
@@ -76,6 +81,8 @@ export type ReviewEvidence = {
   summary?: string;
 };
 
+export type ReviewMode = 'fast' | 'standard' | 'strict_v2';
+
 export type VerificationEvidence = {
   baseCommit: string;
   headCommit: string;
@@ -87,6 +94,9 @@ export type VerificationEvidence = {
   pendingExternalTests?: string[];
   fastPath?: 'docs_only';
   verifyProfile?: VerifyProfile;
+  reviewMode?: ReviewMode;
+  escalatedByRiskPaths?: string[];
+  tamperGateRetired?: boolean;
   cleanupError?: string;
 };
 
@@ -96,7 +106,10 @@ export interface VerificationResult {
 }
 
 export function canDeliverPendingExternalTests(evidence: VerificationEvidence): boolean {
-  return (evidence.review.status === 'approved' || evidence.verifyProfile === 'fast')
+  const fastBypassAllowed = evidence.verifyProfile === 'fast'
+    && evidence.reviewMode !== 'strict_v2'
+    && (evidence.escalatedByRiskPaths?.length ?? 0) === 0;
+  return (evidence.review.status === 'approved' || fastBypassAllowed)
     && (evidence.pendingExternalTests?.length ?? 0) > 0
     && verificationCheckIds.every((id) => evidence.checks.find((check) => check.id === id)?.status === 'passed');
 }
@@ -123,10 +136,20 @@ export interface VerifyCommitRequest {
   contract: AcceptanceContract;
   authorProvider: string;
   reviewerProvider: string;
+  /** Optional project identifier for project-level policy riskPaths lookup. */
+  projectId?: string;
+  /** Optional policy snapshot used for riskPaths escalation. */
+  policy?: KernelPolicy;
   /** Opt-in emergency fallback when no distinct cross-model reviewer is available. Defaults to false. */
   allowSameProviderReview?: boolean;
-  /** Verification rigor profile: 'standard' runs second-model review; 'fast' runs all deterministic gates and skips second-model review. */
+  /** Verification rigor profile: 'standard' runs second-model review; 'fast' runs all deterministic gates and skips second-model review unless escalated by riskPaths. */
   verifyProfile?: VerifyProfile;
+  /** Opt-in legacy regex tamper check (retired and disabled by default in V2). */
+  enableLegacyTamperCheck?: boolean;
+  /** Optional process registry + taskId so running verification subprocesses can be force-stopped on cancel/steer. */
+  processRegistry?: ProcessRegistry;
+  taskId?: string;
+  signal?: AbortSignal;
   reviewer?: CrossModelReviewer;
   executeClean?: (head: string, commands: readonly VerificationCommand[], addedTests: readonly string[]) => Promise<CommandEvidence[]>;
   tempRoot?: string;
