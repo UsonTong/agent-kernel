@@ -5,10 +5,11 @@ import { request } from 'node:http';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
-import { startKernel } from '../src/cli.js';
+import { buildLocalOrcaOptions, startKernel } from '../src/cli.js';
 import {
-  ADHOC_PROJECT_ID, createDefaultPolicy, createKernelApiServer, ObservableLedger,
-  Scheduler, TaskStateMachine, verifyCommit, WorkspaceManager, type KernelApiOptions,
+  ADHOC_PROJECT_ID, Autopilot, createDefaultPolicy, createKernelApiServer, ObservableLedger,
+  OrcaAdapter, OrcaReconcileClient, Reconciler, Scheduler, TaskStateMachine, verifyCommit,
+  WorkspaceManager, type KernelApiOptions, type OrcaCommandRunner,
 } from '../src/index.js';
 
 const execFileAsync = promisify(execFile);
@@ -511,14 +512,168 @@ test('cutover-to-windows-v2.ps1 -DryRun and rollback-to-wsl-v1.ps1 -DryRun parse
   assert.equal(cutoverReport.migrationCheck.integrityCheck, 'ok');
   assert.deepEqual(cutoverReport.migrationCheck.tables, ['project_rules', 'signals', 'task_artifacts', 'task_edges']);
   assert.equal(cutoverReport.migrationCheck.adhocProvisioned, true);
+  assert.match(String(cutoverReport.clientJsonPath), /client\.json$/i);
+  assert.match(String(cutoverReport.runtimeDir), /runtime$/i);
+  assert.match(String(cutoverReport.runtimeBackupDir), /runtime\.bak-/i);
+  assert.ok(String(cutoverReport.resolvedOrcaBin).length > 0);
+  const activeProjects = String(cutoverReport.autopilotProjects).split(',');
+  assert.ok(activeProjects.includes('demo-app'));
+  assert.ok(activeProjects.includes('aigc-canvas-studio'));
+  assert.ok(activeProjects.includes('adhoc'));
+  assert.equal(cutoverReport.launcherPreviewEnv.KERNEL_MODEL_SETTINGS_PATH, 'C:\\Users\\SC990785\\.orca\\bots\\bot-3\\model-config.json');
+  assert.equal(cutoverReport.launcherPreviewEnv.KERNEL_AUTOPILOT_REVIEWERS, 'claude,antigravity,codex');
+  assert.equal(cutoverReport.launcherPreviewEnv.KERNEL_AUTOPILOT_FALLBACK_PROVIDERS, 'codex,claude,antigravity');
+  assert.equal(cutoverReport.launcherPreviewEnv.KERNEL_AUTOPILOT_ALLOW_SAME_PROVIDER_REVIEW_FALLBACK, '1');
+  assert.equal(cutoverReport.launcherPreviewEnv.KERNEL_AUTOPILOT_MAX_PER_PROVIDER, '3');
+  assert.equal(cutoverReport.runtimeSyncCheck.ok, true);
+  assert.ok(cutoverReport.runtimeSyncCheck.syncedDeps.includes('zod'));
 
   // Run rollback -DryRun
   const rollbackRun = await execFileAsync('powershell.exe', [
     '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', rollbackScript, '-DryRun',
+    '-BackupRuntimeDir', 'C:\\Users\\SC990785\\.config\\agent-kernel\\runtime.bak-test',
   ], { windowsHide: true, timeout: 15_000 });
   const rollbackReport = JSON.parse(rollbackRun.stdout);
   assert.equal(rollbackReport.ok, true);
   assert.equal(rollbackReport.dryRun, true);
   assert.equal(rollbackReport.touchedLiveSystem, false);
-  t.diagnostic(`cutover-dryrun ok=true tables=${cutoverReport.migrationCheck.tables.join(',')} rollback-dryrun ok=true`);
+  assert.match(String(rollbackReport.clientJsonPath), /client\.json$/i);
+  assert.match(String(rollbackReport.runtimeDir), /runtime$/i);
+  assert.match(String(rollbackReport.backupRuntimeDir), /runtime\.bak-test$/i);
+  t.diagnostic(`cutover-dryrun ok=true projects=${cutoverReport.autopilotProjects} rollback-dryrun ok=true`);
+});
+
+test('windows-native mode omits --environment on local Orca CLI and treats win-native as local in Autopilot and Reconciler', async (t) => {
+  // 1. buildLocalOrcaOptions omits environment for windows-native, keeps wsl-local for wsl-legacy
+  const nativeOpts = buildLocalOrcaOptions({ runtimeMode: 'windows-native', orcaBin: 'C:\\orca\\orca.exe' });
+  assert.deepEqual(nativeOpts, { executable: 'C:\\orca\\orca.exe' });
+  assert.equal('environment' in nativeOpts, false);
+
+  const wslOpts = buildLocalOrcaOptions({ runtimeMode: 'wsl-legacy', orcaBin: 'orca-ide' });
+  assert.deepEqual(wslOpts, { executable: 'orca-ide', environment: 'wsl-local' });
+
+  const recordedArgs: string[][] = [];
+  const root = mkdtempSync(join(process.cwd(), '.test-tmp-v2-winnative-local-'));
+  const repo = join(root, 'repo');
+  mkdirSync(repo);
+  const ledger = new ObservableLedger(join(root, 'ledger.sqlite'));
+  t.after(() => {
+    ledger.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const git = (...args: string[]) => execFileSync('git', [
+    '-c', 'core.autocrlf=false', '-c', 'commit.gpgsign=false', '-c', 'user.name=test', '-c', 'user.email=test@local',
+    '-C', repo, ...args,
+  ], { encoding: 'utf8', windowsHide: true }).trim();
+  git('init', '--quiet', '--initial-branch=main');
+  writeFileSync(join(repo, 'README.md'), '# win-native local test\n');
+  git('add', '-A');
+  git('commit', '--quiet', '-m', 'init');
+
+  let startedDispatch = false;
+  const fakeRunner: OrcaCommandRunner = {
+    async run(args) {
+      recordedArgs.push([...args]);
+      if (args[0] === 'terminal' && args[1] === 'create') {
+        return { terminal: { handle: 'term-mailbox-1' } };
+      }
+      if (args[0] === 'repo' && args[1] === 'list') {
+        return { repos: [{ id: 'repo-win-1', path: repo }] };
+      }
+      if (args[0] === 'worktree' && args[1] === 'show') {
+        return { worktree: { id: 'wt-1', path: repo, branch: 'refs/heads/ak-win-task-1' } };
+      }
+      if (args[0] === 'orchestration' && args[1] === 'worker-list') {
+        return {
+          workers: startedDispatch
+            ? [{ dispatchId: 'disp-win-1', runId: 'run-win-1', liveness: 'live' }]
+            : [],
+        };
+      }
+      if (args[0] === 'orchestration' && args[1] === 'check') {
+        return { messages: [] };
+      }
+      if (args[0] === 'orchestration' && args[1] === 'worker-start') {
+        startedDispatch = true;
+        return {
+          dispatchId: 'disp-win-1',
+          runId: 'run-win-1',
+          state: 'running',
+          workspace: `repo-win-1::${repo}`,
+        };
+      }
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        return { worktrees: [] };
+      }
+      return {};
+    },
+  };
+
+  // Verify wsl-legacy still includes --environment wsl-local
+  const wslRecorded: string[][] = [];
+  const wslClient = new OrcaReconcileClient({
+    ...wslOpts,
+    runner: {
+      async run(args) {
+        wslRecorded.push([...args]);
+        return { workers: [] };
+      },
+    },
+  });
+  await wslClient.listWorkers();
+  assert.ok(wslRecorded[0]?.includes('--environment'));
+  assert.ok(wslRecorded[0]?.includes('wsl-local'));
+
+  // 2. Register win-native project WITHOUT projectOrigins / orcaRepo / remote targets
+  ledger.db.prepare(`INSERT INTO projects
+    (id, name, repo_path, default_branch, verify_command, max_concurrency, execution_environment, contract_json, created_at, updated_at)
+    VALUES ('win-proj', 'Win Native Project', ?, 'main', 'none', 2, 'win-native', ?, 1000, 1000)`)
+    .run(repo, JSON.stringify({ commands: [{ file: process.execPath, args: ['-e', 'process.exit(0)'] }] }));
+  ledger.db.prepare(`INSERT INTO tasks
+    (id, project_id, title, spec_json, created_at, updated_at)
+    VALUES ('win-task-1', 'win-proj', 'Local Windows dispatch', ?, 1000, 1000)`)
+    .run(JSON.stringify({ goal: 'Verify win-native stays local', acceptance: ['no remote error'] }));
+
+  const localOrca = new OrcaAdapter({
+    ...nativeOpts,
+    runner: fakeRunner,
+    mailboxWorktree: `path:${repo}`,
+    mailboxTitle: 'kernel-autopilot-mailbox',
+  });
+  const autopilotErrors: string[] = [];
+  const autopilot = new Autopilot(ledger, localOrca, {
+    projectIds: ['win-proj'],
+    localEnvironment: 'win-native',
+    mailboxWorktree: `path:${repo}`,
+    onError: (err) => autopilotErrors.push(err instanceof Error ? err.message : String(err)),
+  });
+
+  const pass = await autopilot.tick();
+  await autopilot.idle();
+  assert.deepEqual(pass.errors, [], `Unexpected autopilot errors: ${JSON.stringify(pass.errors)}`);
+  assert.deepEqual(autopilotErrors, [], `Unexpected onError callbacks: ${JSON.stringify(autopilotErrors)}`);
+  assert.deepEqual(pass.dispatched, ['win-task-1']);
+
+  const taskAfter = ledger.db.prepare('SELECT status FROM tasks WHERE id = ?').get('win-task-1') as { status: string } | undefined;
+  assert.equal(taskAfter?.status, 'running');
+  const execAfter = ledger.db.prepare('SELECT execution_environment AS env, dispatch_id AS dispatchId FROM executions WHERE task_id = ?').get('win-task-1') as { env: string; dispatchId: string | null } | undefined;
+  assert.equal(execAfter?.env, 'win-native');
+  assert.equal(execAfter?.dispatchId, 'disp-win-1');
+
+  // Reconciler with localEnvironment='win-native' also uses local client without --environment
+  const reconcileErrors: string[] = [];
+  const reconcileClient = new OrcaReconcileClient({ ...nativeOpts, runner: fakeRunner });
+  const reconciler = new Reconciler(ledger, reconcileClient, {
+    localEnvironment: 'win-native',
+    onError: (err) => reconcileErrors.push(err instanceof Error ? err.message : String(err)),
+  });
+  await reconciler.tick();
+  assert.deepEqual(reconcileErrors, []);
+
+  // Assert NO local Orca CLI invocation ever passed --environment (especially never --environment win-native)
+  assert.ok(recordedArgs.length > 0);
+  for (const args of recordedArgs) {
+    assert.equal(args.includes('--environment'), false, `Unexpected --environment in local win-native args: ${JSON.stringify(args)}`);
+  }
 });

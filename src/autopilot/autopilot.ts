@@ -52,6 +52,8 @@ export interface AutopilotOptions {
   /** Only these projects are dispatched automatically. */
   projectIds: readonly string[];
   targets?: ReadonlyMap<string, { orca: AutopilotOrca; host: HostRunner; mailboxWorktree: string }>;
+  /** Local execution environment handled directly by the primary Orca client ('wsl-local' or 'win-native'). */
+  localEnvironment?: string;
   projectOrigins?: ReadonlyMap<string, ProjectOrigin>;
   modelSettingsPath?: string;
   ownerId?: string;
@@ -192,6 +194,7 @@ export function verdictReasons(evidence: VerificationEvidence): string[] {
 /** Drives enabled projects from queued to done, failed or a decision card without manual commands. */
 export class Autopilot {
   readonly ownerId: string;
+  readonly localEnvironment: string;
   private readonly state: TaskStateMachine;
   private readonly planner: Planner;
   private readonly scheduler: Scheduler;
@@ -213,6 +216,7 @@ export class Autopilot {
 
   constructor(private readonly ledger: Ledger, private readonly orca: AutopilotOrca, private readonly options: AutopilotOptions) {
     this.ownerId = options.ownerId ?? 'kernel-autopilot';
+    this.localEnvironment = options.localEnvironment ?? 'wsl-local';
     this.clock = options.clock ?? Date.now;
     this.leaseDurationMs = options.leaseDurationMs ?? 15 * 60_000;
     this.intervalMs = options.intervalMs ?? 20_000;
@@ -277,7 +281,7 @@ export class Autopilot {
   }
 
   /** Protocol-level cancel hook invoked at T=0s when an active task is cancelled via API/MCP. */
-  async cancelDispatch(dispatchId: string, executionEnvironment = 'wsl-local'): Promise<void> {
+  async cancelDispatch(dispatchId: string, executionEnvironment = this.localEnvironment): Promise<void> {
     const orca = this.client(executionEnvironment);
     await orca.stopWorker(dispatchId).catch(() => undefined);
     await orca.releaseWorker(dispatchId).catch(() => undefined);
@@ -292,7 +296,7 @@ export class Autopilot {
     dispatchId: string;
     executionEnvironment?: string;
   }): Promise<{ delivered: boolean; detail?: string }> {
-    const orca = this.client(input.executionEnvironment ?? 'wsl-local');
+    const orca = this.client(input.executionEnvironment ?? this.localEnvironment);
     if (orca.steerDispatch) {
       await orca.steerDispatch(input.dispatchId, input.message, input.mode);
       return { delivered: true, detail: `Delivered via structured steer adapter (${input.mode})` };
@@ -361,8 +365,12 @@ export class Autopilot {
     };
   }
 
-  private client(environment = 'wsl-local'): AutopilotOrca {
-    if (environment === 'wsl-local') return this.orca;
+  private isLocalEnvironment(environment?: string): boolean {
+    return !environment || environment === this.localEnvironment;
+  }
+
+  private client(environment = this.localEnvironment): AutopilotOrca {
+    if (this.isLocalEnvironment(environment)) return this.orca;
     const target = this.options.targets?.get(environment);
     if (!target) throw new Error('Unconfigured execution environment: ' + environment);
     return target.orca;
@@ -441,13 +449,13 @@ export class Autopilot {
   private async restoreMailbox(): Promise<void> {
     if (this.mailboxChecked) return;
     this.mailboxChecked = true;
-    await Promise.all(['wsl-local', ...(this.options.targets?.keys() ?? [])].map((environment) =>
+    await Promise.all([this.localEnvironment, ...(this.options.targets?.keys() ?? [])].map((environment) =>
       this.adoptMailbox(environment).catch((error: unknown) => this.options.onError?.(error))));
   }
 
   private async adoptMailbox(environment: string): Promise<void> {
     const orca = this.client(environment);
-    const key = environment === 'wsl-local' ? this.ownerId : this.ownerId + '/' + environment;
+    const key = this.isLocalEnvironment(environment) ? this.ownerId : this.ownerId + '/' + environment;
     const worktree = this.options.targets?.get(environment)?.mailboxWorktree ?? this.options.mailboxWorktree;
     if (!orca.adoptMailboxTerminal || !worktree) return;
     const last = this.ledger.db.prepare(`SELECT json_extract(payload_json,'$.handle') AS handle, json_extract(payload_json,'$.worktree') AS worktree
@@ -462,7 +470,7 @@ export class Autopilot {
 
   private async rememberMailbox(environment: string): Promise<void> {
     const orca = this.client(environment);
-    const key = environment === 'wsl-local' ? this.ownerId : this.ownerId + '/' + environment;
+    const key = this.isLocalEnvironment(environment) ? this.ownerId : this.ownerId + '/' + environment;
     const worktree = this.options.targets?.get(environment)?.mailboxWorktree ?? this.options.mailboxWorktree;
     if (!orca.mailboxTerminalHandle || !worktree) return;
     const handle = await orca.mailboxTerminalHandle();
@@ -637,7 +645,7 @@ export class Autopilot {
     const execution: ExecutionInput = { id: `${task.taskId}/${plan.task.fencingToken}`, executionEnvironment: task.executionEnvironment, provider: plan.provider, model: plan.model ?? null,
       status: 'starting', startedAt, summary: { route: route.source, ...(route.fallbackFrom ? { fallbackFrom: route.fallbackFrom } : {}) } };
     const origin = this.options.projectOrigins?.get(task.projectId);
-    const remote = task.executionEnvironment !== 'wsl-local';
+    const remote = !this.isLocalEnvironment(task.executionEnvironment);
     let baseline: Awaited<ReturnType<typeof syncProjectBaseline>> | undefined;
     if (origin) {
       try {
@@ -723,7 +731,7 @@ export class Autopilot {
             model: plan.model ?? null, effort: plan.effort ?? null, routeSource: route.source, fallbackFrom: route.fallbackFrom ?? null,
             executionEnvironment: task.executionEnvironment, kind: spec.kind, branch, worktreePath, baseBranch, baseCommit, attempt, ...(baseline ? { baseline } : {}) } });
       });
-      if (task.executionEnvironment === 'wsl-local') {
+      if (this.isLocalEnvironment(task.executionEnvironment)) {
         await this.cleanupWorktrees(task.taskId, plan.task.fencingToken);
       }
     } catch (error) {
@@ -875,7 +883,7 @@ export class Autopilot {
       this.credentials(task), { ...executionResult, failureClass: 'delivery_failed' }, { type: 'task.delivery_failed', payload });
     }
     if (execution.dispatchId) await this.client(execution.executionEnvironment).releaseWorker(execution.dispatchId).catch(() => undefined);
-    if (completed && execution.executionEnvironment === 'wsl-local') {
+    if (completed && this.isLocalEnvironment(execution.executionEnvironment)) {
       await this.cleanupWorktrees(task.taskId);
     }
   }
@@ -1296,7 +1304,7 @@ export class Autopilot {
     const baseCommit = execution.baseCommit;
     const host = this.options.targets?.get(execution.executionEnvironment)?.host;
     const origin = this.options.projectOrigins?.get(task.projectId);
-    if (execution.executionEnvironment !== 'wsl-local' && (!host || !origin)) throw new Error('Host runner unavailable');
+    if (!this.isLocalEnvironment(execution.executionEnvironment) && (!host || !origin)) throw new Error('Host runner unavailable');
     const readHead = () => host && origin ? importHostBranch(task.repoPath, origin, branch, this.options.tempRoot) : withKernelGit(this.options.tempRoot, (git) => git.commitOid(worktreePath, `refs/heads/${branch}`));
     const headCommit = branch ? await readHead().catch(() => null) : null;
     this.ledger.appendEvent({ ts: this.clock(), entityType: 'task', entityId: taskId, taskId, fencingToken: task.fencingToken,

@@ -111,7 +111,8 @@ export class Planner {
     let repo: string | undefined;
     try {
       const orca = this.client(r.environment);
-      const remote = r.environment !== 'wsl-local';
+      const localEnv = this.options.localEnvironment ?? 'wsl-local';
+      const remote = r.environment !== localEnv;
       if (remote && (!origin || !project.selector)) throw new Error('Missing host origin');
       const source = remote ? origin!.repoPath : project.repo;
       repo = await orca.findRepoId(source, project.selector ?? undefined);

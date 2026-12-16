@@ -4,15 +4,18 @@
 
 .DESCRIPTION
   Executes the zero-data-loss cutover checklist:
-    1. Pre-flight: verify Node 22+, built dist/, and confirm WSL kernel has 0 active tasks / 0 leases.
+    1. Pre-flight: verify Node 22+, built dist/, read bearer token from client.json, and confirm WSL kernel has 0 active tasks.
     2. Backup: VACUUM INTO backup of /srv/kernel/data/ledger.sqlite + PRAGMA integrity_check=ok (WSL files preserved).
-    3. Migrate: copy backup to Windows target ledger, run v3+v4 migrations (signals, task_edges, task_artifacts),
+    3. Migrate: copy backup to Windows target ledger, run v3+v4 migrations (signals, task_edges, task_artifacts, project_rules),
        write default policy.json, switch registered projects to execution_environment='win-native' and native
        Windows repo_path (via optional -ProjectPathMapJson), ensure built-in 'adhoc' project exists,
-       upgrade max_concurrency=1 -> 2 while preserving aigc-canvas-studio=3, and verify integrity_check=ok.
+       upgrade max_concurrency=1 -> 2 while preserving aigc-canvas-studio=3, collect all active project IDs,
+       and verify integrity_check=ok.
     4. Stop WSL agent-kernel.service (preserving all WSL data and backups).
-    5. Register & start Windows scheduled task AgentKernelWinV2 (KERNEL_RUNTIME_MODE=windows-native, port 7420).
-    6. Backup & update C:\Users\SC990785\.config\agent-kernel\runtime.
+    5. Backup C:\Users\SC990785\.config\agent-kernel\runtime directory to runtime.bak-<ts> and sync newly built
+       dist/, package.json, and runtime dependencies into C:\Users\SC990785\.config\agent-kernel\runtime\.
+    6. Generate start-kernel-win-v2.ps1 with full Windows-native env vars (KERNEL_ORCA_BIN, KERNEL_AUTOPILOT_PROJECTS,
+       KERNEL_MODEL_SETTINGS_PATH, reviewer/fallback/concurrency settings) and register/start AgentKernelWinV2.
     7. Verify GET /health (runtimeMode=windows-native) and GET /api/policy.
 
   With -DryRun, ZERO live services, ZERO /srv/kernel files, ZERO real %LOCALAPPDATA%\agent-kernel files,
@@ -30,6 +33,8 @@ param(
   [string]$WindowsDataDir = "",
   [string]$RuntimeConfigDir = "C:\Users\SC990785\.config\agent-kernel",
   [string]$ProjectPathMapJson = "",
+  [string]$OrcaBin = "",
+  [string]$ModelSettingsPath = "C:\Users\SC990785\.orca\bots\bot-3\model-config.json",
   [string]$TaskName = "AgentKernelWinV2",
   [int]$Port = 7420
 )
@@ -60,6 +65,10 @@ if (-not (Test-Path $migrateJs)) {
 }
 
 $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$clientJsonPath = Join-Path $RuntimeConfigDir 'client.json'
+$runtimeDir = Join-Path $RuntimeConfigDir 'runtime'
+$runtimeBackupDir = Join-Path $RuntimeConfigDir ("runtime.bak-" + $timestamp)
+$runtimeCliJs = Join-Path $runtimeDir 'dist\src\cli.js'
 $steps = New-Object System.Collections.Generic.List[object]
 
 function Add-Step([string]$Name, [string]$Status, [string]$Detail) {
@@ -70,11 +79,127 @@ function Add-Step([string]$Name, [string]$Status, [string]$Detail) {
   })
 }
 
+function Escape-PsSingleQuote([string]$Value) {
+  if ($null -eq $Value) { return '' }
+  return $Value.Replace("'", "''")
+}
+
+function Resolve-OrcaBinPath([string]$ExplicitPath) {
+  if ($ExplicitPath -and $ExplicitPath.Trim()) {
+    return $ExplicitPath.Trim()
+  }
+  $candidates = New-Object System.Collections.Generic.List[string]
+  $candidates.Add('C:\Users\SC990785\AppData\Local\Programs\orca\resources\bin\orca.exe')
+  if ($env:LOCALAPPDATA) {
+    $candidates.Add((Join-Path $env:LOCALAPPDATA 'Programs\orca\resources\bin\orca.exe'))
+  }
+  if ($env:ORCA_CLI_COMMAND) {
+    $candidates.Add($env:ORCA_CLI_COMMAND.Trim())
+  }
+  foreach ($candidate in $candidates) {
+    if ($candidate -and (Test-Path $candidate -PathType Leaf)) {
+      return (Resolve-Path $candidate).Path
+    }
+  }
+  $cmd = Get-Command 'orca.exe' -ErrorAction SilentlyContinue
+  if ($cmd -and $cmd.Source) {
+    return $cmd.Source
+  }
+  $cmdFallback = Get-Command 'orca' -ErrorAction SilentlyContinue
+  if ($cmdFallback -and $cmdFallback.Source) {
+    return $cmdFallback.Source
+  }
+  return 'orca.exe'
+}
+
+function Sync-RuntimeDirectory([string]$SourceDir, [string]$TargetDir) {
+  $syncScript = @'
+const fs = require('node:fs');
+const path = require('node:path');
+
+const [sourceDir, targetDir] = process.argv.slice(2);
+const srcDist = path.join(sourceDir, 'dist');
+const srcPkg = path.join(sourceDir, 'package.json');
+if (!fs.existsSync(srcDist)) throw new Error(`Missing build directory: ${srcDist}`);
+if (!fs.existsSync(srcPkg)) throw new Error(`Missing package.json: ${srcPkg}`);
+
+fs.mkdirSync(targetDir, { recursive: true });
+const dstDist = path.join(targetDir, 'dist');
+fs.rmSync(dstDist, { recursive: true, force: true });
+fs.cpSync(srcDist, dstDist, { recursive: true, force: true });
+fs.copyFileSync(srcPkg, path.join(targetDir, 'package.json'));
+
+const lockFile = path.join(sourceDir, 'pnpm-lock.yaml');
+if (fs.existsSync(lockFile)) {
+  fs.copyFileSync(lockFile, path.join(targetDir, 'pnpm-lock.yaml'));
+}
+
+const pkg = JSON.parse(fs.readFileSync(srcPkg, 'utf8'));
+const deps = Object.keys(pkg.dependencies || {});
+const srcNodeModules = path.join(sourceDir, 'node_modules');
+const dstNodeModules = path.join(targetDir, 'node_modules');
+const syncedDeps = [];
+if (deps.length > 0 && fs.existsSync(srcNodeModules)) {
+  fs.mkdirSync(dstNodeModules, { recursive: true });
+  for (const dep of deps) {
+    const depParts = dep.split('/');
+    const srcDep = path.join(srcNodeModules, ...depParts);
+    if (!fs.existsSync(srcDep)) {
+      throw new Error(`Missing runtime dependency in source node_modules: ${srcDep}`);
+    }
+    const dstDep = path.join(dstNodeModules, ...depParts);
+    fs.mkdirSync(path.dirname(dstDep), { recursive: true });
+    fs.rmSync(dstDep, { recursive: true, force: true });
+    fs.cpSync(srcDep, dstDep, { recursive: true, force: true, dereference: true });
+    syncedDeps.push(dep);
+  }
+}
+
+process.stdout.write(JSON.stringify({ ok: true, targetDir, syncedDeps }));
+'@
+  $out = $syncScript | & $nodeExe - $SourceDir $TargetDir
+  if ($LASTEXITCODE -ne 0) {
+    throw "Failed to sync runtime directory $SourceDir -> $TargetDir (exit $LASTEXITCODE)"
+  }
+  return ($out | ConvertFrom-Json)
+}
+
+function Build-LauncherContent(
+  [string]$DataDir,
+  [string]$LedgerPath,
+  [string]$PolicyPath,
+  [int]$ListenPort,
+  [string]$Token,
+  [string]$ResolvedOrca,
+  [string]$AutopilotProjectsCsv,
+  [string]$ModelConfigPath,
+  [string]$NodePath,
+  [string]$CliEntryPath
+) {
+  $lines = @(
+    "`$env:KERNEL_RUNTIME_MODE = 'windows-native'",
+    "`$env:KERNEL_DATA_DIR = '$(Escape-PsSingleQuote $DataDir)'",
+    "`$env:KERNEL_DB_PATH = '$(Escape-PsSingleQuote $LedgerPath)'",
+    "`$env:KERNEL_POLICY_PATH = '$(Escape-PsSingleQuote $PolicyPath)'",
+    "`$env:KERNEL_PORT = '$ListenPort'",
+    "`$env:KERNEL_HOST = '127.0.0.1'",
+    "`$env:KERNEL_TOKEN = '$(Escape-PsSingleQuote $Token)'",
+    "`$env:KERNEL_ORCA_BIN = '$(Escape-PsSingleQuote $ResolvedOrca)'",
+    "`$env:KERNEL_AUTOPILOT_PROJECTS = '$(Escape-PsSingleQuote $AutopilotProjectsCsv)'",
+    "`$env:KERNEL_MODEL_SETTINGS_PATH = '$(Escape-PsSingleQuote $ModelConfigPath)'",
+    "`$env:KERNEL_AUTOPILOT_REVIEWERS = 'claude,antigravity,codex'",
+    "`$env:KERNEL_AUTOPILOT_FALLBACK_PROVIDERS = 'codex,claude,antigravity'",
+    "`$env:KERNEL_AUTOPILOT_ALLOW_SAME_PROVIDER_REVIEW_FALLBACK = '1'",
+    "`$env:KERNEL_AUTOPILOT_MAX_PER_PROVIDER = '3'",
+    "& '$(Escape-PsSingleQuote $NodePath)' '$(Escape-PsSingleQuote $CliEntryPath)' serve"
+  )
+  return ($lines -join "`r`n") + "`r`n"
+}
+
 function Invoke-V2UpgradeHelper([string]$TargetDb, [string]$PolicyOut, [string]$PathMapFile) {
   $helperScript = @'
 const fs = require('node:fs');
 const path = require('node:path');
-const { DatabaseSync } = require('node:sqlite');
 const { pathToFileURL } = require('node:url');
 
 async function run() {
@@ -107,6 +232,10 @@ async function run() {
         switched.push({ id: proj.id, fromEnv: proj.env, toEnv: 'win-native', repoPath: nextRepo });
       }
     }
+    const activeProjectIds = ledger.db
+      .prepare("SELECT id FROM projects WHERE status = 'active' ORDER BY CASE WHEN id = 'adhoc' THEN 1 ELSE 0 END, id")
+      .all()
+      .map((r) => r.id);
     const integrity = ledger.db.prepare('PRAGMA integrity_check').get()?.integrity_check;
     const tables = ledger.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('signals','task_edges','task_artifacts','project_rules') ORDER BY name")
       .all().map((r) => r.name);
@@ -117,6 +246,7 @@ async function run() {
       wave1,
       adhocProvisioned,
       switchedProjects: switched,
+      activeProjectIds,
     }));
   } finally {
     ledger.close();
@@ -131,6 +261,8 @@ run().catch((err) => { process.stderr.write(String(err && err.stack || err) + '\
   return ($out | ConvertFrom-Json)
 }
 
+$resolvedOrcaBin = Resolve-OrcaBinPath -ExplicitPath $OrcaBin
+
 if ($DryRun) {
   $ownedTemp = $false
   $workRoot = $StagingDir
@@ -140,7 +272,7 @@ if ($DryRun) {
   }
   New-Item -ItemType Directory -Force -Path $workRoot | Out-Null
   try {
-    Add-Step 'preflight' 'simulated' "Verified Node $nodeVersion and build outputs; zero touch to live $WslLedgerPath or $WslServiceName"
+    Add-Step 'preflight' 'simulated' "Verified Node $nodeVersion, build outputs, and resolved Orca CLI ($resolvedOrcaBin); zero touch to live $WslLedgerPath, $WslServiceName, or $RuntimeConfigDir"
 
     $stagingDb = Join-Path $workRoot 'staging-ledger.sqlite'
     $stagingPolicy = Join-Path $workRoot 'policy.json'
@@ -204,13 +336,36 @@ try {
 
     $upgrade = Invoke-V2UpgradeHelper -TargetDb $stagingDb -PolicyOut $stagingPolicy -PathMapFile $ProjectPathMapJson
     if (-not $upgrade.ok) { throw "Dry-run staging migration failed integrity check" }
+    $autopilotProjects = (@($upgrade.activeProjectIds) -join ',')
 
+    # Validate runtime directory sync inside isolated staging directory without touching real $RuntimeConfigDir
+    $stagingRuntimeDir = Join-Path $workRoot 'runtime-preview'
+    $syncResult = Sync-RuntimeDirectory -SourceDir $AppSourceDir -TargetDir $stagingRuntimeDir
+
+    Add-Step 'read_client_json' 'planned' "Would read bearer token from $clientJsonPath"
     Add-Step 'backup_wsl_ledger' 'planned' "Would run VACUUM INTO backup of $WslLedgerPath and verify PRAGMA integrity_check=ok"
-    Add-Step 'migrate_staging_db' 'verified' "Migrated isolated copy $stagingDb -> tables=$($upgrade.tables -join ','), integrity=$($upgrade.integrityCheck), adhoc=$($upgrade.adhocProvisioned)"
+    Add-Step 'migrate_staging_db' 'verified' "Migrated isolated copy $stagingDb -> tables=$($upgrade.tables -join ','), integrity=$($upgrade.integrityCheck), adhoc=$($upgrade.adhocProvisioned), activeProjects=$autopilotProjects"
     Add-Step 'stop_wsl_service' 'planned' "Would stop $WslServiceName in WSL while preserving all /srv/kernel files and backups"
-    Add-Step 'register_windows_task' 'planned' "Would register scheduled task $TaskName running KERNEL_RUNTIME_MODE=windows-native on 127.0.0.1:$Port"
-    Add-Step 'sync_runtime_config' 'planned' "Would backup and update $RuntimeConfigDir\runtime pointing to 127.0.0.1:$Port"
+    Add-Step 'sync_runtime_dir' 'verified' "Verified runtime directory sync into $stagingRuntimeDir (deps=$($syncResult.syncedDeps -join ',')); live run would backup $runtimeDir -> $runtimeBackupDir and sync dist/package.json/deps"
+    Add-Step 'register_windows_task' 'planned' "Would generate start-kernel-win-v2.ps1 and register scheduled task $TaskName running KERNEL_RUNTIME_MODE=windows-native on 127.0.0.1:$Port"
     Add-Step 'health_smoke' 'planned' "Would verify GET http://127.0.0.1:$Port/health and GET /api/policy"
+
+    $launcherPreviewEnv = [ordered]@{
+      KERNEL_RUNTIME_MODE = 'windows-native'
+      KERNEL_DATA_DIR = $WindowsDataDir
+      KERNEL_DB_PATH = (Join-Path $WindowsDataDir 'ledger.sqlite')
+      KERNEL_POLICY_PATH = (Join-Path $WindowsDataDir 'policy.json')
+      KERNEL_PORT = "$Port"
+      KERNEL_HOST = '127.0.0.1'
+      KERNEL_TOKEN = '<from client.json>'
+      KERNEL_ORCA_BIN = $resolvedOrcaBin
+      KERNEL_AUTOPILOT_PROJECTS = $autopilotProjects
+      KERNEL_MODEL_SETTINGS_PATH = $ModelSettingsPath
+      KERNEL_AUTOPILOT_REVIEWERS = 'claude,antigravity,codex'
+      KERNEL_AUTOPILOT_FALLBACK_PROVIDERS = 'codex,claude,antigravity'
+      KERNEL_AUTOPILOT_ALLOW_SAME_PROVIDER_REVIEW_FALLBACK = '1'
+      KERNEL_AUTOPILOT_MAX_PER_PROVIDER = '3'
+    }
 
     $report = [ordered]@{
       ok = $true
@@ -219,9 +374,16 @@ try {
       nodeVersion = $nodeVersion
       stagingDir = $workRoot
       targetWindowsDataDir = $WindowsDataDir
+      clientJsonPath = $clientJsonPath
+      runtimeDir = $runtimeDir
+      runtimeBackupDir = $runtimeBackupDir
+      resolvedOrcaBin = $resolvedOrcaBin
+      autopilotProjects = $autopilotProjects
+      launcherPreviewEnv = $launcherPreviewEnv
       taskName = $TaskName
       port = $Port
       migrationCheck = $upgrade
+      runtimeSyncCheck = $syncResult
       steps = $steps
     }
     $report | ConvertTo-Json -Depth 8
@@ -234,23 +396,26 @@ try {
 }
 
 # === LIVE CUTOVER PATH (ONLY EXECUTED WITHOUT -DryRun) ===
-$runtimeFile = Join-Path $RuntimeConfigDir 'runtime'
-if (-not (Test-Path $runtimeFile)) {
-  throw "Runtime config not found: $runtimeFile"
+if (-not (Test-Path $clientJsonPath -PathType Leaf)) {
+  throw "Client config not found: $clientJsonPath"
 }
-$runtimeContent = Get-Content -Path $runtimeFile -Raw
-$tokenMatch = [regex]::Match($runtimeContent, '(?m)^(?:AGENT_KERNEL_TOKEN|KERNEL_TOKEN)\s*=\s*(.+)$')
-if (-not $tokenMatch.Success) {
-  throw "Could not extract bearer token from $runtimeFile"
+$clientConfig = Get-Content -Path $clientJsonPath -Raw | ConvertFrom-Json
+$bearerToken = ''
+if ($clientConfig -and $clientConfig.PSObject.Properties['token']) {
+  $bearerToken = [string]$clientConfig.token
 }
-$bearerToken = $tokenMatch.Groups[1].Value.Trim().Trim('"', "'")
+$bearerToken = $bearerToken.Trim()
+if (-not $bearerToken) {
+  throw "Could not extract bearer token from $clientJsonPath"
+}
+Add-Step 'read_client_json' 'ok' "Loaded bearer token from $clientJsonPath"
 
-# 1. Verify 0 active tasks and 0 active leases on WSL kernel
+# 1. Verify 0 active tasks on WSL kernel
 $health = Invoke-RestMethod -Uri $WslHealthUrl -Headers @{ Authorization = "Bearer $bearerToken" } -Method GET -TimeoutSec 10
 if ([int]$health.activeTasks -ne 0) {
   throw "Refusing cutover: WSL kernel currently has $($health.activeTasks) active task(s). Drain queue first."
 }
-Add-Step 'preflight' 'ok' "WSL kernel confirmed 0 active tasks"
+Add-Step 'preflight' 'ok' "WSL kernel confirmed 0 active tasks (orcaBin=$resolvedOrcaBin)"
 
 # 2. Online-safe VACUUM INTO backup in WSL
 $backupDir = Join-Path $WindowsDataDir ("backups\" + $timestamp)
@@ -270,36 +435,47 @@ $winPolicy = Join-Path $WindowsDataDir 'policy.json'
 Copy-Item -Path $localBackupDb -Destination $winLedger -Force
 $upgrade = Invoke-V2UpgradeHelper -TargetDb $winLedger -PolicyOut $winPolicy -PathMapFile $ProjectPathMapJson
 if (-not $upgrade.ok) { throw "Windows target migration failed integrity check" }
-Add-Step 'migrate_windows_ledger' 'ok' "Migrated $winLedger with policy $winPolicy"
+$autopilotProjects = (@($upgrade.activeProjectIds) -join ',')
+Add-Step 'migrate_windows_ledger' 'ok' "Migrated $winLedger with policy $winPolicy (activeProjects=$autopilotProjects)"
 
 # 4. Stop WSL systemd service (preserving all /srv/kernel files)
 & wsl sudo systemctl stop $WslServiceName
 if ($LASTEXITCODE -ne 0) { throw "Failed to stop WSL $WslServiceName" }
 Add-Step 'stop_wsl_service' 'ok' "Stopped $WslServiceName (WSL files untouched)"
 
-# 5. Register & start Windows background scheduled task
+# 5. Backup runtime directory -> runtime.bak-<ts> and sync newly built dist/, package.json, and runtime deps
+if (Test-Path $runtimeDir) {
+  if (-not (Test-Path $runtimeDir -PathType Container)) {
+    throw "Expected runtime directory at $runtimeDir, but found a file instead"
+  }
+  Copy-Item -Path $runtimeDir -Destination $runtimeBackupDir -Recurse -Force
+  Add-Step 'backup_runtime_dir' 'ok' "Backed up runtime directory to $runtimeBackupDir"
+} else {
+  Add-Step 'backup_runtime_dir' 'skipped' "No existing runtime directory at $runtimeDir; creating fresh directory"
+}
+$syncResult = Sync-RuntimeDirectory -SourceDir $AppSourceDir -TargetDir $runtimeDir
+Add-Step 'sync_runtime_dir' 'ok' "Synced dist/, package.json, and dependencies ($($syncResult.syncedDeps -join ',')) into $runtimeDir"
+
+# 6. Register & start Windows background scheduled task with complete native env vars
 $launcherPath = Join-Path $WindowsDataDir 'start-kernel-win-v2.ps1'
-@"
-`$env:KERNEL_RUNTIME_MODE = 'windows-native'
-`$env:KERNEL_DATA_DIR = '$WindowsDataDir'
-`$env:KERNEL_DB_PATH = '$winLedger'
-`$env:KERNEL_POLICY_PATH = '$winPolicy'
-`$env:KERNEL_PORT = '$Port'
-`$env:KERNEL_HOST = '127.0.0.1'
-`$env:KERNEL_TOKEN = '$bearerToken'
-& '$nodeExe' '$cliJs' serve
-"@ | Set-Content -Path $launcherPath -Encoding UTF8
+$launcherContent = Build-LauncherContent `
+  -DataDir $WindowsDataDir `
+  -LedgerPath $winLedger `
+  -PolicyPath $winPolicy `
+  -ListenPort $Port `
+  -Token $bearerToken `
+  -ResolvedOrca $resolvedOrcaBin `
+  -AutopilotProjectsCsv $autopilotProjects `
+  -ModelConfigPath $ModelSettingsPath `
+  -NodePath $nodeExe `
+  -CliEntryPath $runtimeCliJs
+Set-Content -Path $launcherPath -Value $launcherContent -Encoding UTF8
 
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$launcherPath`""
 $trigger = New-ScheduledTaskTrigger -AtLogOn
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Force | Out-Null
 Start-ScheduledTask -TaskName $TaskName
-Add-Step 'start_windows_task' 'ok' "Registered and started $TaskName"
-
-# 6. Backup & sync runtime file
-$runtimeBackup = Join-Path $backupDir 'runtime.v1.bak'
-Copy-Item -Path $runtimeFile -Destination $runtimeBackup -Force
-Add-Step 'backup_runtime' 'ok' "Backed up runtime config to $runtimeBackup"
+Add-Step 'start_windows_task' 'ok' "Registered and started $TaskName via $launcherPath"
 
 # 7. Poll Windows /health & /api/policy
 $ready = $false
@@ -314,7 +490,7 @@ for ($i = 0; $i -lt 30; $i++) {
   } catch { }
 }
 if (-not $ready) {
-  throw "Windows native kernel did not become healthy on 127.0.0.1:$Port within 15s; run rollback-to-wsl-v1.ps1"
+  throw "Windows native kernel did not become healthy on 127.0.0.1:$Port within 15s; run rollback-to-wsl-v1.ps1 -BackupRuntimeDir `"$runtimeBackupDir`""
 }
 $policyResp = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/policy" -Headers @{ Authorization = "Bearer $bearerToken" } -Method GET -TimeoutSec 5
 Add-Step 'health_smoke' 'ok' "Windows native kernel healthy (trustMode=$($policyResp.trustMode), defaultProjectConcurrency=$($policyResp.defaultProjectConcurrency))"
@@ -323,7 +499,12 @@ Add-Step 'health_smoke' 'ok' "Windows native kernel healthy (trustMode=$($policy
   ok = $true
   dryRun = $false
   backupDir = $backupDir
-  runtimeBackup = $runtimeBackup
+  clientJsonPath = $clientJsonPath
+  runtimeDir = $runtimeDir
+  runtimeBackupDir = $runtimeBackupDir
+  resolvedOrcaBin = $resolvedOrcaBin
+  autopilotProjects = $autopilotProjects
+  launcherPath = $launcherPath
   windowsLedger = $winLedger
   windowsPolicy = $winPolicy
   taskName = $TaskName

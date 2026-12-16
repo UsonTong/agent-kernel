@@ -3,12 +3,13 @@
   Seconds-level rollback from Windows Native v2 back to WSL v1 (agent-kernel.service).
 
 .DESCRIPTION
-  1. Stops and disables the Windows scheduled task AgentKernelWinV2 (and terminates lingering kernel process if needed).
-  2. Restores the backed-up runtime file in C:\Users\SC990785\.config\agent-kernel\runtime (when -BackupRuntimePath is provided).
+  1. Stops and disables the Windows scheduled task AgentKernelWinV2.
+  2. Restores the backed-up runtime directory (runtime.bak-<ts>) into C:\Users\SC990785\.config\agent-kernel\runtime
+     when -BackupRuntimeDir (or alias -BackupRuntimePath) is provided.
   3. Starts WSL agent-kernel.service via systemctl.
-  4. Verifies GET http://127.0.0.1:7420/health returns 200 OK.
+  4. Reads bearer token from C:\Users\SC990785\.config\agent-kernel\client.json and verifies GET http://127.0.0.1:7420/health returns 200 OK.
 
-  With -DryRun, prints the exact rollback plan as JSON without modifying any live service, task, or file.
+  With -DryRun, prints the exact rollback plan as JSON without modifying any live service, task, or directory.
 #>
 [CmdletBinding()]
 param(
@@ -16,14 +17,17 @@ param(
   [string]$TaskName = "AgentKernelWinV2",
   [string]$WslServiceName = "agent-kernel.service",
   [string]$RuntimeConfigDir = "C:\Users\SC990785\.config\agent-kernel",
-  [string]$BackupRuntimePath = "",
+  [Alias('BackupRuntimePath')]
+  [string]$BackupRuntimeDir = "",
   [int]$Port = 7420
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$runtimeFile = Join-Path $RuntimeConfigDir 'runtime'
+$timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$runtimeDir = Join-Path $RuntimeConfigDir 'runtime'
+$clientJsonPath = Join-Path $RuntimeConfigDir 'client.json'
 $steps = New-Object System.Collections.Generic.List[object]
 
 function Add-Step([string]$Name, [string]$Status, [string]$Detail) {
@@ -36,13 +40,13 @@ function Add-Step([string]$Name, [string]$Status, [string]$Detail) {
 
 if ($DryRun) {
   Add-Step 'stop_windows_task' 'planned' "Would stop and disable scheduled task $TaskName"
-  if ($BackupRuntimePath) {
-    Add-Step 'restore_runtime' 'planned' "Would restore $BackupRuntimePath -> $runtimeFile"
+  if ($BackupRuntimeDir) {
+    Add-Step 'restore_runtime_dir' 'planned' "Would restore runtime directory $BackupRuntimeDir -> $runtimeDir"
   } else {
-    Add-Step 'restore_runtime' 'planned' "No -BackupRuntimePath provided; would preserve existing $runtimeFile"
+    Add-Step 'restore_runtime_dir' 'planned' "No -BackupRuntimeDir provided; would preserve existing runtime directory $runtimeDir"
   }
   Add-Step 'start_wsl_service' 'planned' "Would run wsl sudo systemctl start $WslServiceName"
-  Add-Step 'verify_wsl_health' 'planned' "Would verify GET http://127.0.0.1:$Port/health returns 200 OK"
+  Add-Step 'verify_wsl_health' 'planned' "Would read token from $clientJsonPath and verify GET http://127.0.0.1:$Port/health returns 200 OK"
 
   [ordered]@{
     ok = $true
@@ -50,8 +54,9 @@ if ($DryRun) {
     touchedLiveSystem = $false
     taskName = $TaskName
     wslServiceName = $WslServiceName
-    runtimeFile = $runtimeFile
-    backupRuntimePath = $BackupRuntimePath
+    clientJsonPath = $clientJsonPath
+    runtimeDir = $runtimeDir
+    backupRuntimeDir = $BackupRuntimeDir
     port = $Port
     steps = $steps
   } | ConvertTo-Json -Depth 6
@@ -68,14 +73,22 @@ if ($existingTask) {
   Add-Step 'stop_windows_task' 'skipped' "Scheduled task $TaskName not found"
 }
 
-if ($BackupRuntimePath) {
-  if (-not (Test-Path $BackupRuntimePath)) {
-    throw "Backup runtime file not found: $BackupRuntimePath"
+$rolledBackSnapshotDir = ''
+if ($BackupRuntimeDir) {
+  if (-not (Test-Path $BackupRuntimeDir -PathType Container)) {
+    throw "Backup runtime directory not found (or not a directory): $BackupRuntimeDir"
   }
-  Copy-Item -Path $BackupRuntimePath -Destination $runtimeFile -Force
-  Add-Step 'restore_runtime' 'ok' "Restored $BackupRuntimePath -> $runtimeFile"
+  if (Test-Path $runtimeDir) {
+    if (-not (Test-Path $runtimeDir -PathType Container)) {
+      throw "Expected runtime directory at $runtimeDir, but found a file instead"
+    }
+    $rolledBackSnapshotDir = Join-Path $RuntimeConfigDir ("runtime.v2-before-rollback-" + $timestamp)
+    Move-Item -Path $runtimeDir -Destination $rolledBackSnapshotDir -Force
+  }
+  Copy-Item -Path $BackupRuntimeDir -Destination $runtimeDir -Recurse -Force
+  Add-Step 'restore_runtime_dir' 'ok' "Restored runtime directory $BackupRuntimeDir -> $runtimeDir (previous runtime saved at $rolledBackSnapshotDir)"
 } else {
-  Add-Step 'restore_runtime' 'skipped' "Preserved existing $runtimeFile"
+  Add-Step 'restore_runtime_dir' 'skipped' "Preserved existing runtime directory $runtimeDir"
 }
 
 & wsl sudo systemctl start $WslServiceName
@@ -85,11 +98,10 @@ if ($LASTEXITCODE -ne 0) {
 Add-Step 'start_wsl_service' 'ok' "Started $WslServiceName"
 
 $bearerToken = ''
-if (Test-Path $runtimeFile) {
-  $runtimeContent = Get-Content -Path $runtimeFile -Raw
-  $tokenMatch = [regex]::Match($runtimeContent, '(?m)^(?:AGENT_KERNEL_TOKEN|KERNEL_TOKEN)\s*=\s*(.+)$')
-  if ($tokenMatch.Success) {
-    $bearerToken = $tokenMatch.Groups[1].Value.Trim().Trim('"', "'")
+if (Test-Path $clientJsonPath -PathType Leaf) {
+  $clientCfg = Get-Content -Path $clientJsonPath -Raw | ConvertFrom-Json
+  if ($clientCfg -and $clientCfg.PSObject.Properties['token']) {
+    $bearerToken = ([string]$clientCfg.token).Trim()
   }
 }
 
@@ -115,6 +127,10 @@ Add-Step 'verify_wsl_health' 'ok' "WSL kernel healthy on 127.0.0.1:$Port"
   dryRun = $false
   taskName = $TaskName
   wslServiceName = $WslServiceName
+  clientJsonPath = $clientJsonPath
+  runtimeDir = $runtimeDir
+  backupRuntimeDir = $BackupRuntimeDir
+  rolledBackSnapshotDir = $rolledBackSnapshotDir
   port = $Port
   steps = $steps
 } | ConvertTo-Json -Depth 6

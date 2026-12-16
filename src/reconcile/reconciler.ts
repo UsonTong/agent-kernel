@@ -22,6 +22,7 @@ export interface RecoveredCommitRequest {
 
 export interface ReconcilerOptions {
   targets?: ReadonlyMap<string, { orca: ReconcileOrca; host: HostRunner }>;
+  localEnvironment?: string;
   intervalMs?: number;
   wakeThresholdMs?: number;
   clock?: () => number;
@@ -57,6 +58,7 @@ function verifiedHead(task: TaskRow): string | null {
 
 export class Reconciler {
   private readonly state: TaskStateMachine;
+  private readonly localEnvironment: string;
   private readonly locks = new WorktreeWriterLock();
   private readonly clock: () => number;
   private readonly intervalMs: number;
@@ -67,6 +69,7 @@ export class Reconciler {
 
   constructor(private readonly ledger: Ledger, private readonly orca: ReconcileOrca, private readonly options: ReconcilerOptions = {}) {
     this.state = new TaskStateMachine(ledger);
+    this.localEnvironment = options.localEnvironment ?? 'wsl-local';
     this.intervalMs = options.intervalMs ?? 240_000;
     this.wakeThresholdMs = options.wakeThresholdMs ?? 480_000;
     this.clock = options.clock ?? Date.now;
@@ -137,12 +140,12 @@ export class Reconciler {
       WHERE e.dispatch_id IS NOT NULL ORDER BY e.started_at,e.id
     `).all() as unknown as (ExecutionRow & { executionStatus: string; kind: string | null })[];
     const inventories = new Map<string, Map<string, ObservedWorker>>();
-    const environments = new Set(['wsl-local', ...known.map((row) => row.executionEnvironment)]);
+    const environments = new Set([this.localEnvironment, ...known.map((row) => row.executionEnvironment)]);
     await Promise.all([...environments].map(async (environment) => {
       try {
         const client = this.client(environment);
         inventories.set(environment, new Map((await client.listWorkers()).map((worker) => [worker.dispatchId, worker])));
-      } catch (error) { reportError(environment === 'wsl-local' ? 'orca_inventory' : 'orca_inventory/' + environment, error); }
+      } catch (error) { reportError(environment === this.localEnvironment ? 'orca_inventory' : 'orca_inventory/' + environment, error); }
     }));
     const duplicates = new Set<string>();
     const ids = new Set<string>();
@@ -209,7 +212,7 @@ export class Reconciler {
   }
 
   private client(environment: string) {
-    if (environment === 'wsl-local') return this.orca;
+    if (environment === this.localEnvironment) return this.orca;
     const target = this.options.targets?.get(environment);
     if (!target) throw new Error('Unconfigured reconciliation environment: ' + environment);
     return target.orca;

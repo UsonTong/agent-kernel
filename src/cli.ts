@@ -16,7 +16,7 @@ import { ProcessRegistry } from './control/process-registry.js';
 import type { JsonValue } from './ledger/events.js';
 import { Ledger } from './ledger/ledger.js';
 import { PolicyStore } from './policy/policy.js';
-import { resolveWindowsNativeConfig } from './runtime/windows-native.js';
+import { resolveWindowsNativeConfig, type WindowsNativeRuntimeConfig } from './runtime/windows-native.js';
 import { WindowsRunner, type WindowsConfig } from './orca/windows.js';
 import { ExecFileOrcaCommandRunner } from './orca/runner.js';
 import { OrcaAdapter } from './orca/adapter.js';
@@ -28,6 +28,15 @@ import { Reconciler } from './reconcile/reconciler.js';
 import { clearProviderCooldown } from './routing/budget.js';
 import { Scheduler } from './scheduler/scheduler.js';
 import { checkProjectBaseline } from './verify/runner.js';
+
+export function buildLocalOrcaOptions(config: Pick<WindowsNativeRuntimeConfig, 'runtimeMode' | 'orcaBin'>): {
+  executable: string;
+  environment?: string;
+} {
+  return config.runtimeMode === 'windows-native'
+    ? { executable: config.orcaBin }
+    : { executable: config.orcaBin, environment: 'wsl-local' };
+}
 
 function required(env: NodeJS.ProcessEnv, key: string): string {
   const value = env[key];
@@ -63,20 +72,20 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   const policyStore = new PolicyStore(explicitNative ? nativeConfig.policyPath : env.KERNEL_POLICY_PATH);
   const processRegistry = new ProcessRegistry();
   const scheduler = new Scheduler(ledger);
-  const orcaOptions = { executable: nativeConfig.orcaBin,
-    environment: nativeConfig.executionEnvironment };
+  const orcaOptions = buildLocalOrcaOptions(nativeConfig);
+  const localEnvironment = nativeConfig.executionEnvironment;
   const orca = new OrcaReconcileClient(orcaOptions);
-  const reconciler = new Reconciler(ledger, orca, { onError,
+  const reconciler = new Reconciler(ledger, orca, { onError, localEnvironment,
     targets: new Map([...targets].map(([environment, { host }]) =>
       [environment, { host, orca: new OrcaReconcileClient({ ...orcaOptions, environment }) }])) });
   let autopilot: Autopilot | undefined;
   if (config.projectIds.length) {
     const first = ledger.db.prepare(`SELECT repo_path AS repoPath FROM projects WHERE id IN (${config.projectIds.map(() => '?').join(',')})
-      ORDER BY execution_environment=? DESC, created_at, id LIMIT 1`).get(...config.projectIds, nativeConfig.executionEnvironment) as { repoPath: string } | undefined;
+      ORDER BY execution_environment=? DESC, created_at, id LIMIT 1`).get(...config.projectIds, localEnvironment) as { repoPath: string } | undefined;
     const mailboxWorktree = config.mailboxWorktree ?? (first ? `path:${first.repoPath}` : undefined);
     if (mailboxWorktree) {
       autopilot = new Autopilot(ledger, new OrcaAdapter({ ...orcaOptions, mailboxWorktree, mailboxTitle: 'kernel-autopilot-mailbox' }), {
-        projectIds: config.projectIds, projectOrigins, targets, intervalMs: config.intervalMs, leaseDurationMs: config.leaseDurationMs,
+        projectIds: config.projectIds, projectOrigins, targets, localEnvironment, intervalMs: config.intervalMs, leaseDurationMs: config.leaseDurationMs,
         ...(process.platform === 'linux' && userInfo().username === 'kernel' ? { reviewReader: env.KERNEL_REVIEW_READER ?? 'agent' } : {}),
         ...(nativeConfig.modelSettingsPath ? { modelSettingsPath: nativeConfig.modelSettingsPath } : {}),
         workerStallMs: config.workerStallMs, reviewTimeoutMs: config.reviewTimeoutMs, reviewerProviders: config.reviewerProviders,
