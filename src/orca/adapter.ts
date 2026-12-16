@@ -4,7 +4,7 @@ import {
   ExecFileOrcaCommandRunner, OrcaCommandError, OrcaUnavailableError, OrcaVersionMismatchError,
   record, string, type OrcaCommandRunner, type OrcaRecord,
 } from './runner.js';
-import { startWithRecovery, terminalHandle, type OrcaWorkerHandle, type StartRequestMode, type WorkerStartRequest } from './start.js';
+import { findWorker, startWithRecovery, terminalHandle, type OrcaWorkerHandle, type StartRequestMode, type WorkerLookupQuery, type WorkerStartRequest } from './start.js';
 
 export interface OrcaAdapterOptions {
   runner?: OrcaCommandRunner;
@@ -211,8 +211,8 @@ export class OrcaAdapter {
         return startedWhileOpening.promise;
       }
       // Give Orca time to report its own readiness timeout and dispatch receipt before killing its client.
-      const runStartCommand = (command: readonly string[]) => this.command(command,
-        command[1] === 'worker-start' && request.startTimeoutMs !== undefined ? request.startTimeoutMs + 5000 : undefined);
+      const runStartCommand = (command: readonly string[], timeoutMs?: number) => this.command(command,
+        timeoutMs ?? (command[1] === 'worker-start' && request.startTimeoutMs !== undefined ? request.startTimeoutMs + 5000 : undefined));
       const promise = startWithRecovery(runStartCommand, [...args, '--from', handle], capturedRequest, {
         mode: this.startMode, requestKey, maxAttempts: this.maxStartAttempts, retryDelayMs: this.retryDelayMs,
       }).then((worker) => {
@@ -221,6 +221,13 @@ export class OrcaAdapter {
       });
       this.starts.set(leaseKey, { fingerprint, promise });
       return promise;
+    });
+  }
+
+  findWorker(query: WorkerLookupQuery): Promise<OrcaWorkerHandle | undefined> {
+    return findWorker((command, timeoutMs) => this.command(command, timeoutMs), query).then((worker) => {
+      if (worker?.terminalHandle) this.workerTerminals.set(worker.dispatchId, worker.terminalHandle);
+      return worker;
     });
   }
 

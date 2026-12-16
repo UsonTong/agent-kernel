@@ -31,12 +31,54 @@ export interface OrcaWorkerHandle {
   terminalHandle: string | undefined;
   worktree: string | undefined;
   state: string | undefined;
+  liveness?: string;
 }
+
+export interface WorkerLookupQuery {
+  taskId: string;
+  runId?: string;
+  dispatchId?: string;
+  requestId?: string;
+  name?: string;
+  taskTitle?: string;
+  repo?: string;
+  worktree?: string;
+}
+
+export const RECOVERY_COMMAND_TIMEOUT_MS = 30_000;
+const MAX_WORKER_LIST_PAGES = 50;
 
 export function terminalHandle(receipt: OrcaRecord): string | undefined {
   const direct = string(receipt.terminal);
   return string(receipt.terminalHandle) ?? string(record(receipt.terminal)?.handle)
     ?? (receipt.mode === 'structured' || direct?.startsWith('structworker_') ? undefined : direct);
+}
+
+function workspaceString(receipt: OrcaRecord): string | undefined {
+  return string(receipt.workspace)
+    ?? string(record(receipt.workspace)?.id)
+    ?? string(record(receipt.resource)?.worktreeId)
+    ?? string(record(record(receipt.projection)?.workspace)?.id);
+}
+
+function workspaceName(workspace: string | undefined): string | undefined {
+  if (!workspace) return undefined;
+  const pathPart = workspace.includes('::') ? workspace.slice(workspace.indexOf('::') + 2) : workspace;
+  const normalized = pathPart.replaceAll('\\', '/').replace(/\/+$/, '');
+  const base = normalized.slice(normalized.lastIndexOf('/') + 1);
+  return base || undefined;
+}
+
+function rowTaskTitle(receipt: OrcaRecord): string | undefined {
+  return string(receipt.taskTitle)
+    ?? string(receipt.title)
+    ?? string(record(receipt.task)?.title)
+    ?? string(record(receipt.projection)?.taskTitle);
+}
+
+function rowLiveness(receipt: OrcaRecord): string | undefined {
+  return string(receipt.liveness)
+    ?? string(record(record(receipt.projection)?.liveness)?.verdict);
 }
 
 function workerHandle(receipts: readonly OrcaRecord[], runId?: string, requestId?: string): OrcaWorkerHandle | undefined {
@@ -49,10 +91,13 @@ function workerHandle(receipts: readonly OrcaRecord[], runId?: string, requestId
   const dispatchId = knownField(receipts, 'dispatchId');
   if (!dispatchId) return undefined;
   const matching = receipts.filter((row) => row.dispatchId === dispatchId);
+  const liveness = matching.slice().reverse().map(rowLiveness).find((value) => value !== undefined);
   return {
     dispatchId, runId: knownField(matching, 'runId') ?? runId, requestId: knownField(matching, 'requestId') ?? requestId,
     terminalHandle: matching.map(terminalHandle).find((handle) => handle !== undefined),
-    worktree: knownField(matching, 'workspace'), state: knownField(matching.slice().reverse(), 'state'),
+    worktree: matching.map(workspaceString).find((workspace) => workspace !== undefined),
+    state: knownField(matching.slice().reverse(), 'state') ?? knownField(matching.slice().reverse(), 'workerState'),
+    ...(liveness ? { liveness } : {}),
   };
 }
 
@@ -73,25 +118,90 @@ function knownField(receipts: readonly OrcaRecord[], key: string): string | unde
   return undefined;
 }
 
-type RunOrca = (args: readonly string[]) => Promise<OrcaRecord>;
+type RunOrca = (args: readonly string[], timeoutMs?: number) => Promise<OrcaRecord>;
 
-async function findWorker(run: RunOrca, runId: string, dispatchId: string | undefined, requestId: string | undefined) {
+function matchesWorker(row: OrcaRecord, query: WorkerLookupQuery): boolean {
+  const rowDispatchId = string(row.dispatchId);
+  if (!rowDispatchId) return false;
+  if (query.dispatchId) return rowDispatchId === query.dispatchId;
+
+  const rowRequestId = knownField(evidence(row), 'requestId');
+  if (query.requestId && rowRequestId === query.requestId) return true;
+  if (query.requestId && rowRequestId && rowRequestId !== query.requestId) return false;
+
+  const workspace = workspaceString(row);
+  const expectedRepo = query.repo?.startsWith('id:') ? query.repo.slice(3) : undefined;
+  const actualRepo = workspace?.includes('::')
+    ? workspace.slice(0, workspace.indexOf('::')).replace(/^id:/, '')
+    : undefined;
+  if (expectedRepo && actualRepo && actualRepo !== expectedRepo) return false;
+
+  const expectedName = query.name?.trim();
+  const actualName = workspaceName(workspace) ?? string(row.worktreeName) ?? string(row.name);
+  const title = rowTaskTitle(row);
+  const taskTag = `[${query.taskId}]`;
+  const titleMatched = Boolean(
+    title && (
+      (query.taskTitle && title === query.taskTitle)
+      || title.includes(taskTag)
+    ),
+  );
+
+  if (expectedName) {
+    if (actualName) {
+      if (actualName !== expectedName) return false;
+      if (title && query.taskTitle && !titleMatched) return false;
+      return true;
+    }
+    return titleMatched;
+  }
+
+  if (titleMatched) {
+    if (query.worktree && query.worktree !== 'new-top-level' && query.worktree !== 'current' && workspace) {
+      if (workspace.replace(/^id:/, '') !== query.worktree.replace(/^id:/, '')) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+export async function findWorker(run: RunOrca, query: WorkerLookupQuery): Promise<OrcaWorkerHandle | undefined> {
   const seenCursors = new Set<string>();
   let cursor: string | undefined;
-  do {
-    const result = await run(['orchestration', 'worker-list', '--run', runId, ...(cursor ? ['--cursor', cursor] : [])]);
+  let repeatedCursorCount = 0;
+  for (let page = 0; page < MAX_WORKER_LIST_PAGES; page += 1) {
+    const result = await run([
+      'orchestration', 'worker-list',
+      ...(query.runId ? ['--run', query.runId] : []),
+      '--limit', '100',
+      ...(cursor ? ['--cursor', cursor] : []),
+    ], RECOVERY_COMMAND_TIMEOUT_MS);
     const workers = Array.isArray(result.workers) ? result.workers : [];
     for (const worker of workers) {
       const row = record(worker);
-      if (row && ((dispatchId && row.dispatchId === dispatchId) || (requestId && row.requestId === requestId))) {
-        const handle = workerHandle([row], runId, requestId);
-        if (handle) return handle;
+      if (!row || !matchesWorker(row, query)) continue;
+      let handle = workerHandle([row], query.runId, query.requestId);
+      if (handle && (!handle.runId || !handle.worktree)) {
+        try {
+          const shown = await run(['orchestration', 'worker-show', '--dispatch', handle.dispatchId], RECOVERY_COMMAND_TIMEOUT_MS);
+          handle = workerHandle([row, ...evidence(shown)], query.runId, query.requestId) ?? handle;
+        } catch (error) {
+          if (error instanceof OrcaWorkerBlockedError) throw error;
+        }
       }
+      if (handle) return handle;
     }
-    cursor = string(result.nextCursor);
-    if (!cursor || seenCursors.has(cursor)) break;
-    seenCursors.add(cursor);
-  } while (cursor);
+    const nextCursor = string(result.nextCursor) ?? string(record(result.page)?.nextCursor);
+    if (!nextCursor) break;
+    if (seenCursors.has(nextCursor)) {
+      repeatedCursorCount += 1;
+      if (repeatedCursorCount > 1) break;
+    } else {
+      seenCursors.add(nextCursor);
+      repeatedCursorCount = 0;
+    }
+    cursor = nextCursor;
+  }
   return undefined;
 }
 
@@ -135,7 +245,7 @@ export async function startWithRecovery(
 
     if (requestId) {
       try {
-        const check = await run(['orchestration', 'request-show', '--request', requestId]);
+        const check = await run(['orchestration', 'request-show', '--request', requestId], RECOVERY_COMMAND_TIMEOUT_MS);
         if (string(check.requestId) && check.requestId !== requestId) {
           throw new OrcaCommandError('invalid_response', 'Orca request-show returned another request ID');
         }
@@ -157,9 +267,19 @@ export async function startWithRecovery(
       }
     }
 
-    if (!safeToReplay && !safeToStart && runId) {
+    const canFindWorker = Boolean(knownDispatchId || requestId || request.name || request.taskTitle);
+    if (!safeToReplay && !safeToStart && canFindWorker) {
       try {
-        const recovered = await findWorker(run, runId, knownDispatchId, requestId);
+        const recovered = await findWorker(run, {
+          taskId: request.taskId,
+          ...(runId ? { runId } : {}),
+          ...(knownDispatchId ? { dispatchId: knownDispatchId } : {}),
+          ...(requestId ? { requestId } : {}),
+          ...(request.name ? { name: request.name } : {}),
+          ...(request.taskTitle ? { taskTitle: request.taskTitle } : {}),
+          ...(request.repo ? { repo: request.repo } : {}),
+          ...(request.worktree ? { worktree: request.worktree } : {}),
+        });
         if (recovered) return recovered;
       } catch (error) {
         if (error instanceof OrcaWorkerBlockedError) throw error;

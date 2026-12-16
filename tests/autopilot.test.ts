@@ -7,8 +7,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { KernelApiService } from '../src/api/service.js';
 import { readProjectOrigins, syncProjectBaseline } from '../src/autopilot/origin.js';
 import {
-  Autopilot, chooseRoute, clearProviderCooldown, createKernelApiServer, OrcaWorkerBlockedError, ProviderBudget, providerCooldownUntil, parseReviewReply, waitForDispatchSettlement, DEFAULT_AUTOPILOT_PROJECTS, Ledger, parseTaskSpec, readAutopilotConfig, recordProviderCooldown,
-  REVIEW_MARKER, selectReviewerCandidates, type AutopilotOptions, type JsonValue, type AutopilotOrca, type OrcaWorkerEvent, type OrcaWorkerHandle, type WorkerStartRequest,
+  Autopilot, chooseRoute, clearProviderCooldown, createKernelApiServer, DEFAULT_AUTOPILOT_PROJECTS, DEFAULT_WORKER_START_TIMEOUT_MS,
+  Ledger, OrcaAdapter, OrcaCommandError, OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError, parseReviewReply, parseTaskSpec,
+  ProviderBudget, providerCooldownUntil, readAutopilotConfig, recordProviderCooldown, REVIEW_MARKER, selectReviewerCandidates,
+  waitForDispatchSettlement, type AutopilotOptions, type AutopilotOrca, type JsonValue, type OrcaCommandOptions,
+  type OrcaCommandRunner, type OrcaRecord, type OrcaWorkerEvent, type OrcaWorkerHandle, type WorkerLookupQuery,
+  type WorkerStartRequest,
 } from '../src/index.js';
 
 const baseSource = 'export function greet(name) {\n  return `hello ${name}`;\n}\n';
@@ -1553,3 +1557,186 @@ test('autopilot automatically prunes superseded and done wsl-local ak-<uuid>-<at
     const prunedEvents = f.ledger.queryEvents({ taskId }).filter((e) => e.eventType === 'worktree.pruned');
     assert.equal(prunedEvents.length, 2);
   });
+
+test('passes 90s default and configurable workerStartTimeoutMs when launching task workers', async (t) => {
+  assert.equal(readAutopilotConfig({}).workerStartTimeoutMs, DEFAULT_WORKER_START_TIMEOUT_MS);
+  assert.equal(DEFAULT_WORKER_START_TIMEOUT_MS, 90_000);
+  assert.equal(readAutopilotConfig({ KERNEL_WORKER_START_TIMEOUT_MS: '120000' }).workerStartTimeoutMs, 120_000);
+  assert.throws(() => readAutopilotConfig({ KERNEL_WORKER_START_TIMEOUT_MS: '500' }));
+
+  const f = fixture(t);
+  f.enqueue('default-timeout', 'p1');
+  await pass(f.make());
+  const defaultStart = f.orca.authorStarts().find((start) => start.taskId === 'default-timeout');
+  assert.equal(defaultStart?.startTimeoutMs, 90_000);
+
+  f.enqueue('custom-timeout', 'p2');
+  await pass(f.make(f.orca, { workerStartTimeoutMs: 120_000 }));
+  const customStart = f.orca.authorStarts().find((start) => start.taskId === 'custom-timeout');
+  assert.equal(customStart?.startTimeoutMs, 120_000);
+});
+
+test('recovers a timed-out task worker launch via OrcaAdapter findWorker and transitions task to running', async (t) => {
+  const f = fixture(t);
+  f.enqueue('recover-timeout', 'p1');
+  const expectedName = 'ak-recover-timeout-1';
+  const worktreePath = join(f.root, 'wt', expectedName);
+  git(f.repo, 'worktree', 'add', '--quiet', '-b', expectedName, worktreePath, 'main');
+  const workspace = `repo-1::${worktreePath.replaceAll('\\', '/')}`;
+
+  const seenCalls: { args: string[]; timeoutMs: number | undefined }[] = [];
+  const runner: OrcaCommandRunner = {
+    async run(args: readonly string[], options?: OrcaCommandOptions): Promise<OrcaRecord> {
+      seenCalls.push({ args: [...args], timeoutMs: options?.timeoutMs });
+      const cmd = args.slice(0, 2).join(' ');
+      if (cmd === 'repo list') return { repos: [{ id: 'repo-1', path: f.repo }] };
+      if (cmd === 'terminal create') return { terminal: { handle: 'term_mailbox' } };
+      if (cmd === 'orchestration worker-start') {
+        assert.equal(args[args.indexOf('--timeout-ms') + 1], '90000');
+        assert.equal(options?.timeoutMs, 95_000);
+        throw new OrcaCommandError('command_timeout', 'Orca orchestration worker-start failed (command_timeout)', { timedOut: true });
+      }
+      if (cmd === 'orchestration worker-list') {
+        assert.equal(args[args.indexOf('--limit') + 1], '100');
+        assert.equal(options?.timeoutMs, 30_000);
+        if (!args.includes('--cursor')) {
+          return {
+            workers: [{ dispatchId: 'ctx_unrelated', workspace: 'repo-1::/tmp/ak-other-1', state: 'ready', liveness: 'live' }],
+            nextCursor: 'cursor-page-2',
+          };
+        }
+        assert.equal(args[args.indexOf('--cursor') + 1], 'cursor-page-2');
+        return {
+          workers: [{ dispatchId: 'ctx_recovered_live', workspace, state: 'ready', liveness: 'live' }],
+        };
+      }
+      if (cmd === 'orchestration worker-show') {
+        assert.equal(args[args.indexOf('--dispatch') + 1], 'ctx_recovered_live');
+        assert.equal(options?.timeoutMs, 30_000);
+        return { dispatchId: 'ctx_recovered_live', runId: 'run_recovered', workspace, state: 'ready', liveness: 'live' };
+      }
+      if (cmd === 'orchestration check') return { messages: [] };
+      throw new Error(`Unexpected Orca command: ${args.join(' ')}`);
+    },
+  };
+
+  const adapter = new OrcaAdapter({ runner, mailboxWorktree: 'current', retryDelayMs: 0, pollIntervalMs: 1 });
+  const autopilot = f.make(adapter);
+  await pass(autopilot);
+
+  assert.equal(f.status('recover-timeout').status, 'running');
+  const execution = f.ledger.db.prepare(
+    'SELECT dispatch_id AS dispatchId, orca_run_id AS runId, worktree_path AS worktreePath, status FROM executions WHERE task_id = ? ORDER BY fencing_token DESC LIMIT 1',
+  ).get('recover-timeout') as { dispatchId: string; runId: string; worktreePath: string; status: string };
+  assert.equal(execution.status, 'running');
+  assert.equal(execution.dispatchId, 'ctx_recovered_live');
+  assert.equal(execution.runId, 'run_recovered');
+  assert.equal(execution.worktreePath, worktreePath.replaceAll('\\', '/'));
+  assert.ok(seenCalls.some((c) => c.args.slice(0, 2).join(' ') === 'orchestration worker-list'));
+});
+
+test('adopts a live outcome-unknown worker after lease reclaim instead of launching a duplicate', async (t) => {
+  const f = fixture(t, { leaseDurationMs: 60_000, reviewerProviders: ['claude', 'antigravity'] });
+  f.enqueue('adopt-live', 'p1', { provider: 'codex', verifyProfile: 'fast' });
+
+  const orphanPath = join(f.root, 'wt', 'ak-adopt-live-1');
+  let startCalls = 0;
+  const queries: WorkerLookupQuery[] = [];
+  let liveWorker: OrcaWorkerHandle | undefined;
+
+  const orca: AutopilotOrca = {
+    findRepoId: () => f.orca.findRepoId(),
+    peekRunMessages: () => f.orca.peekRunMessages(),
+    sendToDispatch: (d, s, b) => f.orca.sendToDispatch(d, s, b),
+    replyToMessage: (m, b) => f.orca.replyToMessage(m, b),
+    stopWorker: (d) => f.orca.stopWorker(d),
+    releaseWorker: (d) => f.orca.releaseWorker(d),
+    async startWorker(request: WorkerStartRequest): Promise<OrcaWorkerHandle> {
+      startCalls += 1;
+      git(f.repo, 'worktree', 'add', '--quiet', '-b', request.name!, orphanPath, request.baseBranch!);
+      f.orca.worktrees.set('ctx_orphan_1', orphanPath);
+      liveWorker = {
+        dispatchId: 'ctx_orphan_1',
+        runId: 'run_1',
+        requestId: undefined,
+        terminalHandle: undefined,
+        worktree: `repo-1::${orphanPath}`,
+        state: 'ready',
+        liveness: 'live',
+      };
+      throw new OrcaStartOutcomeUnknownError(request.taskId, undefined, undefined, undefined, new Error('timed out'));
+    },
+    async findWorker(query: WorkerLookupQuery): Promise<OrcaWorkerHandle | undefined> {
+      queries.push(query);
+      if (query.name === 'ak-adopt-live-1') return liveWorker;
+      return undefined;
+    },
+  };
+
+  const autopilot = f.make(orca);
+  await pass(autopilot);
+  assert.equal(startCalls, 1);
+  assert.equal(f.status('adopt-live').status, 'claimed');
+
+  // Lease expires and is reclaimed -> re-claimed under a new fencing token -> adopts live worker without calling startWorker again!
+  f.advance(61_000);
+  await pass(autopilot);
+  assert.equal(startCalls, 1, 'must not spawn a second worker when the prior outcome-unknown worker is live');
+  assert.equal(queries.length, 1);
+  assert.equal(queries[0]!.name, 'ak-adopt-live-1');
+  assert.equal(f.status('adopt-live').status, 'running');
+
+  const execRows = f.ledger.db.prepare(
+    'SELECT fencing_token AS token, status, dispatch_id AS dispatchId, orca_run_id AS runId FROM executions WHERE task_id = ? ORDER BY fencing_token ASC',
+  ).all('adopt-live') as { token: number; status: string; dispatchId: string | null; runId: string | null }[];
+  assert.equal(execRows.length, 2);
+  assert.equal(execRows[0]!.status, 'adopted');
+  assert.equal(execRows[0]!.dispatchId, null);
+  assert.equal(execRows[1]!.status, 'running');
+  assert.equal(execRows[1]!.dispatchId, 'ctx_orphan_1');
+  assert.equal(execRows[1]!.runId, 'run_1');
+  assert.ok(f.events('adopt-live').includes('execution.adopted'));
+
+  // Adopted worker finishes -> autopilot collects worker_done and completes the task.
+  const commit = f.orca.commit('ctx_orphan_1', { 'src/app.mjs': fixedSource });
+  f.orca.post('ctx_orphan_1', 'worker_done', `COMMIT=${commit}`);
+  await pass(autopilot);
+  assert.deepEqual(f.status('adopt-live'), { status: 'done', reworkCount: 0, verdict: 'verified' });
+
+  // When a prior outcome-unknown worker has already exited, autopilot does not adopt it and launches a new worker.
+  f.enqueue('adopt-dead', 'p2', { provider: 'codex', verifyProfile: 'fast' });
+  let deadStartCalls = 0;
+  const deadOrca: AutopilotOrca = {
+    findRepoId: () => f.orca.findRepoId(),
+    peekRunMessages: () => f.orca.peekRunMessages(),
+    sendToDispatch: (d, s, b) => f.orca.sendToDispatch(d, s, b),
+    replyToMessage: (m, b) => f.orca.replyToMessage(m, b),
+    stopWorker: (d) => f.orca.stopWorker(d),
+    releaseWorker: (d) => f.orca.releaseWorker(d),
+    async startWorker(request: WorkerStartRequest): Promise<OrcaWorkerHandle> {
+      deadStartCalls += 1;
+      if (deadStartCalls === 1) {
+        throw new OrcaStartOutcomeUnknownError(request.taskId, undefined, undefined, undefined, new Error('timed out'));
+      }
+      return f.orca.startWorker(request);
+    },
+    async findWorker(query: WorkerLookupQuery): Promise<OrcaWorkerHandle | undefined> {
+      if (query.name === 'ak-adopt-dead-1') {
+        return {
+          dispatchId: 'ctx_dead_1', runId: 'run_1', requestId: undefined, terminalHandle: undefined,
+          worktree: `repo-1::${join(f.root, 'wt', 'ak-adopt-dead-1')}`, state: 'stopped', liveness: 'exited',
+        };
+      }
+      return undefined;
+    },
+  };
+  const deadLoop = f.make(deadOrca);
+  await pass(deadLoop);
+  assert.equal(deadStartCalls, 1);
+  assert.equal(f.status('adopt-dead').status, 'claimed');
+  f.advance(61_000);
+  await pass(deadLoop);
+  assert.equal(deadStartCalls, 2);
+  assert.equal(f.status('adopt-dead').status, 'running');
+  assert.ok(!f.events('adopt-dead').includes('execution.adopted'));
+});

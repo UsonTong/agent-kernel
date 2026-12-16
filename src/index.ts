@@ -27,7 +27,7 @@ export {
   OrcaUnavailableError, OrcaVersionMismatchError, OrcaWorkerBlockedError,
 } from './orca/runner.js';
 export type { OrcaCommandFailure, OrcaCommandOptions, OrcaCommandRunner, OrcaRecord } from './orca/runner.js';
-export type { OrcaWorkerHandle, StartRequestMode, WorkerStartRequest } from './orca/start.js';
+export type { OrcaWorkerHandle, StartRequestMode, WorkerLookupQuery, WorkerStartRequest } from './orca/start.js';
 export { classifyFailure } from './routing/failures.js';
 export type { FailureSignal, FailureCategory, FailureClassification } from './routing/failures.js';
 export { parseResetTime } from './routing/usage-limit.js';
@@ -146,7 +146,7 @@ export { Autopilot, selectReviewerCandidates, verdictReasons } from './autopilot
 export type { AutopilotOptions, AutopilotOrca, AutopilotPassReport } from './autopilot/autopilot.js';
 export { buildReworkMessage, buildWorkerBrief, COMMIT_MARKER } from './autopilot/brief.js';
 export type { WorkerBriefInput } from './autopilot/brief.js';
-export { DEFAULT_AUTOPILOT_PROJECTS, DEFAULT_REVIEWER_EXCLUDE, DEFAULT_ROUTES, readAutopilotConfig } from './autopilot/config.js';
+export { DEFAULT_AUTOPILOT_PROJECTS, DEFAULT_REVIEWER_EXCLUDE, DEFAULT_ROUTES, DEFAULT_WORKER_START_TIMEOUT_MS, readAutopilotConfig } from './autopilot/config.js';
 export type { AutopilotConfig } from './autopilot/config.js';
 export { applySameProviderNotice, createOrcaReviewer, parseReviewReply, REVIEW_MARKER, reviewBrief, sameProviderReviewNotice, waitForDispatchSettlement } from './autopilot/reviewer.js';
 export type { ReviewContext, ReviewOrca } from './autopilot/reviewer.js';

@@ -88,7 +88,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
         projectIds: config.projectIds, projectOrigins, targets, localEnvironment, intervalMs: config.intervalMs, leaseDurationMs: config.leaseDurationMs,
         ...(process.platform === 'linux' && userInfo().username === 'kernel' ? { reviewReader: env.KERNEL_REVIEW_READER ?? 'agent' } : {}),
         ...(nativeConfig.modelSettingsPath ? { modelSettingsPath: nativeConfig.modelSettingsPath } : {}),
-        workerStallMs: config.workerStallMs, reviewTimeoutMs: config.reviewTimeoutMs, reviewerProviders: config.reviewerProviders,
+        workerStartTimeoutMs: config.workerStartTimeoutMs, workerStallMs: config.workerStallMs, reviewTimeoutMs: config.reviewTimeoutMs, reviewerProviders: config.reviewerProviders,
         reviewerExclude: config.reviewerExclude, allowSameProviderReviewFallback: config.allowSameProviderReviewFallback,
         maxPerProvider: config.maxPerProvider,
         policyStore,

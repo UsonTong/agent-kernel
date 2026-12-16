@@ -302,6 +302,41 @@ export class TaskStateMachine {
     });
   }
 
+  /** Settles a prior outcome-unknown starting execution and adopts its live worker under the current lease. */
+  adoptExecution(
+    taskId: string,
+    previousExecutionId: string,
+    execution: ExecutionInput,
+    opts: LeaseWriteOptions,
+  ): TaskLeaseState {
+    return writeTransaction(this.ledger.db, () => {
+      const nowMs = timestamp(opts.nowMs);
+      assertLease(this.getTask(taskId), opts, nowMs);
+      this.ledger.db.prepare(`
+        UPDATE executions
+        SET status = 'adopted', finished_at = COALESCE(finished_at, ?), dispatch_id = NULL
+        WHERE id = ? AND task_id = ? AND status = 'starting' AND fencing_token < ?
+      `).run(nowMs, previousExecutionId, taskId, opts.fencingToken);
+      this.recordExecution(taskId, execution, { ...opts, nowMs });
+      const running = this.transitionTask(taskId, 'running', { ...opts, nowMs });
+      this.ledger.appendEvent({
+        entityType: 'execution',
+        entityId: execution.id,
+        taskId,
+        ts: nowMs,
+        fencingToken: running.fencingToken,
+        eventType: 'execution.adopted',
+        payload: {
+          previousExecutionId,
+          dispatchId: execution.dispatchId ?? null,
+          runId: execution.orcaRunId ?? null,
+          worktreePath: execution.worktreePath ?? null,
+        },
+      });
+      return running;
+    });
+  }
+
   dispatchHistory(executionId: string): string[] {
     return this.ledger.db.prepare(`SELECT json_extract(payload_json,'$.from') AS id FROM events
       WHERE entity_type='execution' AND entity_id=? AND event_type='execution.handed_on' ORDER BY seq`)

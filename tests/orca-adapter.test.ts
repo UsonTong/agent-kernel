@@ -351,3 +351,141 @@ test('resolves Windows display names against the host path and reads the prefixe
   assert.ok(runner.calls.every((args) => argument(args, '--environment') === 'win-local'));
   runner.assertFinished();
 });
+
+test('recovers a timed-out start across paginated worker-list by workspace name and hydrates runId via worker-show', async () => {
+  const { adapter, runner } = adapterFor([
+    mailbox,
+    {
+      command: 'orchestration worker-start',
+      reply: new OrcaCommandError('command_timeout', 'Timed out', { timedOut: true }),
+      inspect: (args, options) => {
+        assert.equal(argument(args, '--timeout-ms'), '90000');
+        assert.equal(options?.timeoutMs, 95_000);
+      },
+    },
+    {
+      command: 'orchestration worker-list',
+      reply: {
+        workers: [
+          {
+            dispatchId: 'ctx_stale_attempt',
+            state: 'ready',
+            liveness: 'live',
+            workspace: 'repo-1::C:/Users/dev/orca/workspaces/app/ak-task-42-5',
+            taskTitle: 'Fix timeout [task-42]',
+          },
+        ],
+        page: { nextCursor: 'page-2' },
+      },
+      inspect: (args, options) => {
+        assert.equal(argument(args, '--run'), undefined);
+        assert.equal(argument(args, '--limit'), '100');
+        assert.equal(argument(args, '--cursor'), undefined);
+        assert.equal(options?.timeoutMs, 30_000);
+      },
+    },
+    {
+      command: 'orchestration worker-list',
+      reply: {
+        workers: [
+          {
+            dispatchId: 'ctx_recovered',
+            state: 'ready',
+            liveness: 'live',
+            terminal: 'structworker_abc',
+            workspace: 'repo-1::C:/Users/dev/orca/workspaces/app/ak-task-42-7',
+          },
+        ],
+      },
+      inspect: (args, options) => {
+        assert.equal(argument(args, '--cursor'), 'page-2');
+        assert.equal(options?.timeoutMs, 30_000);
+      },
+    },
+    {
+      command: 'orchestration worker-show',
+      reply: {
+        dispatchId: 'ctx_recovered',
+        runId: 'run_hydrated',
+        state: 'ready',
+        liveness: 'live',
+        workspace: 'repo-1::C:/Users/dev/orca/workspaces/app/ak-task-42-7',
+      },
+      inspect: (args, options) => {
+        assert.equal(argument(args, '--dispatch'), 'ctx_recovered');
+        assert.equal(options?.timeoutMs, 30_000);
+      },
+    },
+  ]);
+
+  const handle = await adapter.startWorker({
+    taskId: 'task-42',
+    fencingToken: 7,
+    agent: 'codex',
+    repo: 'id:repo-1',
+    worktree: 'new-top-level',
+    name: 'ak-task-42-7',
+    taskTitle: 'Fix timeout [task-42]',
+    startTimeoutMs: 90_000,
+    spec: 'Fix worker timeout.',
+  });
+  assert.equal(handle.dispatchId, 'ctx_recovered');
+  assert.equal(handle.runId, 'run_hydrated');
+  assert.equal(handle.worktree, 'repo-1::C:/Users/dev/orca/workspaces/app/ak-task-42-7');
+  assert.equal(handle.liveness, 'live');
+  runner.assertFinished();
+});
+
+test('recovers a timed-out start by requestId or taskTitle tag across pages without early exit', async () => {
+  const byRequestId = adapterFor([
+    mailbox,
+    { command: 'orchestration worker-start', reply: failedStart({ requestId: 'orca-req-99' }) },
+    { command: 'orchestration request-show', reply: { state: 'absent' } },
+    {
+      command: 'orchestration worker-list',
+      reply: { workers: [{ dispatchId: 'ctx_other', requestId: 'orca-req-01' }], nextCursor: 'c-1' },
+    },
+    {
+      command: 'orchestration worker-list',
+      reply: { workers: [{ ...worker, dispatchId: 'ctx_by_req', requestId: 'orca-req-99' }] },
+      inspect: (args) => assert.equal(argument(args, '--cursor'), 'c-1'),
+    },
+  ]);
+  const recoveredByReq = await byRequestId.adapter.startWorker(requestedWorker);
+  assert.equal(recoveredByReq.dispatchId, 'ctx_by_req');
+  assert.equal(recoveredByReq.requestId, 'orca-req-99');
+  byRequestId.runner.assertFinished();
+
+  const byTaskTitle = adapterFor([
+    mailbox,
+    { command: 'orchestration worker-start', reply: new OrcaCommandError('command_timeout', 'Timed out', { timedOut: true }) },
+    {
+      command: 'orchestration worker-list',
+      reply: {
+        workers: [
+          { dispatchId: 'ctx_wrong_task', runId: 'run_1', workspace: 'repo-1::/wt/other', taskTitle: 'Other [task-other]', state: 'ready' },
+        ],
+        nextCursor: 'c-title',
+      },
+    },
+    {
+      command: 'orchestration worker-list',
+      reply: {
+        workers: [
+          { dispatchId: 'ctx_by_title', runId: 'run_1', workspace: 'repo-1::/wt/existing', taskTitle: 'Investigate [task-title-1]', state: 'ready' },
+        ],
+      },
+      inspect: (args) => assert.equal(argument(args, '--cursor'), 'c-title'),
+    },
+  ]);
+  const recoveredByTitle = await byTaskTitle.adapter.startWorker({
+    taskId: 'task-title-1',
+    fencingToken: 3,
+    agent: 'codex',
+    worktree: 'id:repo-1::/wt/existing',
+    taskTitle: 'Investigate [task-title-1]',
+    spec: 'Inspect issue.',
+  });
+  assert.equal(recoveredByTitle.dispatchId, 'ctx_by_title');
+  byTaskTitle.runner.assertFinished();
+});

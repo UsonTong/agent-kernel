@@ -8,8 +8,8 @@ import type { Ledger } from '../ledger/ledger.js';
 import { writeTransaction } from '../ledger/transaction.js';
 import { observeDispatch, sampleWorker, waitingForHuman, type WorkerObserver } from '../orca/observation.js';
 import type { OrcaWorkerEvent } from '../orca/adapter.js';
-import { OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError, record, type OrcaRecord } from '../orca/runner.js';
-import type { OrcaWorkerHandle, WorkerStartRequest } from '../orca/start.js';
+import { OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError, record, string, type OrcaRecord } from '../orca/runner.js';
+import type { OrcaWorkerHandle, WorkerLookupQuery, WorkerStartRequest } from '../orca/start.js';
 import { PolicyStore } from '../policy/policy.js';
 import { listProjectRules, loadWorkflowMd } from '../v2/workflow-md.js';
 import { ProviderBudget, providerCooldownUntil, recordProviderCooldown, type BudgetOptions } from '../routing/budget.js';
@@ -28,7 +28,7 @@ import { pruneManagedWorktrees } from '../reconcile/worktree-cleanup.js';
 import { buildReworkMessage, buildWorkerBrief } from './brief.js';
 import { projectModels, readModelSettings } from './model-settings.js';
 import { BranchDeliveryError, deliverVerifiedBranch, importHostBranch, syncProjectBaseline, type ProjectOrigin } from './origin.js';
-import { DEFAULT_REVIEWER_EXCLUDE } from './config.js';
+import { DEFAULT_REVIEWER_EXCLUDE, DEFAULT_WORKER_START_TIMEOUT_MS } from './config.js';
 import { applySameProviderNotice, createOrcaReviewer, type ReviewContext } from './reviewer.js';
 import { parseTaskSpec, type TaskSpec } from './spec.js';
 
@@ -37,6 +37,7 @@ export interface AutopilotOrca extends WorkerObserver {
   worktreeBranch?(selector: string): Promise<string>;
   findRepoId(repoPath: string, selector?: string): Promise<string | undefined>;
   startWorker(request: WorkerStartRequest): Promise<OrcaWorkerHandle>;
+  findWorker?(query: WorkerLookupQuery): Promise<OrcaWorkerHandle | undefined>;
   peekRunMessages(runId: string): Promise<OrcaWorkerEvent[]>;
   sendToDispatch(dispatchId: string, subject: string, body: string, type?: 'question' | 'handoff' | 'status'): Promise<unknown>;
   /** Optional structured steer adapter for immediate interruptive redirect on a running dispatch. */
@@ -78,6 +79,7 @@ export interface AutopilotOptions {
   reviewerFactory?: (context: ReviewContext) => CrossModelReviewer;
   reviewTimeoutMs?: number;
   reviewReader?: string;
+  workerStartTimeoutMs?: number;
   workerStallMs?: number;
   maxAutomaticRetries?: number;
   cooldownMs?: {
@@ -203,6 +205,7 @@ export class Autopilot {
   private readonly clock: () => number;
   private readonly leaseDurationMs: number;
   private readonly intervalMs: number;
+  private readonly workerStartTimeoutMs: number;
   private readonly budget: ProviderBudget | undefined;
   private readonly inflight = new Map<string, Promise<void>>();
   private readonly repoIds = new Map<string, string>();
@@ -220,8 +223,12 @@ export class Autopilot {
     this.clock = options.clock ?? Date.now;
     this.leaseDurationMs = options.leaseDurationMs ?? 15 * 60_000;
     this.intervalMs = options.intervalMs ?? 20_000;
+    this.workerStartTimeoutMs = options.workerStartTimeoutMs ?? DEFAULT_WORKER_START_TIMEOUT_MS;
     if (!Number.isSafeInteger(this.intervalMs) || this.intervalMs < 10 || this.intervalMs > 3_600_000) {
       throw new RangeError('Invalid autopilot interval');
+    }
+    if (!Number.isSafeInteger(this.workerStartTimeoutMs) || this.workerStartTimeoutMs < 1000 || this.workerStartTimeoutMs > 600_000) {
+      throw new RangeError('Invalid worker start timeout');
     }
     this.state = new TaskStateMachine(ledger);
     this.policyStore = options.policyStore ?? new PolicyStore();
@@ -554,6 +561,88 @@ export class Autopilot {
     return id;
   }
 
+  private previousExecution(taskId: string, beforeFencingToken: number): ExecutionRow | undefined {
+    return this.ledger.db.prepare(`SELECT execution_environment AS executionEnvironment, id AS executionId, task_id AS taskId, fencing_token AS executionToken, provider, model,
+      dispatch_id AS dispatchId, orca_run_id AS runId, worktree_path AS worktreePath, base_commit AS baseCommit,
+      status AS executionStatus, started_at AS startedAt, summary_json AS summaryJson
+      FROM executions WHERE task_id = ? AND fencing_token < ? ORDER BY fencing_token DESC, started_at DESC LIMIT 1`)
+      .get(taskId, beforeFencingToken) as unknown as ExecutionRow | undefined;
+  }
+
+  private isOutcomeUnknownExecution(execution: ExecutionRow): boolean {
+    if (execution.executionStatus !== 'starting' || !execution.summaryJson) return false;
+    try {
+      const parsed = JSON.parse(execution.summaryJson) as { outcomeUnknown?: unknown; startError?: unknown };
+      return parsed.outcomeUnknown === true
+        || (typeof parsed.startError === 'string' && parsed.startError.includes('Could not establish the outcome of the Orca start'));
+    } catch {
+      return false;
+    }
+  }
+
+  private async findAdoptableWorker(
+    orca: AutopilotOrca,
+    task: TaskRow,
+    fencingToken: number,
+    repo: string,
+    remote: boolean,
+    origin: ProjectOrigin | undefined,
+  ): Promise<{ worker: OrcaWorkerHandle; previous: ExecutionRow; worktreeName: string; baseBranch?: string } | undefined> {
+    if (!orca.findWorker) return undefined;
+    const prev = this.previousExecution(task.taskId, fencingToken);
+    if (!prev || !this.isOutcomeUnknownExecution(prev) || prev.executionEnvironment !== task.executionEnvironment) return undefined;
+    let prevSummary: { worktreeName?: unknown; baseBranch?: unknown } = {};
+    try {
+      prevSummary = JSON.parse(prev.summaryJson ?? '{}') as { worktreeName?: unknown; baseBranch?: unknown };
+    } catch {
+      prevSummary = {};
+    }
+    const worktreeName = typeof prevSummary.worktreeName === 'string' && prevSummary.worktreeName.trim()
+      ? prevSummary.worktreeName.trim()
+      : `ak-${slug(task.taskId)}-${prev.executionToken}`;
+    const candidate = await orca.findWorker({
+      taskId: task.taskId,
+      ...(prev.runId ? { runId: prev.runId } : {}),
+      ...(prev.dispatchId ? { dispatchId: prev.dispatchId } : {}),
+      name: worktreeName,
+      taskTitle: `${task.title} [${task.taskId}]`.slice(0, 200),
+      repo,
+    }).catch(() => undefined);
+    if (!candidate) return undefined;
+
+    let liveness = candidate.liveness;
+    let state = candidate.state;
+    let runId = candidate.runId;
+    let worktree = candidate.worktree;
+    let terminalState: string | undefined;
+    if ((liveness === undefined || !runId || !worktree) && orca.showWorker) {
+      const shown = await orca.showWorker(candidate.dispatchId).catch(() => undefined);
+      if (shown) {
+        liveness ??= string(shown.liveness);
+        state = string(shown.state) ?? state;
+        terminalState = string(shown.terminalState);
+        runId ??= string(shown.runId);
+        worktree ??= string(shown.workspace);
+      }
+    }
+    const deadStates = new Set(['stopped', 'failed', 'cancelled', 'lost', 'exited', 'released']);
+    const live = liveness !== 'exited'
+      && terminalState !== 'released'
+      && !(state && deadStates.has(state))
+      && (liveness === 'live' || (liveness === undefined && state !== undefined && ['starting', 'ready', 'running'].includes(state)));
+    if (!live || !runId || !worktree) return undefined;
+    if (remote && (!origin || !worktree.startsWith(repo.slice(3) + '::') || worktree.endsWith('::' + origin.repoPath))) return undefined;
+    const worktreePath = worktree.includes('::') ? worktree.slice(worktree.indexOf('::') + 2) : worktree;
+    if (!worktreePath.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(worktreePath)) return undefined;
+    const prevBaseBranch = typeof prevSummary.baseBranch === 'string' && prevSummary.baseBranch.trim() ? prevSummary.baseBranch.trim() : undefined;
+    return {
+      worker: { ...candidate, runId, worktree, state, ...(liveness ? { liveness } : {}) },
+      previous: prev,
+      worktreeName,
+      ...(prevBaseBranch ? { baseBranch: prevBaseBranch } : {}),
+    };
+  }
+
   private previousDispatch(taskId: string): { branch: string; baseCommit: string; attempt: number } | undefined {
     const row = this.ledger.db.prepare(`SELECT json_extract(payload_json,'$.branch') AS branch, json_extract(payload_json,'$.baseCommit') AS baseCommit,
       json_extract(payload_json,'$.attempt') AS attempt FROM events WHERE task_id=? AND event_type='task.dispatched' ORDER BY seq DESC LIMIT 1`)
@@ -690,25 +779,42 @@ export class Autopilot {
         repo = 'id:' + actual;
       }
       repo ??= 'id:' + await this.repoId(task.repoPath);
-      const priorAttempt = this.priorAttemptNote(task.taskId, previous?.branch);
-      const workflowMd = loadWorkflowMd(task.repoPath);
-      const learnedRules = [
-        ...new Set([
-          ...listProjectRules(this.ledger.db, task.projectId).map((r) => r.ruleText),
-          ...(workflowMd.config.rules ?? []),
-        ]),
-      ];
-      const brief = buildWorkerBrief({ taskId: task.taskId, title: task.title, spec, projectName: task.projectName,
-        defaultBranch: task.defaultBranch, branch: name, contract,
-        ...(learnedRules.length ? { projectRules: learnedRules } : {}),
-        ...(workflowMd.promptBody ? { workflowPrompt: workflowMd.promptBody } : {}),
-        ...(priorAttempt ? { priorAttempt } : {}) });
-      const worker = await orca.startWorker({
-        taskId: task.taskId, fencingToken: plan.task.fencingToken, agent: plan.provider,
-        ...(plan.model ? { model: plan.model } : {}), ...(plan.effort ? { effort: plan.effort } : {}),
-        repo, worktree: 'new-top-level', name, baseBranch, setup: 'skip',
-        taskTitle: `${task.title} [${task.taskId}]`.slice(0, 200), spec: brief, keepOpen: true,
-      });
+      const adopted = await this.findAdoptableWorker(orca, task, plan.task.fencingToken, repo, remote, origin);
+      let worker: OrcaWorkerHandle;
+      let effectiveProvider = plan.provider;
+      let effectiveModel = plan.model ?? null;
+      let effectiveBaseBranch = baseBranch;
+      let effectiveBaseCommit = baseCommit;
+      let fallbackBranchName = name;
+      if (adopted) {
+        worker = adopted.worker;
+        effectiveProvider = adopted.previous.provider;
+        effectiveModel = adopted.previous.model;
+        effectiveBaseBranch = adopted.baseBranch ?? baseBranch;
+        effectiveBaseCommit = adopted.previous.baseCommit ?? baseCommit;
+        fallbackBranchName = adopted.worktreeName;
+      } else {
+        const priorAttempt = this.priorAttemptNote(task.taskId, previous?.branch);
+        const workflowMd = loadWorkflowMd(task.repoPath);
+        const learnedRules = [
+          ...new Set([
+            ...listProjectRules(this.ledger.db, task.projectId).map((r) => r.ruleText),
+            ...(workflowMd.config.rules ?? []),
+          ]),
+        ];
+        const brief = buildWorkerBrief({ taskId: task.taskId, title: task.title, spec, projectName: task.projectName,
+          defaultBranch: task.defaultBranch, branch: name, contract,
+          ...(learnedRules.length ? { projectRules: learnedRules } : {}),
+          ...(workflowMd.promptBody ? { workflowPrompt: workflowMd.promptBody } : {}),
+          ...(priorAttempt ? { priorAttempt } : {}) });
+        worker = await orca.startWorker({
+          taskId: task.taskId, fencingToken: plan.task.fencingToken, agent: plan.provider,
+          ...(plan.model ? { model: plan.model } : {}), ...(plan.effort ? { effort: plan.effort } : {}),
+          repo, worktree: 'new-top-level', name, baseBranch, setup: 'skip',
+          startTimeoutMs: this.workerStartTimeoutMs,
+          taskTitle: `${task.title} [${task.taskId}]`.slice(0, 200), spec: brief, keepOpen: true,
+        });
+      }
       await this.rememberMailbox(task.executionEnvironment).catch((error: unknown) => this.options.onError?.(error));
       execution.dispatchId = worker.dispatchId;
       execution.orcaRunId = worker.runId ?? null;
@@ -719,17 +825,37 @@ export class Autopilot {
       const worktreePath = workspace.includes('::') ? workspace.slice(workspace.indexOf('::') + 2) : workspace;
       if (!worktreePath.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(worktreePath)) throw new Error('Orca did not report the worker worktree path');
       const branch = remote ? await orca.worktreeBranch!('id:' + workspace) : await withKernelGit(this.options.tempRoot, async (git) =>
-        (await git.run(worktreePath, ['symbolic-ref', '--short', 'HEAD'])).trim()).catch(() => name);
-      const summary: ExecutionSummary = { branch, worktreeSelector: `id:${workspace}`, baseBranch, effort: plan.effort ?? null, attempt };
+        (await git.run(worktreePath, ['symbolic-ref', '--short', 'HEAD'])).trim()).catch(() => fallbackBranchName);
+      const summary: ExecutionSummary = { branch, worktreeSelector: `id:${workspace}`, baseBranch: effectiveBaseBranch, effort: plan.effort ?? null, attempt };
       writeTransaction(this.ledger.db, () => {
         const nowMs = this.clock();
-        this.state.recordExecution(task.taskId, { ...execution, status: 'running', dispatchId: worker.dispatchId, orcaRunId: worker.runId ?? null,
-          worktreePath, summary: { ...summary, route: route.source } }, { ...credentials, nowMs });
-        const running = this.state.transitionTask(task.taskId, 'running', { ...credentials, nowMs });
+        const nextExecution: ExecutionInput = {
+          ...execution,
+          provider: effectiveProvider,
+          model: effectiveModel,
+          baseCommit: effectiveBaseCommit,
+          status: 'running',
+          dispatchId: worker.dispatchId,
+          orcaRunId: worker.runId ?? null,
+          worktreePath,
+          summary: {
+            ...summary,
+            route: route.source,
+            ...(adopted ? { adoptedFromExecutionId: adopted.previous.executionId, adoptedFromFencingToken: adopted.previous.executionToken } : {}),
+          },
+        };
+        const running = adopted
+          ? this.state.adoptExecution(task.taskId, adopted.previous.executionId, nextExecution, { ...credentials, nowMs })
+          : (() => {
+            this.state.recordExecution(task.taskId, nextExecution, { ...credentials, nowMs });
+            return this.state.transitionTask(task.taskId, 'running', { ...credentials, nowMs });
+          })();
         this.ledger.appendEvent({ ts: nowMs, entityType: 'task', entityId: task.taskId, taskId: task.taskId, fencingToken: running.fencingToken,
-          eventType: 'task.dispatched', payload: { dispatchId: worker.dispatchId, runId: worker.runId ?? null, provider: plan.provider,
-            model: plan.model ?? null, effort: plan.effort ?? null, routeSource: route.source, fallbackFrom: route.fallbackFrom ?? null,
-            executionEnvironment: task.executionEnvironment, kind: spec.kind, branch, worktreePath, baseBranch, baseCommit, attempt, ...(baseline ? { baseline } : {}) } });
+          eventType: 'task.dispatched', payload: { dispatchId: worker.dispatchId, runId: worker.runId ?? null, provider: effectiveProvider,
+            model: effectiveModel, effort: plan.effort ?? null, routeSource: route.source, fallbackFrom: route.fallbackFrom ?? null,
+            executionEnvironment: task.executionEnvironment, kind: spec.kind, branch, worktreePath, baseBranch: effectiveBaseBranch,
+            baseCommit: effectiveBaseCommit, attempt, ...(baseline ? { baseline } : {}),
+            ...(adopted ? { adopted: true, adoptedFromExecutionId: adopted.previous.executionId, adoptedFromFencingToken: adopted.previous.executionToken } : {}) } });
       });
       if (this.isLocalEnvironment(task.executionEnvironment)) {
         await this.cleanupWorktrees(task.taskId, plan.task.fencingToken);
@@ -764,7 +890,11 @@ export class Autopilot {
     if (error instanceof OrcaStartOutcomeUnknownError) {
       // The worker may exist. Keep the lease; the reconciler settles it by dispatch ID or the lease expires.
       this.state.recordExecution(task.taskId, { ...execution, dispatchId: error.dispatchId ?? null, orcaRunId: error.runId ?? null,
-        summary: { startError: message(error) } }, credentials);
+        summary: {
+          startError: message(error),
+          outcomeUnknown: true,
+          worktreeName: `ak-${slug(task.taskId)}-${plan.task.fencingToken}`,
+        } }, credentials);
       return;
     }
     // A start blocked at an interactive prompt leaves a live worker behind; record and stop it.

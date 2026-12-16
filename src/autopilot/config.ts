@@ -5,11 +5,13 @@ import type { Route } from '../routing/router.js';
 export const DEFAULT_AUTOPILOT_PROJECTS = ['proj-e2e-sandbox'] as const;
 /** Default reviewer exclusions. The live reviewer chain also enforces the Grok exclusion. */
 export const DEFAULT_REVIEWER_EXCLUDE = ['grok'] as const;
+export const DEFAULT_WORKER_START_TIMEOUT_MS = 90_000;
 
 export interface AutopilotConfig {
   projectIds: string[];
   intervalMs: number;
   leaseDurationMs: number;
+  workerStartTimeoutMs: number;
   reviewTimeoutMs: number;
   workerStallMs: number;
   reviewerProviders: string[];
@@ -67,6 +69,7 @@ export function readAutopilotConfig(env: NodeJS.ProcessEnv): AutopilotConfig {
     projectIds,
     intervalMs: milliseconds(env, 'KERNEL_AUTOPILOT_INTERVAL_MS', 20_000, 1000, 3_600_000),
     leaseDurationMs: milliseconds(env, 'KERNEL_AUTOPILOT_LEASE_MS', 15 * 60_000, 60_000, 24 * 3_600_000),
+    workerStartTimeoutMs: milliseconds(env, 'KERNEL_WORKER_START_TIMEOUT_MS', DEFAULT_WORKER_START_TIMEOUT_MS, 1000, 600_000),
     workerStallMs: milliseconds(env, 'KERNEL_AUTOPILOT_WORKER_STALL_MS', 20 * 60_000, 1000, 24 * 3_600_000),
     reviewTimeoutMs: milliseconds(env, 'KERNEL_AUTOPILOT_REVIEW_TIMEOUT_MS', 20 * 60_000, 60_000, 3 * 3_600_000),
     reviewerProviders: csv(env.KERNEL_AUTOPILOT_REVIEWERS ?? 'claude,antigravity,codex'),
