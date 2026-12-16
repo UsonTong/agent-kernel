@@ -1103,3 +1103,69 @@ test('verifyProfile fast still enforces all deterministic gates and skips only c
   assert.equal(failing.verdict, 'falsified');
   assert.equal(reviewerCalls, 0);
 });
+
+test('passes SWC_NATIVE_BINDING_CACHE on win32 and KERNEL_VERIFY_PASS_ENV entries while stripping unlisted env vars', async (t) => {
+  const fixture = gitFixture(t);
+  const head = fixture.commit({ 'src/greet.cjs': legalSource });
+  const keys = [
+    'SWC_NATIVE_BINDING_CACHE',
+    'KERNEL_VERIFY_PASS_ENV',
+    'KERNEL_TEST_PASS_A',
+    'KERNEL_TEST_PASS_B',
+    'KERNEL_TEST_UNSET',
+    'KERNEL_TEST_STRIPPED',
+  ] as const;
+  const previous = new Map<string, string | undefined>(keys.map((k) => [k, process.env[k]]));
+  t.after(() => {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  process.env.SWC_NATIVE_BINDING_CACHE = 'C:\\Users\\test\\swc-cache';
+  process.env.KERNEL_TEST_PASS_A = 'alpha-val';
+  process.env.KERNEL_TEST_PASS_B = 'beta-val';
+  delete process.env.KERNEL_TEST_UNSET;
+  process.env.KERNEL_TEST_STRIPPED = 'must-not-leak';
+  process.env.KERNEL_VERIFY_PASS_ENV = ' KERNEL_TEST_PASS_A , KERNEL_TEST_PASS_B , KERNEL_TEST_UNSET , HOME , KERNEL_VERIFY_PASS_ENV , bad-name ';
+
+  const inspectScript = `
+    console.log(JSON.stringify({
+      swc: process.env.SWC_NATIVE_BINDING_CACHE ?? null,
+      passA: process.env.KERNEL_TEST_PASS_A ?? null,
+      passB: process.env.KERNEL_TEST_PASS_B ?? null,
+      unsetVar: Object.prototype.hasOwnProperty.call(process.env, 'KERNEL_TEST_UNSET'),
+      stripped: process.env.KERNEL_TEST_STRIPPED ?? null,
+      passList: process.env.KERNEL_VERIFY_PASS_ENV ?? null,
+      home: process.env.HOME ?? null,
+    }));
+  `;
+
+  const result = await verifyCommit(fixture.request(head, {
+    verifyProfile: 'fast',
+    contract: { commands: [{ file: process.execPath, args: ['-e', inspectScript] }] },
+  }));
+  assert.equal(result.verdict, 'verified', JSON.stringify(result.evidence));
+  const observed = JSON.parse(result.evidence.commands[0]!.stdoutTail) as {
+    swc: string | null;
+    passA: string | null;
+    passB: string | null;
+    unsetVar: boolean;
+    stripped: string | null;
+    passList: string | null;
+    home: string | null;
+  };
+
+  if (process.platform === 'win32') {
+    assert.equal(observed.swc, 'C:\\Users\\test\\swc-cache');
+  } else {
+    assert.equal(observed.swc, null);
+  }
+  assert.equal(observed.passA, 'alpha-val');
+  assert.equal(observed.passB, 'beta-val');
+  assert.equal(observed.unsetVar, false);
+  assert.equal(observed.stripped, null);
+  assert.equal(observed.passList, null);
+  assert.ok(observed.home && observed.home !== process.env.HOME, 'HOME must remain isolated to scratch dir');
+});

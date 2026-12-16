@@ -39,14 +39,27 @@ function tail(output: string): string {
   return output.trimEnd().split(/\r?\n/).slice(-40).join('\n').slice(-8192);
 }
 
+const SANDBOX_RESERVED_ENV_RE = /^(?:HOME|USERPROFILE|TMPDIR|TEMP|TMP|GIT_CONFIG_\w+|KERNEL_VERIFY_PASS_ENV)$/i;
+const VALID_ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
 function commandEnv(scratch: string, hooks: string): NodeJS.ProcessEnv {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
     /^(?:PATH|PATHEXT|SYSTEMROOT|WINDIR|SYSTEMDRIVE|COMSPEC|LANG|LC_\w+|TZ)$/i.test(name)));
   if (process.platform === 'win32') {
-    for (const name of ['JAVA_HOME', 'ANDROID_HOME', 'GRADLE_USER_HOME']) {
+    for (const name of ['JAVA_HOME', 'ANDROID_HOME', 'GRADLE_USER_HOME', 'SWC_NATIVE_BINDING_CACHE']) {
       if (process.env[name]) env[name] = process.env[name];
     }
     env.HOST = '127.0.0.1';
+  }
+  const extraPass = process.env.KERNEL_VERIFY_PASS_ENV;
+  if (extraPass) {
+    for (const raw of extraPass.split(',')) {
+      const name = raw.trim();
+      if (!name || !VALID_ENV_NAME_RE.test(name) || SANDBOX_RESERVED_ENV_RE.test(name)) continue;
+      if (process.platform === 'win32' && Object.keys(env).some((existing) => existing.toLowerCase() === name.toLowerCase())) continue;
+      const value = process.env[name];
+      if (value !== undefined) env[name] = value;
+    }
   }
   return {
     ...env, HOME: scratch, USERPROFILE: scratch, TMPDIR: scratch, TEMP: scratch, TMP: scratch,
