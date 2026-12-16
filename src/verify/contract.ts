@@ -4,6 +4,7 @@
 import type { ProcessRegistry } from '../control/process-registry.js';
 import type { KernelPolicy } from '../policy/policy.js';
 import type { Verdict } from '../state/state-machine.js';
+import type { WorkflowMode } from '../v2/workflow-modes.js';
 
 export const VERIFY_PROFILES = ['standard', 'fast'] as const;
 export type VerifyProfile = (typeof VERIFY_PROFILES)[number];
@@ -94,8 +95,12 @@ export type VerificationEvidence = {
   pendingExternalTests?: string[];
   fastPath?: 'docs_only';
   verifyProfile?: VerifyProfile;
+  workflowMode?: WorkflowMode;
+  effectiveWorkflowMode?: WorkflowMode;
   reviewMode?: ReviewMode;
   escalatedByRiskPaths?: string[];
+  scaleThresholdExceeded?: boolean;
+  escalationReasons?: string[];
   tamperGateRetired?: boolean;
   cleanupError?: string;
 };
@@ -144,6 +149,8 @@ export interface VerifyCommitRequest {
   allowSameProviderReview?: boolean;
   /** Verification rigor profile: 'standard' runs second-model review; 'fast' runs all deterministic gates and skips second-model review unless escalated by riskPaths. */
   verifyProfile?: VerifyProfile;
+  /** Optional V2 three-tier workflow mode ('v0_direct' | 'v1_standard' | 'v2_guarded'). */
+  workflowMode?: WorkflowMode;
   /** Opt-in legacy regex tamper check (retired and disabled by default in V2). */
   enableLegacyTamperCheck?: boolean;
   /** Optional process registry + taskId so running verification subprocesses can be force-stopped on cancel/steer. */

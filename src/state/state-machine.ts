@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { JsonValue } from '../ledger/events.js';
 import type { Ledger } from '../ledger/ledger.js';
 import { writeTransaction } from '../ledger/transaction.js';
+import { settleImpossibleDagTasks } from '../v2/dag.js';
 import {
   ExecutionLeaseConflictError, InvalidStateTransitionError, LeaseExpiredError,
   StaleFencingTokenError, TaskNotClaimableError, TaskNotFoundError,
@@ -183,7 +184,7 @@ export class TaskStateMachine {
   }
 
   transitionTask(taskId: string, nextStatus: TaskStatus, opts: TransitionOptions = {}): TaskLeaseState {
-    return writeTransaction(this.ledger.db, () => {
+    const result = writeTransaction(this.ledger.db, () => {
       const nowMs = timestamp(opts.nowMs);
       const task = this.getTask(taskId);
       const leased = holdsLease(task.status);
@@ -219,11 +220,15 @@ export class TaskStateMachine {
       });
       return updated;
     });
+    if (nextStatus === 'failed' || nextStatus === 'cancelled') {
+      settleImpossibleDagTasks(this.ledger, timestamp(opts.nowMs));
+    }
+    return result;
   }
 
   closeTask(taskId: string, status: 'cancelled' | 'failed', reason: string, nowMs = Date.now()): TaskLeaseState {
     if (!reason.trim() || reason.length > 4000 || reason.includes('\0')) throw new TypeError('Invalid reason');
-    return writeTransaction(this.ledger.db, () => {
+    const result = writeTransaction(this.ledger.db, () => {
       const task = this.getTask(taskId);
       if (task.status === status) {
         const previous = this.ledger.db.prepare(`SELECT json_extract(payload_json, '$.reason') AS reason FROM events
@@ -240,6 +245,8 @@ export class TaskStateMachine {
       this.appendTaskEvent(updated, `task.${status}`, payload);
       return updated;
     });
+    settleImpossibleDagTasks(this.ledger, timestamp(nowMs));
+    return result;
   }
 
   reclaimExpiredLeases(nowMs: number): TaskLeaseState[] {
@@ -562,7 +569,7 @@ export class TaskStateMachine {
   ): ForceCancelResult {
     const reason = input.reason.trim();
     if (!reason || reason.length > 4000 || reason.includes('\0')) throw new TypeError('Invalid reason');
-    return writeTransaction(this.ledger.db, () => {
+    const cancelled = writeTransaction(this.ledger.db, () => {
       const nowMs = timestamp(input.nowMs);
       const task = this.getTask(taskId);
       if (task.status === 'cancelled') {
@@ -622,6 +629,35 @@ export class TaskStateMachine {
       this.appendTaskEvent(updated, 'task.transitioned', payload);
       this.appendTaskEvent(updated, 'task.cancelled', payload);
       return { ...updated, ...receipt, reason, signalId };
+    });
+    settleImpossibleDagTasks(this.ledger, timestamp(input.nowMs));
+    return cancelled;
+  }
+
+  /** Completes a v0_direct / adhoc non-Git task directly without requiring a Git merge or cross-model review. */
+  completeDirectTask(
+    taskId: string,
+    input: { summary?: JsonValue; ownerId?: string; fencingToken?: number; nowMs?: number } = {},
+  ): TaskLeaseState {
+    return writeTransaction(this.ledger.db, () => {
+      const nowMs = timestamp(input.nowMs);
+      const task = this.getTask(taskId);
+      if (task.status === 'done') return task;
+      if (task.status === 'failed' || task.status === 'cancelled') {
+        throw new InvalidStateTransitionError(taskId, task.status, 'done');
+      }
+      if (holdsLease(task.status) && input.ownerId !== undefined && input.fencingToken !== undefined) {
+        assertLease(task, { ownerId: input.ownerId, fencingToken: input.fencingToken }, nowMs);
+      }
+      const updated = this.setTaskState(taskId, 'done', null, null, true, nowMs);
+      this.ledger.db.prepare(`UPDATE executions SET status = 'completed', finished_at = ?
+        WHERE task_id = ? AND status IN ('starting', 'running', 'reverifying')`).run(nowMs, taskId);
+      this.supersedeWorkerQuestions(taskId, task.fencingToken, nowMs, 'task_completed');
+      this.appendTaskEvent(updated, 'task.transitioned', {
+        fromStatus: task.status, toStatus: 'done', previousFencingToken: task.fencingToken, mode: 'v0_direct',
+      });
+      this.appendTaskEvent(updated, 'task.completed', input.summary ?? { mode: 'v0_direct', merged: false });
+      return updated;
     });
   }
 

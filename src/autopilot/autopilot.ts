@@ -1316,6 +1316,7 @@ export class Autopilot {
         ? undefined : this.reviewerChain(task, candidates, context, headCommit, used, execution.executionEnvironment);
       result = await verifyCommit({ repoPath: host ? task.repoPath : worktreePath, baseCommit, headCommit, contract,
         projectId: task.projectId, policy: activePolicy, processRegistry: this.processRegistry, taskId,
+        ...(spec.workflowMode ? { workflowMode: spec.workflowMode } : {}),
         ...(host ? { executeClean: async (commit, commands, tests) => {
           try { return await host.accept(worktreePath, commit, commands, tests); }
           catch (error) {

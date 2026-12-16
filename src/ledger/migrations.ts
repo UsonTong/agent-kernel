@@ -158,6 +158,35 @@ const migrations = [
       CREATE INDEX IF NOT EXISTS signals_pending ON signals(task_id, status, created_at) WHERE status = 'pending';
     `,
   },
+  {
+    version: 4,
+    sql: `
+      CREATE TABLE IF NOT EXISTS task_edges (
+        id TEXT PRIMARY KEY,
+        from_task_id TEXT NOT NULL REFERENCES tasks(id),
+        to_task_id TEXT NOT NULL REFERENCES tasks(id),
+        kind TEXT NOT NULL DEFAULT 'depends_on' CHECK (kind IN ('depends_on', 'soft_depends', 'loop_back')),
+        join_policy TEXT NOT NULL DEFAULT 'all' CHECK (join_policy IN ('all', 'any')),
+        created_at INTEGER NOT NULL,
+        CHECK (from_task_id <> to_task_id),
+        UNIQUE (from_task_id, to_task_id, kind)
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS task_artifacts (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(id),
+        kind TEXT NOT NULL CHECK (kind IN ('plan', 'diff', 'test_report', 'review_verdict', 'handoff_checkpoint', 'preview_url', 'report', 'log')),
+        summary TEXT NOT NULL CHECK (length(summary) <= 2048),
+        uri TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL DEFAULT 0 CHECK (size_bytes >= 0),
+        created_at INTEGER NOT NULL
+      ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS task_edges_to ON task_edges(to_task_id, kind);
+      CREATE INDEX IF NOT EXISTS task_edges_from ON task_edges(from_task_id, kind);
+      CREATE INDEX IF NOT EXISTS task_artifacts_task ON task_artifacts(task_id, created_at, id);
+    `,
+  },
 ] as const;
 
 export function migrate(database: DatabaseSync): void {

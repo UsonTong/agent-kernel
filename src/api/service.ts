@@ -8,11 +8,21 @@ import { flushMemory, readMemory } from '../planner/memory.js';
 import { requestEvent, requestFields, requestRow, resumeRequest, statuses } from '../planner/requests.js';
 import { migratePlanner } from '../planner/schema.js';
 import { PolicyStore, type KernelPolicy } from '../policy/policy.js';
+import { detectRuntimeMode, type KernelRuntimeMode } from '../runtime/windows-native.js';
 import { Scheduler, TaskNotDeferrableError } from '../scheduler/scheduler.js';
 import { choiceDecisionKinds, parseDecisionOption, recordUnparsedDecision } from '../state/decision-options.js';
 import { InvalidStateTransitionError, LeaseExpiredError, StaleFencingTokenError, TaskNotFoundError } from '../state/errors.js';
 import { TaskStateMachine } from '../state/state-machine.js';
 import { TASK_STATUSES } from '../state/status.js';
+import {
+  addTaskEdges, ARTIFACT_KINDS, CycleDetectedError, evaluateTaskDependencies, isDagBlockedTask,
+  JOIN_POLICIES, listTaskArtifacts, listTaskEdges, recordTaskArtifact,
+  type ArtifactKind, type JoinPolicy, type ProposedEdge,
+} from '../v2/dag.js';
+import {
+  ADHOC_PROJECT_ID, ensureAdhocProject, isWorkflowMode, isWorkspaceKind, workflowModeToVerifyProfile,
+  type WorkflowMode, type WorkspaceKind,
+} from '../v2/workflow-modes.js';
 import type { AcceptanceContract, TestIdentity, VerifyProfile } from '../verify/contract.js';
 import { isPinnedDependencyLink, isRepoPath } from '../verify/git.js';
 import { testKey, vitestReporterArg } from '../verify/vitest-baseline.js';
@@ -42,10 +52,12 @@ export function integer(value: unknown, field: string, min: number, max = Number
 
 export function apiError(error: unknown): ApiError {
   if (error instanceof ApiError) return error;
+  if (error instanceof CycleDetectedError) return new ApiError(400, error.message);
   if (error instanceof ZodError) {
     const detail = error.issues.map((issue) => `${issue.path.join('.') || 'policy'}: ${issue.message}`).join('; ');
     return new ApiError(400, `Invalid policy: ${detail}`);
   }
+  if (error instanceof RangeError) return new ApiError(400, error.message);
   if (error instanceof TaskNotFoundError) return new ApiError(404, 'Task not found');
   if (error instanceof InvalidStateTransitionError || error instanceof TaskNotDeferrableError || error instanceof StaleFencingTokenError
     || error instanceof LeaseExpiredError) return new ApiError(409, error.message);
@@ -274,15 +286,18 @@ export class KernelApiService {
   private readonly autopilotProjects: ReadonlySet<string>;
   readonly policyStore: PolicyStore;
   readonly processRegistry: ProcessRegistry;
+  private readonly runtimeMode: KernelRuntimeMode;
 
   constructor(private readonly ledger: Ledger, private readonly scheduler = new Scheduler(ledger),
     private readonly notify: () => void = () => {}, private readonly hooks: KernelApiHooks = {},
-    autopilotProjects: readonly string[] = [], policyStore = new PolicyStore(), processRegistry = new ProcessRegistry()) {
+    autopilotProjects: readonly string[] = [], policyStore = new PolicyStore(), processRegistry = new ProcessRegistry(),
+    runtimeMode: KernelRuntimeMode = detectRuntimeMode()) {
     migratePlanner(ledger);
     this.state = new TaskStateMachine(ledger);
     this.autopilotProjects = new Set(autopilotProjects);
     this.policyStore = policyStore;
     this.processRegistry = processRegistry;
+    this.runtimeMode = runtimeMode;
   }
 
   private autopilotEnabled(project: { id?: unknown; status?: unknown }): boolean {
@@ -299,7 +314,7 @@ export class KernelApiService {
     for (const { status, count } of this.ledger.db.prepare('SELECT status,count(*) AS count FROM plan_requests GROUP BY status').all()) {
       planRequests[String(status)] = Number(count);
     }
-    return { status: 'ok', planRequests, now: new Date().toISOString(), ...counts, autopilotProjects, projects: activeProjects };
+    return { status: 'ok', runtimeMode: this.runtimeMode, platform: process.platform, planRequests, now: new Date().toISOString(), ...counts, autopilotProjects, projects: activeProjects };
   }
 
   getProjectMemory(projectId: string) {
@@ -456,10 +471,28 @@ export class KernelApiService {
     return result;
   }
 
+  private enrichTaskDag(task: Record<string, unknown>) {
+    const id = String(task.id);
+    const status = String(task.status);
+    const dep = evaluateTaskDependencies(this.ledger.db, id);
+    const blocked = isDagBlockedTask(this.ledger.db, id, status);
+    return {
+      blockedBy: dep.blockedBy,
+      ...(blocked ? { dagStatus: 'blocked' as const } : dep.blockedBy.length ? { dagStatus: 'waiting' as const } : {}),
+    };
+  }
+
   getTask(id: string) {
     const task = this.ledger.db.prepare(`SELECT ${taskFields} FROM tasks WHERE id=?`).get(id);
     if (!task) throw new ApiError(404, 'Task not found');
-    return { ...task, spec: jsonColumn(task.spec), verdictEvidence: jsonColumn(task.verdictEvidence) };
+    const edges = listTaskEdges(this.ledger.db, id);
+    return {
+      ...task,
+      spec: jsonColumn(task.spec),
+      verdictEvidence: jsonColumn(task.verdictEvidence),
+      ...this.enrichTaskDag(task),
+      ...(edges.incoming.length || edges.outgoing.length ? { edges } : {}),
+    };
   }
 
   listTasks(filter: Record<string, unknown>) {
@@ -475,43 +508,258 @@ export class KernelApiService {
       : this.ledger.db.prepare(sql).all(status, status, projectId, projectId, limit);
     return rows.map((task) => {
       const evidence = jsonColumn(task.verdictEvidence);
+      const dag = this.enrichTaskDag(task);
       if (compact) {
-        return { ...task, spec: jsonColumn(task.spec), verdictEvidence: null, verdictSummary: summarizeVerdictEvidence(evidence) };
+        return { ...task, spec: jsonColumn(task.spec), verdictEvidence: null, verdictSummary: summarizeVerdictEvidence(evidence), ...dag };
       }
-      return { ...task, spec: jsonColumn(task.spec), verdictEvidence: evidence };
+      return { ...task, spec: jsonColumn(task.spec), verdictEvidence: evidence, ...dag };
     });
+  }
+
+  private normalizeTaskSpecInput(data: Record<string, unknown>, projectId: string): {
+    specJson: string;
+    dependsOn: string[];
+    joinPolicy: JoinPolicy;
+  } {
+    const rawSpec = data.spec !== null && typeof data.spec === 'object' && !Array.isArray(data.spec)
+      ? { ...(data.spec as Record<string, unknown>) }
+      : data.spec === undefined ? {} : data.spec;
+
+    let workflowMode: WorkflowMode | undefined;
+    const rawWorkflowMode = data.workflowMode ?? (rawSpec && typeof rawSpec === 'object' && !Array.isArray(rawSpec)
+      ? (rawSpec as Record<string, unknown>).workflowMode : undefined);
+    if (rawWorkflowMode !== undefined) {
+      if (!isWorkflowMode(rawWorkflowMode)) throw new ApiError(400, 'Invalid workflowMode');
+      workflowMode = rawWorkflowMode;
+    }
+
+    let workspaceKind: WorkspaceKind | undefined;
+    const rawWorkspaceKind = data.workspaceKind ?? (rawSpec && typeof rawSpec === 'object' && !Array.isArray(rawSpec)
+      ? (rawSpec as Record<string, unknown>).workspaceKind : undefined);
+    if (rawWorkspaceKind !== undefined) {
+      if (!isWorkspaceKind(rawWorkspaceKind)) throw new ApiError(400, 'Invalid workspaceKind');
+      workspaceKind = rawWorkspaceKind;
+    } else if (projectId === ADHOC_PROJECT_ID) {
+      workspaceKind = 'scratch';
+    }
+
+    const rawCwd = data.cwd ?? (rawSpec && typeof rawSpec === 'object' && !Array.isArray(rawSpec)
+      ? (rawSpec as Record<string, unknown>).cwd : undefined);
+    let cwd: string | undefined;
+    if (rawCwd !== undefined) {
+      if (typeof rawCwd !== 'string' || !rawCwd.trim() || rawCwd.length > 2000 || rawCwd.includes('\0')) {
+        throw new ApiError(400, 'Invalid cwd');
+      }
+      cwd = rawCwd.trim();
+    }
+
+    const rawOnUpstreamFailure = data.onUpstreamFailure ?? (rawSpec && typeof rawSpec === 'object' && !Array.isArray(rawSpec)
+      ? (rawSpec as Record<string, unknown>).onUpstreamFailure : undefined);
+    let onUpstreamFailure: 'cancel' | 'block' | undefined;
+    if (rawOnUpstreamFailure !== undefined) {
+      if (rawOnUpstreamFailure !== 'cancel' && rawOnUpstreamFailure !== 'block') {
+        throw new ApiError(400, 'Invalid onUpstreamFailure');
+      }
+      onUpstreamFailure = rawOnUpstreamFailure;
+    }
+
+    let normalizedSpec: unknown = rawSpec;
+    if (rawSpec !== null && typeof rawSpec === 'object' && !Array.isArray(rawSpec)) {
+      const specRecord = { ...(rawSpec as Record<string, unknown>) };
+      if (projectId === ADHOC_PROJECT_ID && workflowMode === undefined) {
+        workflowMode = 'v0_direct';
+      }
+      if (workflowMode !== undefined) {
+        specRecord.workflowMode = workflowMode;
+        specRecord.verifyProfile = workflowModeToVerifyProfile(workflowMode);
+      } else if (data.verifyProfile !== undefined || specRecord.verifyProfile !== undefined) {
+        const candidate = data.verifyProfile !== undefined ? data.verifyProfile : specRecord.verifyProfile;
+        const verifyProfile: VerifyProfile = candidate === 'fast' ? 'fast' : 'standard';
+        specRecord.verifyProfile = verifyProfile;
+      }
+      if (workspaceKind !== undefined) specRecord.workspaceKind = workspaceKind;
+      if (cwd !== undefined) specRecord.cwd = cwd;
+      if (onUpstreamFailure !== undefined) specRecord.onUpstreamFailure = onUpstreamFailure;
+      normalizedSpec = specRecord;
+    }
+
+    let dependsOn: string[] = [];
+    if (data.dependsOn !== undefined) {
+      if (!Array.isArray(data.dependsOn) || data.dependsOn.length > 50
+        || data.dependsOn.some((dep) => typeof dep !== 'string' || !dep.trim() || dep.length > 200 || dep.includes('\0'))) {
+        throw new ApiError(400, 'Invalid dependsOn');
+      }
+      dependsOn = [...new Set(data.dependsOn.map((dep) => dep.trim()))];
+    }
+
+    const rawJoinPolicy = data.joinPolicy ?? 'all';
+    if (typeof rawJoinPolicy !== 'string' || !(JOIN_POLICIES as readonly string[]).includes(rawJoinPolicy)) {
+      throw new ApiError(400, 'Invalid joinPolicy');
+    }
+
+    return {
+      specJson: JSON.stringify(normalizedSpec ?? {}),
+      dependsOn,
+      joinPolicy: rawJoinPolicy as JoinPolicy,
+    };
   }
 
   enqueueTask(data: Record<string, unknown>) {
     const id = data.id === undefined ? randomUUID() : stringField(data, 'id', 200);
-    const projectId = stringField(data, 'projectId', 200);
+    const projectId = data.projectId === undefined ? ADHOC_PROJECT_ID : stringField(data, 'projectId', 200);
     const title = stringField(data, 'title', 500);
-    const rawSpec = data.spec !== null && typeof data.spec === 'object' && !Array.isArray(data.spec)
-      ? { ...(data.spec as Record<string, unknown>) }
-      : data.spec === undefined ? {} : data.spec;
-    let normalizedSpec: unknown = rawSpec;
-    if (rawSpec !== null && typeof rawSpec === 'object' && !Array.isArray(rawSpec)) {
-      const specRecord = rawSpec as Record<string, unknown>;
-      if (data.verifyProfile !== undefined || specRecord.verifyProfile !== undefined) {
-        const candidate = data.verifyProfile !== undefined ? data.verifyProfile : specRecord.verifyProfile;
-        const verifyProfile: VerifyProfile = candidate === 'fast' ? 'fast' : 'standard';
-        normalizedSpec = { ...specRecord, verifyProfile };
-      }
-    }
-    const spec = JSON.stringify(normalizedSpec ?? {});
+    const { specJson: spec, dependsOn, joinPolicy } = this.normalizeTaskSpecInput(data, projectId);
     const priority = integer(data.priority ?? 0, 'priority', -Number.MAX_SAFE_INTEGER);
     const maxRework = integer(data.maxRework ?? 2, 'maxRework', 0);
     const now = Date.now();
     const result = writeTransaction(this.ledger.db, () => {
+      if (projectId === ADHOC_PROJECT_ID) {
+        ensureAdhocProject(this.ledger, { nowMs: now });
+      }
       if (!this.ledger.db.prepare('SELECT 1 FROM projects WHERE id=?').get(projectId)) throw new ApiError(404, 'Project not found');
       if (this.ledger.db.prepare('SELECT 1 FROM tasks WHERE id=?').get(id)) throw new ApiError(409, 'Task already exists');
       this.state.enqueue({ id, projectId, title, spec, priority, maxRework }, now);
-      const task = this.ledger.db.prepare(`SELECT ${taskFields} FROM tasks WHERE id=?`).get(id);
-      return { ...task, spec: jsonColumn(task?.spec), verdictEvidence: null };
+      if (dependsOn.length) {
+        const edges: ProposedEdge[] = dependsOn.map((fromTaskId) => ({
+          fromTaskId,
+          toTaskId: id,
+          kind: 'depends_on',
+          joinPolicy,
+        }));
+        addTaskEdges(this.ledger.db, edges, now);
+      }
+      const task = this.ledger.db.prepare(`SELECT ${taskFields} FROM tasks WHERE id=?`).get(id)!;
+      return { ...task, spec: jsonColumn(task.spec), verdictEvidence: null, ...this.enrichTaskDag(task) };
     });
     this.notify();
     this.hooks.taskEnqueued?.();
     return result;
+  }
+
+  fanoutTasks(data: Record<string, unknown>) {
+    const projectId = data.projectId === undefined ? ADHOC_PROJECT_ID : stringField(data, 'projectId', 200);
+    if (!Array.isArray(data.tasks) || data.tasks.length < 1 || data.tasks.length > 50) {
+      throw new ApiError(400, 'Expected non-empty tasks array (1..50)');
+    }
+    const batchId = data.batchId === undefined ? `batch-${randomUUID()}` : stringField(data, 'batchId', 200);
+    const now = Date.now();
+
+    const result = writeTransaction(this.ledger.db, () => {
+      if (projectId === ADHOC_PROJECT_ID) {
+        ensureAdhocProject(this.ledger, { nowMs: now });
+      }
+      if (!this.ledger.db.prepare('SELECT 1 FROM projects WHERE id=?').get(projectId)) {
+        throw new ApiError(404, 'Project not found');
+      }
+
+      const taskIds: string[] = [];
+      const proposedEdges: ProposedEdge[] = [];
+
+      for (const rawItem of data.tasks as unknown[]) {
+        const item = object(rawItem);
+        const id = item.id === undefined ? randomUUID() : stringField(item, 'id', 200);
+        const title = stringField(item, 'title', 500);
+        const itemProjectId = item.projectId === undefined ? projectId : stringField(item, 'projectId', 200);
+        if (itemProjectId === ADHOC_PROJECT_ID) ensureAdhocProject(this.ledger, { nowMs: now });
+        if (!this.ledger.db.prepare('SELECT 1 FROM projects WHERE id=?').get(itemProjectId)) {
+          throw new ApiError(404, 'Project not found');
+        }
+        if (this.ledger.db.prepare('SELECT 1 FROM tasks WHERE id=?').get(id)) {
+          throw new ApiError(409, `Task ${id} already exists`);
+        }
+        const { specJson, dependsOn, joinPolicy } = this.normalizeTaskSpecInput(item, itemProjectId);
+        const priority = integer(item.priority ?? 0, 'priority', -Number.MAX_SAFE_INTEGER);
+        const maxRework = integer(item.maxRework ?? 2, 'maxRework', 0);
+        this.state.enqueue({ id, projectId: itemProjectId, title, spec: specJson, priority, maxRework }, now);
+        taskIds.push(id);
+        for (const fromTaskId of dependsOn) {
+          proposedEdges.push({ fromTaskId, toTaskId: id, kind: 'depends_on', joinPolicy });
+        }
+      }
+
+      let joinTaskId: string | null = null;
+      if (data.joinTask !== undefined && data.joinTask !== null) {
+        const joinObj = object(data.joinTask);
+        joinTaskId = joinObj.id === undefined ? randomUUID() : stringField(joinObj, 'id', 200);
+        const joinTitle = stringField(joinObj, 'title', 500);
+        const joinProjectId = joinObj.projectId === undefined ? projectId : stringField(joinObj, 'projectId', 200);
+        if (joinProjectId === ADHOC_PROJECT_ID) ensureAdhocProject(this.ledger, { nowMs: now });
+        if (!this.ledger.db.prepare('SELECT 1 FROM projects WHERE id=?').get(joinProjectId)) {
+          throw new ApiError(404, 'Project not found');
+        }
+        if (this.ledger.db.prepare('SELECT 1 FROM tasks WHERE id=?').get(joinTaskId)) {
+          throw new ApiError(409, `Task ${joinTaskId} already exists`);
+        }
+        const { specJson, dependsOn, joinPolicy } = this.normalizeTaskSpecInput(joinObj, joinProjectId);
+        const priority = integer(joinObj.priority ?? 0, 'priority', -Number.MAX_SAFE_INTEGER);
+        const maxRework = integer(joinObj.maxRework ?? 2, 'maxRework', 0);
+        this.state.enqueue({ id: joinTaskId, projectId: joinProjectId, title: joinTitle, spec: specJson, priority, maxRework }, now);
+        for (const childId of taskIds) {
+          proposedEdges.push({ fromTaskId: childId, toTaskId: joinTaskId, kind: 'depends_on', joinPolicy });
+        }
+        for (const extraDep of dependsOn) {
+          proposedEdges.push({ fromTaskId: extraDep, toTaskId: joinTaskId, kind: 'depends_on', joinPolicy });
+        }
+      }
+
+      const edges = addTaskEdges(this.ledger.db, proposedEdges, now);
+      this.ledger.appendEvent({
+        ts: now,
+        entityType: 'workflow',
+        entityId: batchId,
+        eventType: 'workflow.fanout_created',
+        payload: { batchId, projectId, taskIds, joinTaskId, edgeCount: edges.length },
+      });
+      return { batchId, projectId, taskIds, joinTaskId, edges };
+    });
+
+    this.notify();
+    this.hooks.taskEnqueued?.();
+    return result;
+  }
+
+  listTaskArtifacts(id: string) {
+    return listTaskArtifacts(this.ledger.db, id);
+  }
+
+  createTaskArtifact(id: string, data: Record<string, unknown>) {
+    const rawKind = stringField(data, 'kind', 64);
+    if (!(ARTIFACT_KINDS as readonly string[]).includes(rawKind)) {
+      throw new ApiError(400, 'Invalid artifact kind');
+    }
+    const summary = stringField(data, 'summary', 2048);
+    const uri = stringField(data, 'uri', 2000);
+    const sizeBytes = data.sizeBytes === undefined ? undefined : integer(data.sizeBytes, 'sizeBytes', 0);
+    const artifact = recordTaskArtifact(this.ledger, id, {
+      kind: rawKind as ArtifactKind,
+      summary,
+      uri,
+      ...(sizeBytes === undefined ? {} : { sizeBytes }),
+      nowMs: Date.now(),
+    });
+    this.notify();
+    return artifact;
+  }
+
+  addTaskEdge(data: Record<string, unknown>) {
+    const fromTaskId = stringField(data, 'fromTaskId', 200);
+    const toTaskId = stringField(data, 'toTaskId', 200);
+    const kind = data.kind === undefined ? 'depends_on' : stringField(data, 'kind', 32);
+    if (kind !== 'depends_on' && kind !== 'soft_depends' && kind !== 'loop_back') {
+      throw new ApiError(400, 'Invalid edge kind');
+    }
+    const joinPolicy = data.joinPolicy === undefined ? 'all' : stringField(data, 'joinPolicy', 16);
+    if (joinPolicy !== 'all' && joinPolicy !== 'any') {
+      throw new ApiError(400, 'Invalid joinPolicy');
+    }
+    const created = writeTransaction(this.ledger.db, () => addTaskEdges(this.ledger.db, [{
+      fromTaskId,
+      toTaskId,
+      kind,
+      joinPolicy,
+    }], Date.now()));
+    this.notify();
+    return created[0]!;
   }
 
   getPolicy(): KernelPolicy {

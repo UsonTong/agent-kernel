@@ -6,9 +6,10 @@ import { chmod, constants, copyFile, lstat, mkdir, mkdtemp, open, readdir, realp
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import type { ProcessRegistry } from '../control/process-registry.js';
-import { matchRiskPaths } from '../policy/policy.js';
+import { DEFAULT_POLICY, matchRiskPaths } from '../policy/policy.js';
 import { killProcessGroup } from '../reconcile/watchdog.js';
 import type { Verdict } from '../state/state-machine.js';
+import { evaluateWorkflowEscalation, resolveWorkflowMode } from '../v2/workflow-modes.js';
 import type {
   AcceptanceContract, CommandEvidence, VerificationCheck, VerificationCheckId, VerificationCommand,
   VerificationEvidence, VerificationResult, VerifyCommitRequest, VerifyProfile,
@@ -392,6 +393,7 @@ function parallelMax(): number {
 export interface CleanCommandScope {
   changedPaths: readonly string[];
   alwaysFullPaths?: readonly string[];
+  forceFull?: boolean;
 }
 
 export async function runCleanCommands(
@@ -413,7 +415,7 @@ export async function runCleanCommands(
     await git.exportTree(entries, tree);
     const env = commandEnv(scratch, hooks);
     const activeFlags = commands.map((command) =>
-      scope ? shouldRunCommand(command, scope.changedPaths, newTests, scope.alwaysFullPaths) : true);
+      scope && !scope.forceFull ? shouldRunCommand(command, scope.changedPaths, newTests, scope.alwaysFullPaths) : true);
     const maxConcurrency = parallelMax();
     for (let index = 0; index < commands.length; ) {
       if (runtime?.signal?.aborted) break;
@@ -507,14 +509,28 @@ function providerIdentity(provider: string): string {
   return name;
 }
 
+function countDiffChangedLines(diffText: string): number {
+  let count = 0;
+  for (const line of diffText.split(/\r?\n/)) {
+    if ((line.startsWith('+') && !line.startsWith('+++')) || (line.startsWith('-') && !line.startsWith('---'))) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 export async function verifyCommit(request: VerifyCommitRequest): Promise<VerificationResult> {
-  const verifyProfile: VerifyProfile = request.verifyProfile === 'fast' ? 'fast' : 'standard';
+  const requestedWorkflowMode = request.workflowMode;
+  const verifyProfile: VerifyProfile = requestedWorkflowMode
+    ? (requestedWorkflowMode === 'v0_direct' ? 'fast' : 'standard')
+    : (request.verifyProfile === 'fast' ? 'fast' : 'standard');
   const evidence: VerificationEvidence = {
     baseCommit: request.baseCommit, headCommit: request.headCommit,
     checks: checks.map((id) => ({ id, status: 'not_run', detail: 'Awaiting earlier checks' })),
     commands: [], protectedFingerprints: {},
     review: { status: 'not_run', authorProvider: request.authorProvider, reviewerProvider: request.reviewerProvider },
     verifyProfile,
+    ...(requestedWorkflowMode ? { workflowMode: requestedWorkflowMode } : {}),
   };
   let current: VerificationCheckId = 'new_commit';
   let directory: string | undefined;
@@ -560,12 +576,40 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
       ...(contract.protectedPaths ? { legacyProtectedPaths: contract.protectedPaths } : {}),
       ...(request.policy ? { policy: request.policy } : {}),
     });
+    const policy = request.policy ?? DEFAULT_POLICY;
+    let diffCache: string | undefined;
+    const readDiff = async (): Promise<string> => {
+      diffCache ??= await git.diff(base, head);
+      return diffCache;
+    };
+    const workflowDecision = requestedWorkflowMode
+      ? evaluateWorkflowEscalation({
+          requestedMode: requestedWorkflowMode,
+          changedPaths: changed,
+          changedLines: requestedWorkflowMode === 'v0_direct' ? countDiffChangedLines(await readDiff()) : 0,
+          isCodeRepo: true,
+          escalatedByRiskPaths,
+          trustMode: policy.trustMode,
+        })
+      : evaluateWorkflowEscalation({
+          requestedMode: resolveWorkflowMode({ verifyProfile }),
+          changedPaths: changed,
+          changedLines: 0,
+          isCodeRepo: false,
+          escalatedByRiskPaths,
+          trustMode: policy.trustMode,
+        });
+    if (requestedWorkflowMode) {
+      evidence.effectiveWorkflowMode = workflowDecision.effectiveMode;
+      if (workflowDecision.scaleThresholdExceeded) evidence.scaleThresholdExceeded = true;
+      if (workflowDecision.reasons.length) evidence.escalationReasons = workflowDecision.reasons;
+    }
     if (escalatedByRiskPaths.length) {
       evidence.escalatedByRiskPaths = escalatedByRiskPaths;
       evidence.reviewMode = 'strict_v2';
       setCheck('passed', `Risk paths touched (${escalatedByRiskPaths.length}); escalated to strict V2 review without blocking edits`, escalatedByRiskPaths);
     } else {
-      evidence.reviewMode = verifyProfile;
+      evidence.reviewMode = workflowDecision.reviewMode;
       setCheck('passed', 'Protected file SHA-256 fingerprints match the baseline');
     }
 
@@ -582,7 +626,8 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
 
     current = 'clean_commands';
     let pending: string[] = [];
-    const docsOnly = escalatedByRiskPaths.length === 0
+    const docsOnly = !workflowDecision.forceFullCommands
+      && escalatedByRiskPaths.length === 0
       && isDocsOnlyDiff(changed)
       && protectedFiles.addedTests.length === 0
       && changed.every((path) => {
@@ -592,12 +637,15 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     if (docsOnly) {
       evidence.fastPath = 'docs_only';
       setCheck('passed', 'Docs-only fast path: skipped build/test commands');
+    } else if (!contract.commands.length && requestedWorkflowMode && workflowDecision.allowZeroCommands) {
+      setCheck('passed', 'v0_direct workflow: no acceptance commands required');
     } else {
       if (!contract.commands.length) return finish('unverified', 'No trusted acceptance commands were configured');
       const newTests = new Set(protectedFiles.addedTests);
       const scope: CleanCommandScope = {
         changedPaths: changed,
         ...(contract.alwaysFullPaths ? { alwaysFullPaths: contract.alwaysFullPaths } : {}),
+        ...(workflowDecision.forceFullCommands ? { forceFull: true } : {}),
       };
       const runtime: CommandRuntimeContext = {
         ...(request.processRegistry ? { processRegistry: request.processRegistry } : {}),
@@ -607,7 +655,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
       };
       if (request.executeClean) {
         const activeFlags = contract.commands.map((command) =>
-          shouldRunCommand(command, scope.changedPaths, newTests, scope.alwaysFullPaths));
+          scope.forceFull ? true : shouldRunCommand(command, scope.changedPaths, newTests, scope.alwaysFullPaths));
         const activeCommands = contract.commands.filter((_, i) => activeFlags[i]);
         const executed = activeCommands.length
           ? await request.executeClean(head, activeCommands, protectedFiles.addedTests)
@@ -639,8 +687,10 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     }
 
     current = 'cross_model_review';
-    if (verifyProfile === 'fast' && escalatedByRiskPaths.length === 0) {
-      const fastDetail = 'Fast verify profile: skipped second-model review after all deterministic gates passed';
+    if (!workflowDecision.requiresCrossModelReview) {
+      const fastDetail = requestedWorkflowMode === 'v0_direct'
+        ? 'v0_direct workflow: skipped second-model review after direct checks passed'
+        : 'Fast verify profile: skipped second-model review after all deterministic gates passed';
       evidence.review.summary = fastDetail;
       if (pending.length) {
         setCheck('passed', fastDetail);
@@ -659,7 +709,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
       return finish('unverified', 'Cross-model reviewer is unavailable');
     }
     const result = await request.reviewer({ authorProvider: request.authorProvider, reviewerProvider: request.reviewerProvider,
-      diff: await git.diff(base, head), evidence: structuredClone(evidence) });
+      diff: await readDiff(), evidence: structuredClone(evidence) });
     if (typeof result.summary === 'string') evidence.review.summary = result.summary.slice(0, 8192);
     if (result.decision === 'approve') {
       evidence.review.status = 'approved';

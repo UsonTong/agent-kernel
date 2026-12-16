@@ -1,4 +1,5 @@
-import { resolve } from 'node:path';
+import { mkdirSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { userInfo } from 'node:os';
 import { readFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
@@ -15,6 +16,7 @@ import { ProcessRegistry } from './control/process-registry.js';
 import type { JsonValue } from './ledger/events.js';
 import { Ledger } from './ledger/ledger.js';
 import { PolicyStore } from './policy/policy.js';
+import { resolveWindowsNativeConfig } from './runtime/windows-native.js';
 import { WindowsRunner, type WindowsConfig } from './orca/windows.js';
 import { ExecFileOrcaCommandRunner } from './orca/runner.js';
 import { OrcaAdapter } from './orca/adapter.js';
@@ -46,21 +48,23 @@ function hostTargets(env: NodeJS.ProcessEnv) {
 }
 
 export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
-  const dbPath = resolve(required(env, 'KERNEL_DB_PATH'));
+  const nativeConfig = resolveWindowsNativeConfig(env);
+  const explicitNative = env.KERNEL_RUNTIME_MODE?.trim().toLowerCase() === 'windows-native';
+  const dbPath = explicitNative ? nativeConfig.dbPath : resolve(required(env, 'KERNEL_DB_PATH'));
+  mkdirSync(dirname(dbPath), { recursive: true });
   const token = required(env, 'KERNEL_TOKEN');
   if (/\s/.test(token)) throw new Error('KERNEL_TOKEN must not contain whitespace');
-  const port = Number(env.KERNEL_PORT ?? 8787);
-  if (!/^\d+$/.test(env.KERNEL_PORT ?? '8787') || !Number.isInteger(port) || port < 0 || port > 65_535) throw new Error('Invalid KERNEL_PORT');
+  const port = nativeConfig.port;
   const onError = (error: unknown): void => { process.stderr.write(`Agent kernel: ${error instanceof Error ? error.message : String(error)}\n`); };
   const config = readAutopilotConfig(env);
   const projectOrigins = readProjectOrigins(env.KERNEL_PROJECT_ORIGINS);
   const targets = hostTargets(env);
   const ledger = new ObservableLedger(dbPath, env.KERNEL_PROJECT_DOCS_DIR);
-  const policyStore = new PolicyStore(env.KERNEL_POLICY_PATH);
+  const policyStore = new PolicyStore(explicitNative ? nativeConfig.policyPath : env.KERNEL_POLICY_PATH);
   const processRegistry = new ProcessRegistry();
   const scheduler = new Scheduler(ledger);
-  const orcaOptions = { executable: env.KERNEL_ORCA_BIN ?? (process.platform === 'win32' ? 'orca' : 'orca-ide'),
-    environment: 'wsl-local' };
+  const orcaOptions = { executable: nativeConfig.orcaBin,
+    environment: nativeConfig.executionEnvironment };
   const orca = new OrcaReconcileClient(orcaOptions);
   const reconciler = new Reconciler(ledger, orca, { onError,
     targets: new Map([...targets].map(([environment, { host }]) =>
@@ -68,13 +72,13 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   let autopilot: Autopilot | undefined;
   if (config.projectIds.length) {
     const first = ledger.db.prepare(`SELECT repo_path AS repoPath FROM projects WHERE id IN (${config.projectIds.map(() => '?').join(',')})
-      ORDER BY execution_environment='wsl-local' DESC, created_at, id LIMIT 1`).get(...config.projectIds) as { repoPath: string } | undefined;
+      ORDER BY execution_environment=? DESC, created_at, id LIMIT 1`).get(...config.projectIds, nativeConfig.executionEnvironment) as { repoPath: string } | undefined;
     const mailboxWorktree = config.mailboxWorktree ?? (first ? `path:${first.repoPath}` : undefined);
     if (mailboxWorktree) {
       autopilot = new Autopilot(ledger, new OrcaAdapter({ ...orcaOptions, mailboxWorktree, mailboxTitle: 'kernel-autopilot-mailbox' }), {
         projectIds: config.projectIds, projectOrigins, targets, intervalMs: config.intervalMs, leaseDurationMs: config.leaseDurationMs,
         ...(process.platform === 'linux' && userInfo().username === 'kernel' ? { reviewReader: env.KERNEL_REVIEW_READER ?? 'agent' } : {}),
-        ...(env.KERNEL_MODEL_SETTINGS_PATH ? { modelSettingsPath: env.KERNEL_MODEL_SETTINGS_PATH } : {}),
+        ...(nativeConfig.modelSettingsPath ? { modelSettingsPath: nativeConfig.modelSettingsPath } : {}),
         workerStallMs: config.workerStallMs, reviewTimeoutMs: config.reviewTimeoutMs, reviewerProviders: config.reviewerProviders,
         reviewerExclude: config.reviewerExclude, allowSameProviderReviewFallback: config.allowSameProviderReviewFallback,
         maxPerProvider: config.maxPerProvider,
@@ -85,8 +89,8 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
     } else onError(new Error('Autopilot disabled: none of KERNEL_AUTOPILOT_PROJECTS is registered'));
   }
   const autopilotProjects = autopilot ? [...config.projectIds] : [];
-  const api = createKernelApiServer({ ledger, scheduler, token, port, host: env.KERNEL_HOST ?? '127.0.0.1', onError, autopilotProjects,
-    policyStore, processRegistry,
+  const api = createKernelApiServer({ ledger, scheduler, token, port, host: nativeConfig.host, onError, autopilotProjects,
+    policyStore, processRegistry, runtimeMode: nativeConfig.runtimeMode,
     hooks: { taskEnqueued: () => autopilot?.trigger(), decisionAnswered: () => autopilot?.trigger(),
       concurrencyUpdated: () => autopilot?.trigger(),
       deliverSteer: async (request) => autopilot

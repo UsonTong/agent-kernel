@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import { Ledger, restoreFromBackup, TaskNotClaimableError, TaskStateMachine, verifyBackup } from '../src/index.js';
 
-const tables = ['decision_cards', 'events', 'executions', 'projects', 'resource_allocations', 'signals', 'tasks'] as const;
+const tables = ['decision_cards', 'events', 'executions', 'projects', 'resource_allocations', 'signals', 'task_artifacts', 'task_edges', 'tasks'] as const;
 
 function openFixture(t: TestContext) {
   const directory = mkdtempSync(join(process.cwd(), '.test-tmp-ledger-'));
@@ -90,7 +90,7 @@ if (!isMainThread) {
     assert.equal(ledger.db.prepare('PRAGMA foreign_keys').get()?.foreign_keys, 1);
     assert.equal(ledger.db.prepare('PRAGMA synchronous').get()?.synchronous, 1);
     const before = ledger.db.prepare('SELECT * FROM schema_migrations').all();
-    assert.deepEqual(before.map((row) => row.version), [1, 2, 3]);
+    assert.deepEqual(before.map((row) => row.version), [1, 2, 3, 4]);
 
     seedTask(ledger);
     const concurrentConnection = new Ledger(ledger.path);
@@ -230,7 +230,7 @@ if (!isMainThread) {
     }
     const ledger = new Ledger(path);
     try {
-      assert.deepEqual(ledger.db.prepare('SELECT version FROM schema_migrations').all().map((row) => row.version), [1, 2, 3]);
+      assert.deepEqual(ledger.db.prepare('SELECT version FROM schema_migrations').all().map((row) => row.version), [1, 2, 3, 4]);
       assert.equal(ledger.db.prepare('PRAGMA journal_mode').get()?.journal_mode, 'wal');
       assert.deepEqual(ledger.queryEvents().map(({ entityId }) => entityId).sort(), workers.map((_, index) => String(index)));
     } finally {

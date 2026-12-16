@@ -1,4 +1,5 @@
 import type { JsonValue } from '../ledger/events.js';
+import { isWorkflowMode, isWorkspaceKind, type WorkflowMode, type WorkspaceKind } from '../v2/workflow-modes.js';
 import type { VerifyProfile } from '../verify/contract.js';
 
 export const TASK_KINDS = ['backend', 'frontend', 'test', 'research'] as const;
@@ -14,6 +15,9 @@ export interface TaskSpec {
   model?: string;
   effort?: string;
   verifyProfile: VerifyProfile;
+  workflowMode?: WorkflowMode;
+  workspaceKind?: WorkspaceKind;
+  cwd?: string;
   /** False for specs the autopilot must never dispatch, such as read-only pilot probes. */
   dispatchable: boolean;
 }
@@ -50,6 +54,12 @@ export function parseTaskSpec(spec: JsonValue, title: string): TaskSpec {
   const provider = token(data.provider);
   const model = token(data.model);
   const effort = token(data.effort);
+  const workflowMode = isWorkflowMode(data.workflowMode) ? data.workflowMode : undefined;
+  const workspaceKind = isWorkspaceKind(data.workspaceKind) ? data.workspaceKind : undefined;
+  const cwd = text(data.cwd, 2000);
+  const verifyProfile: VerifyProfile = workflowMode
+    ? (workflowMode === 'v0_direct' ? 'fast' : 'standard')
+    : (data.verifyProfile === 'fast' ? 'fast' : 'standard');
   return {
     kind: kind(data.kind) ?? kind(data.category) ?? 'backend',
     goal: text(data.goal) ?? text(data.description) ?? title,
@@ -58,7 +68,10 @@ export function parseTaskSpec(spec: JsonValue, title: string): TaskSpec {
     ...(provider ? { provider } : {}),
     ...(model ? { model } : {}),
     ...(effort ? { effort } : {}),
-    verifyProfile: data.verifyProfile === 'fast' ? 'fast' : 'standard',
+    verifyProfile,
+    ...(workflowMode ? { workflowMode } : {}),
+    ...(workspaceKind ? { workspaceKind } : {}),
+    ...(cwd ? { cwd } : {}),
     dispatchable: data.kind !== 'read_only_probe',
   };
 }

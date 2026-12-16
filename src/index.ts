@@ -54,6 +54,35 @@ export { cleanupWorktreeIndexLocks, ProcessRegistry } from './control/process-re
 export type {
   ProcessKind, RegisteredProcess, RegisteredProcessInput, TerminateTaskOptions, TerminationReport,
 } from './control/process-registry.js';
+export {
+  addTaskEdges, ARTIFACT_KINDS, assertNoDagCycle, CycleDetectedError, EDGE_KINDS,
+  evaluateTaskDependencies, isDagBlockedTask, JOIN_POLICIES, listTaskArtifacts, listTaskEdges,
+  recordTaskArtifact, settleImpossibleDagTasks,
+} from './v2/dag.js';
+export type {
+  ArtifactKind, DagDependencyStatus, EdgeKind, JoinPolicy, ProposedEdge, TaskArtifact, TaskEdge,
+  UpstreamFailureSettlement,
+} from './v2/dag.js';
+export {
+  ADHOC_PROJECT_ID, DEFAULT_DIRECT_FILE_THRESHOLD, DEFAULT_DIRECT_LINE_THRESHOLD, defaultScratchBaseDir,
+  ensureAdhocProject, evaluateWorkflowEscalation, isWorkflowMode, isWorkspaceKind, resolveWorkflowMode,
+  WORKFLOW_MODES, workflowModeToVerifyProfile, WORKSPACE_KINDS,
+} from './v2/workflow-modes.js';
+export type {
+  WorkflowEscalationDecision, WorkflowEscalationInput, WorkflowMode, WorkspaceKind,
+} from './v2/workflow-modes.js';
+export {
+  defaultWorktreesBaseDir, ensureWorkspaceDirs, GitWorktreeWorkspaceProvider, HostWorkspaceProvider,
+  ScratchWorkspaceProvider, snapshotRefName, WorkspaceManager, WslSandboxWorkspaceProvider,
+} from './workspace/provider.js';
+export type {
+  PreparedWorkspace, WorkspacePrepareRequest, WorkspaceProvider,
+} from './workspace/provider.js';
+export {
+  defaultWindowsDataDir, defaultWindowsModelConfigPath, detectRuntimeMode, KERNEL_RUNTIME_MODES,
+  resolveWindowsNativeConfig,
+} from './runtime/windows-native.js';
+export type { KernelRuntimeMode, WindowsNativeRuntimeConfig } from './runtime/windows-native.js';
 export { WorktreeWriterLock, WorktreeBusyError, InvalidWorktreeWriterError } from './handoff/writer-lock.js';
 export type { WriterCredentials, WorktreeWriteLease } from './handoff/writer-lock.js';
 export { createWipCheckpoint } from './handoff/checkpoint.js';

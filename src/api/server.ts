@@ -4,6 +4,7 @@ import type { AddressInfo } from 'node:net';
 import { ProcessRegistry } from '../control/process-registry.js';
 import type { Ledger } from '../ledger/ledger.js';
 import { PolicyStore } from '../policy/policy.js';
+import type { KernelRuntimeMode } from '../runtime/windows-native.js';
 import type { Scheduler } from '../scheduler/scheduler.js';
 import { CompletionEventHub, type CompletionEventHubOptions } from './event-hub.js';
 import { createMcpHandler, rpcError } from './mcp.js';
@@ -23,6 +24,7 @@ export interface KernelApiOptions extends CompletionEventHubOptions {
   policyPath?: string;
   policyStore?: PolicyStore;
   processRegistry?: ProcessRegistry;
+  runtimeMode?: KernelRuntimeMode;
 }
 
 const loopback = new Set(['localhost', '127.0.0.1', '[::1]']);
@@ -94,6 +96,7 @@ export function createKernelApiServer(options: KernelApiOptions) {
     options.autopilotProjects,
     policyStore,
     processRegistry,
+    options.runtimeMode,
   );
   const mcp = createMcpHandler(service);
   const server = createServer({ headersTimeout: 15_000, requestTimeout: 15_000, keepAliveTimeout: 5000, maxHeaderSize: 16_384 }, handle);
@@ -153,6 +156,8 @@ export function createKernelApiServer(options: KernelApiOptions) {
       if (plan) { json(response, 200, service.getRequest(idFromPath(plan[1]!))); return; }
       const taskSignals = /^\/api\/tasks\/([^/]+)\/signals$/.exec(path);
       if (taskSignals) { json(response, 200, service.listTaskSignals(idFromPath(taskSignals[1]!))); return; }
+      const taskArtifacts = /^\/api\/tasks\/([^/]+)\/artifacts$/.exec(path);
+      if (taskArtifacts) { json(response, 200, service.listTaskArtifacts(idFromPath(taskArtifacts[1]!))); return; }
       const task = /^\/api\/tasks\/([^/]+)$/.exec(path);
       if (task) { json(response, 200, service.getTask(idFromPath(task[1]!))); return; }
       switch (path) {
@@ -189,7 +194,11 @@ export function createKernelApiServer(options: KernelApiOptions) {
         json(response, 200, service.setProjectConcurrency(idFromPath(concurrency[1]!), object(await readBody(request))));
         return;
       }
+      if (path === '/api/workflows/fanout') { json(response, 201, service.fanoutTasks(object(await readBody(request)))); return; }
+      if (path === '/api/tasks/edges') { json(response, 201, service.addTaskEdge(object(await readBody(request)))); return; }
       if (path === '/api/tasks') { json(response, 201, service.enqueueTask(object(await readBody(request)))); return; }
+      const postArtifacts = /^\/api\/tasks\/([^/]+)\/artifacts$/.exec(path);
+      if (postArtifacts) { json(response, 201, service.createTaskArtifact(idFromPath(postArtifacts[1]!), object(await readBody(request)))); return; }
       const steer = /^\/api\/tasks\/([^/]+)\/steer$/.exec(path);
       if (steer) { json(response, 200, await service.steerTask(idFromPath(steer[1]!), object(await readBody(request)))); return; }
       const reprioritize = /^\/api\/tasks\/([^/]+)\/reprioritize$/.exec(path);

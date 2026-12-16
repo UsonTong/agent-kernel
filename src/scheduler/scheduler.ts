@@ -4,6 +4,7 @@ import { writeTransaction } from '../ledger/transaction.js';
 import { InvalidStateTransitionError, TaskNotClaimableError, TaskNotFoundError } from '../state/errors.js';
 import { TaskStateMachine, type TaskLeaseState, type TransitionOptions } from '../state/state-machine.js';
 import type { TaskStatus } from '../state/status.js';
+import { evaluateTaskDependencies, settleImpossibleDagTasks } from '../v2/dag.js';
 
 export interface SchedulingCandidate {
   taskId: string;
@@ -27,7 +28,7 @@ export interface SchedulerOptions {
 
 export type SchedulingBlock = 'scheduler_paused' | 'pending_review_backpressure';
 export type CandidateSkip = 'global_concurrency' | 'project_concurrency' | 'provider_concurrency'
-  | 'no_provider' | 'task_no_longer_claimable';
+  | 'no_provider' | 'task_no_longer_claimable' | 'dependency_blocked';
 
 export interface DispatchPlan extends SchedulingCandidate {
   provider: string;
@@ -172,6 +173,7 @@ export class Scheduler {
     const outcome: TickResult = {
       reclaimed: this.state.reclaimExpiredLeases(nowMs), dispatches: [], skipped: [], blockedReason: null,
     };
+    settleImpossibleDagTasks(this.ledger, nowMs);
     if (this.paused) return { ...outcome, blockedReason: 'scheduler_paused' };
     if (this.pendingReviewCount() >= this.maxPendingReview) {
       return { ...outcome, blockedReason: 'pending_review_backpressure' };
@@ -189,6 +191,11 @@ export class Scheduler {
     let codingTotal = coding;
     for (const { taskId, title, projectId, maxConcurrency, specJson, routesJson } of candidates) {
       if (this.projectIds && !this.projectIds.includes(projectId)) continue;
+      const dependency = evaluateTaskDependencies(this.ledger.db, taskId);
+      if (!dependency.satisfied) {
+        outcome.skipped.push({ taskId, reason: 'dependency_blocked' });
+        continue;
+      }
       const projectCount = projectCounts.get(projectId) ?? 0;
       if (codingTotal >= this.maxGlobalCoding || projectCount >= maxConcurrency) {
         outcome.skipped.push({ taskId, reason: codingTotal >= this.maxGlobalCoding ? 'global_concurrency' : 'project_concurrency' });
