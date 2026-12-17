@@ -35,6 +35,12 @@ function tools(service: KernelApiService) {
     set_project_concurrency: tool('Set the project concurrency limit for future dispatches', {
       projectId: str, maxConcurrency: { ...num, minimum: 1, maximum: 8 },
     }, ['projectId', 'maxConcurrency'], (a) => service.setProjectConcurrency(stringField(a, 'projectId'), a)),
+    set_project_autopilot: tool('Hot-switch the autopilot for one project (persistent, no kernel restart needed)', {
+      projectId: str, enabled: { type: 'boolean' },
+    }, ['projectId', 'enabled'], (a) => service.setProjectAutopilot(stringField(a, 'projectId'), a)),
+    delete_project: tool('Delete a project that has no tasks, requests or decisions (for cleaning up test registrations)', {
+      projectId: str,
+    }, ['projectId'], (a) => service.deleteProject(stringField(a, 'projectId'))),
     register_project: tool('Register a project in the ledger (zero-config: only repoPath required, auto-reads WORKFLOW.md if present)', {
       id: str, name: str, repoPath: str, defaultBranch: str, verifyCommand: str, maxConcurrency: num,
       contract: obj, routes: obj, pilotSince: str, execution_environment: str, orca_repo: str,

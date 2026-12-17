@@ -29,6 +29,7 @@ import { buildReworkMessage, buildWorkerBrief } from './brief.js';
 import { projectModels, readModelSettings } from './model-settings.js';
 import { BranchDeliveryError, deliverVerifiedBranch, importHostBranch, syncProjectBaseline, type ProjectOrigin } from './origin.js';
 import { DEFAULT_REVIEWER_EXCLUDE, DEFAULT_WORKER_START_TIMEOUT_MS } from './config.js';
+import { resolveProjectList, type AutopilotProjectList } from './projects.js';
 import { applySameProviderNotice, createOrcaReviewer, type ReviewContext } from './reviewer.js';
 import { parseTaskSpec, type TaskSpec } from './spec.js';
 
@@ -50,8 +51,8 @@ export interface AutopilotOrca extends WorkerObserver {
 }
 
 export interface AutopilotOptions {
-  /** Only these projects are dispatched automatically. */
-  projectIds: readonly string[];
+  /** Only these projects are dispatched automatically. A function is re-evaluated on every pass (hot switch). */
+  projectIds: AutopilotProjectList;
   targets?: ReadonlyMap<string, { orca: AutopilotOrca; host: HostRunner; mailboxWorktree: string }>;
   /** Local execution environment handled directly by the primary Orca client ('wsl-local' or 'win-native'). */
   localEnvironment?: string;
@@ -384,7 +385,7 @@ export class Autopilot {
   }
 
   private enabled(projectId: string): boolean {
-    return this.options.projectIds.includes(projectId);
+    return resolveProjectList(this.options.projectIds).includes(projectId);
   }
 
   private availability(provider: string): { allowed: boolean; reason: string | null } {

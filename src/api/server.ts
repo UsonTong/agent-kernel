@@ -205,6 +205,11 @@ export function createKernelApiServer(options: KernelApiOptions) {
         json(response, 200, service.setProjectConcurrency(idFromPath(concurrency[1]!), object(await readBody(request))));
         return;
       }
+      const autopilot = /^\/api\/projects\/([^/]+)\/autopilot$/.exec(path);
+      if (autopilot) {
+        json(response, 200, service.setProjectAutopilot(idFromPath(autopilot[1]!), object(await readBody(request))));
+        return;
+      }
       if (path === '/api/workflows/fanout') { json(response, 201, service.fanoutTasks(object(await readBody(request)))); return; }
       if (path === '/api/tasks/edges') { json(response, 201, service.addTaskEdge(object(await readBody(request)))); return; }
       if (path === '/api/tasks') { json(response, 201, service.enqueueTask(object(await readBody(request)))); return; }
@@ -221,6 +226,8 @@ export function createKernelApiServer(options: KernelApiOptions) {
       if (decision) { json(response, 200, service.answerDecision(idFromPath(decision[1]!), object(await readBody(request)))); return; }
     }
     if (method === 'DELETE') {
+      const delProject = /^\/api\/projects\/([^/]+)$/.exec(path);
+      if (delProject) { request.resume(); json(response, 200, service.deleteProject(idFromPath(delProject[1]!))); return; }
       const delRule = /^\/api\/projects\/([^/]+)\/rules\/([^/]+)$/.exec(path);
       if (delRule) {
         request.resume();

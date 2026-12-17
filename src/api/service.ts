@@ -113,7 +113,7 @@ function summarizeVerdictEvidence(evidence: JsonValue): JsonValue {
   };
 }
 
-const projectFields = 'id,name,repo_path AS repoPath,default_branch AS defaultBranch,verify_command AS verifyCommand,max_concurrency AS maxConcurrency,status,created_at AS createdAt,updated_at AS updatedAt,contract_json AS contract,routes_json AS routes,pilot_since AS pilotSince,execution_environment,orca_repo';
+const projectFields = 'id,name,repo_path AS repoPath,default_branch AS defaultBranch,verify_command AS verifyCommand,max_concurrency AS maxConcurrency,status,created_at AS createdAt,updated_at AS updatedAt,contract_json AS contract,routes_json AS routes,pilot_since AS pilotSince,execution_environment,orca_repo,autopilot_enabled AS autopilotPersisted';
 const taskFields = 'id,project_id AS projectId,title,spec_json AS spec,status,priority,queue_order AS queueOrder,defer_count AS deferCount,rework_count AS reworkCount,max_rework AS maxRework,verdict,verdict_evidence_json AS verdictEvidence,created_at AS createdAt,updated_at AS updatedAt';
 const cardFields = 'id,project_id AS projectId,task_id AS taskId,kind,title,context_md AS contextMd,question,options_json AS options,recommended_option AS recommendedOption,status,answer_text AS answerText,answered_at AS answeredAt,created_at AS createdAt';
 
@@ -256,7 +256,7 @@ function target(data: Record<string, unknown>) {
 }
 
 function projectRow(row: Record<string, unknown>) {
-  return { ...row, contract: jsonColumn(row.contract), routes: jsonColumn(row.routes) };
+  return { ...row, contract: jsonColumn(row.contract), routes: jsonColumn(row.routes), autopilotPersisted: row.autopilotPersisted === 1 };
 }
 
 export interface SteerDispatchRequest {
@@ -279,6 +279,8 @@ export interface KernelApiHooks {
   taskEnqueued?: () => void;
   decisionAnswered?: () => void;
   concurrencyUpdated?: () => void;
+  /** Called after the persistent autopilot switch of a project changed, so the autopilot can pick it up at once. */
+  autopilotUpdated?: () => void;
   policyUpdated?: (policy: KernelPolicy) => void;
   deliverSteer?: (request: SteerDispatchRequest) => Promise<{ delivered: boolean; detail?: string }>;
   cancelDispatch?: (request: CancelDispatchRequest) => Promise<void>;
@@ -303,15 +305,17 @@ export class KernelApiService {
     this.runtimeMode = runtimeMode;
   }
 
-  private autopilotEnabled(project: { id?: unknown; status?: unknown }): boolean {
-    return typeof project.id === 'string' && project.status === 'active' && this.autopilotProjects.has(project.id);
+  /** Effective switch: the environment list united with the persistent database switch (autopilotPersisted / autopilot_enabled). */
+  private autopilotEnabled(project: { id?: unknown; status?: unknown; autopilotPersisted?: unknown; autopilot_enabled?: unknown }): boolean {
+    return typeof project.id === 'string' && project.status === 'active'
+      && (this.autopilotProjects.has(project.id) || project.autopilotPersisted === 1 || project.autopilot_enabled === 1);
   }
 
   health() {
     const counts = this.ledger.db.prepare(`SELECT
       (SELECT COUNT(*) FROM tasks WHERE status IN ('claimed','running','verifying','merging')) AS activeTasks,
       (SELECT COUNT(*) FROM decision_cards WHERE status='open') AS pendingDecisions`).get();
-    const activeProjects = this.ledger.db.prepare("SELECT id, status, execution_environment, orca_repo FROM projects WHERE status = 'active' ORDER BY created_at,id").all();
+    const activeProjects = this.ledger.db.prepare("SELECT id, status, execution_environment, orca_repo, autopilot_enabled FROM projects WHERE status = 'active' ORDER BY created_at,id").all();
     const autopilotProjects = activeProjects.filter((project) => this.autopilotEnabled(project)).map((project) => project.id);
     const planRequests = Object.fromEntries(statuses.map(status => [status, 0]));
     for (const { status, count } of this.ledger.db.prepare('SELECT status,count(*) AS count FROM plan_requests GROUP BY status').all()) {
@@ -487,6 +491,45 @@ export class KernelApiService {
     });
     this.notify();
     this.hooks.concurrencyUpdated?.();
+    return result;
+  }
+
+  /** Persistently switches the autopilot for one project. The scheduler reads it on every pass, so no restart is needed. */
+  setProjectAutopilot(id: string, data: Record<string, unknown>) {
+    if (typeof data.enabled !== 'boolean') throw new ApiError(400, 'Invalid enabled');
+    const enabled = data.enabled;
+    const result = writeTransaction(this.ledger.db, () => {
+      const previous = this.ledger.db.prepare('SELECT autopilot_enabled, status FROM projects WHERE id=?').get(id);
+      if (!previous) throw new ApiError(404, 'Project not found');
+      const now = Date.now();
+      this.ledger.db.prepare('UPDATE projects SET autopilot_enabled=?, updated_at=? WHERE id=?').run(enabled ? 1 : 0, now, id);
+      const payload = { previousEnabled: previous.autopilot_enabled === 1, enabled };
+      this.ledger.appendEvent({ ts: now, entityType: 'project', entityId: id, eventType: 'project.autopilot_updated', payload });
+      const effective = this.autopilotEnabled({ id, status: previous.status, autopilotPersisted: enabled ? 1 : 0 });
+      return { projectId: id, ...payload, autopilotEnabled: effective, fromEnvironment: this.autopilotProjects.has(id) };
+    });
+    this.notify();
+    this.hooks.autopilotUpdated?.();
+    return result;
+  }
+
+  /** Removes a project that never had any work. Projects with tasks, requests, decisions or allocations are kept for audit. */
+  deleteProject(id: string) {
+    const result = writeTransaction(this.ledger.db, () => {
+      if (!this.ledger.db.prepare('SELECT 1 FROM projects WHERE id=?').get(id)) throw new ApiError(404, 'Project not found');
+      for (const table of ['tasks', 'plan_requests', 'decision_cards', 'resource_allocations']) {
+        if (this.ledger.db.prepare(`SELECT 1 FROM ${table} WHERE project_id=?`).get(id)) {
+          throw new ApiError(409, 'Project has recorded work and cannot be deleted');
+        }
+      }
+      const rules = this.ledger.db.prepare('DELETE FROM project_rules WHERE project_id=?').run(id).changes;
+      this.ledger.db.prepare('DELETE FROM projects WHERE id=?').run(id);
+      const payload = { removedRules: Number(rules) };
+      this.ledger.appendEvent({ ts: Date.now(), entityType: 'project', entityId: id, eventType: 'project.deleted', payload });
+      return { projectId: id, deleted: true, ...payload };
+    });
+    this.notify();
+    this.hooks.autopilotUpdated?.();
     return result;
   }
 

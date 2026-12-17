@@ -136,6 +136,14 @@ worker_done 后在任务分支的最新提交上跑 `verifyCommit` 全套：有�
 | `KERNEL_MODEL_SETTINGS_PATH` | 未设置 | WSL 内核账号可读的插件模型设置 JSON 路径。 |
 | `KERNEL_VERIFY_PARALLEL_MAX` | `2` | 同 `parallelGroup` 验收命令的最大并发度（1 至 8）。 |
 
+### 热开启自动驾驶与一键接入
+
+生效的自动驾驶名单等于 `KERNEL_AUTOPILOT_PROJECTS` 与项目表 `autopilot_enabled` 开关的并集，调度器和规划器每一轮都重新读取，所以改名单不用重启内核。`POST /api/projects/:id/autopilot`，请求体 `{"enabled": true|false}`，对应 MCP 工具 `set_project_autopilot`。环境变量里列出的项目不能被数据库开关关掉，`/health` 的 `autopilotProjects` 反映合并后的名单。仅当内核启动时名单（环境变量加数据库开关）非空才会创建自动驾驶循环，名单为空启动的内核需要重启一次才能热开启。
+
+`DELETE /api/projects/:id`（MCP 工具 `delete_project`）只允许删除没有任何任务、请求、决策卡和资源分配的项目，用于清理测试登记。
+
+`node scripts/onboard-project.mjs <owner/repo | GitHub 链接 | 本地路径> [--id <id>] [--dry-run] [--json]` 一步完成克隆、Orca 登记、验货命令生成与实跑筛选、内核登记和热开启；`--remove <id>` 撤销一个没有任务的项目。
+
 ### Windows 原仓库与试点开关
 
 Halo 和 AIGC 沿用账本登记的验收契约。默认只对 `proj-e2e-sandbox` 自动派活。正式启用某个试点时，先查该项目的 queued 和 rework_queued 队列、运行一次 `sync-baseline --project <项目 ID>`，再把获准的项目 ID 加到 `/srv/kernel/env` 的 `KERNEL_AUTOPILOT_PROJECTS` 并重启 `agent-kernel.service`。例如同时启用两个项目时为 `proj-e2e-sandbox,halo-sfc,aigc-canvas-studio`。通过 MCP `kernel_status` 的 `autopilotProjects` 和 `list_projects` 每个项目的 `autopilotEnabled` 核对生效范围。

@@ -1,3 +1,4 @@
+import { resolveProjectList, type AutopilotProjectList } from '../autopilot/projects.js';
 import type { JsonValue } from '../ledger/events.js';
 import type { Ledger } from '../ledger/ledger.js';
 import { writeTransaction } from '../ledger/transaction.js';
@@ -19,8 +20,8 @@ export interface SchedulerOptions {
   maxPendingReview?: number;
   maxPerProvider?: number | Readonly<Record<string, number>>;
   routeProvider?: (candidate: SchedulingCandidate) => string | undefined;
-  /** Only these projects are eligible when set. */
-  projectIds?: readonly string[];
+  /** Only these projects are eligible when set. A function is re-evaluated on every tick. */
+  projectIds?: AutopilotProjectList;
   /** Replaces project routes, spec.provider and routeProvider. Undefined skips the candidate. */
   resolveRoute?: (candidate: SchedulingCandidate & { title: string; routes: JsonValue | null }) =>
     { provider: string; model?: string; effort?: string } | undefined;
@@ -101,7 +102,7 @@ export class Scheduler {
   private readonly defaultProviderLimit: number;
   private readonly providerLimits: ReadonlyMap<string, number>;
   private readonly routeProvider: NonNullable<SchedulerOptions['routeProvider']>;
-  private readonly projectIds: readonly string[] | undefined;
+  private readonly projectIds: AutopilotProjectList | undefined;
   private readonly resolveRoute: SchedulerOptions['resolveRoute'];
 
   constructor(private readonly ledger: Ledger, options: SchedulerOptions = {}) {
@@ -118,7 +119,8 @@ export class Scheduler {
     this.providerLimits = new Map(Object.entries(typeof options.maxPerProvider === 'object' ? options.maxPerProvider : {})
       .map(([provider, limit]) => [provider, nonnegativeInteger(limit, `maxPerProvider.${provider}`)]));
     this.routeProvider = options.routeProvider ?? (() => 'codex');
-    this.projectIds = options.projectIds ? [...options.projectIds] : undefined;
+    this.projectIds = typeof options.projectIds === 'function' ? options.projectIds
+      : options.projectIds ? [...options.projectIds] : undefined;
     this.resolveRoute = options.resolveRoute;
   }
 
@@ -189,8 +191,9 @@ export class Scheduler {
     `).all(onlyTaskId ?? null, onlyTaskId ?? null) as unknown as CandidateRow[];
 
     let codingTotal = coding;
+    const eligible = this.projectIds ? new Set(resolveProjectList(this.projectIds)) : undefined;
     for (const { taskId, title, projectId, maxConcurrency, specJson, routesJson } of candidates) {
-      if (this.projectIds && !this.projectIds.includes(projectId)) continue;
+      if (eligible && !eligible.has(projectId)) continue;
       const dependency = evaluateTaskDependencies(this.ledger.db, taskId);
       if (!dependency.satisfied) {
         outcome.skipped.push({ taskId, reason: 'dependency_blocked' });

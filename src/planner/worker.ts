@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { AutopilotOptions, AutopilotOrca } from '../autopilot/autopilot.js';
 import { projectModels, readModelSettings } from '../autopilot/model-settings.js';
 import { syncProjectBaseline } from '../autopilot/origin.js';
+import { resolveProjectList } from '../autopilot/projects.js';
 import { parseTaskSpec } from '../autopilot/spec.js';
 import { withKernelGit } from '../handoff/git.js';
 import type { Ledger } from '../ledger/ledger.js';
@@ -56,8 +57,9 @@ export class Planner {
     const projects = this.ledger.db.prepare(`SELECT id,repo_path AS repo,default_branch AS branch,execution_environment AS target,
       orca_repo AS selector FROM projects p WHERE EXISTS (SELECT 1 FROM plan_requests r WHERE r.project_id=p.id
       AND (r.active_dispatch_id IS NOT NULL OR r.status='planning' OR (p.status='active' AND r.status='queued')))`).all() as Project[];
+    const enabled = new Set(resolveProjectList(this.options.projectIds));
     for (const project of projects) {
-      if (this.options.projectIds.includes(project.id)) track('planner:' + project.id, () => this.advance(project));
+      if (enabled.has(project.id)) track('planner:' + project.id, () => this.advance(project));
     }
   }
 

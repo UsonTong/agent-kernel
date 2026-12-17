@@ -228,6 +228,10 @@ export function migrate(database: DatabaseSync): void {
           CHECK(length(trim(execution_environment)) > 0)`);
       }
       if (table === 'projects' && !columns.includes('orca_repo')) database.exec('ALTER TABLE projects ADD COLUMN orca_repo TEXT');
+      // Persistent autopilot switch: the effective autopilot list is KERNEL_AUTOPILOT_PROJECTS united with rows where this is 1.
+      if (table === 'projects' && !columns.includes('autopilot_enabled')) {
+        database.exec('ALTER TABLE projects ADD COLUMN autopilot_enabled INTEGER NOT NULL DEFAULT 0 CHECK (autopilot_enabled IN (0, 1))');
+      }
     }
   });
 }

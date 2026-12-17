@@ -9,6 +9,7 @@ import { ObservableLedger } from './api/event-hub.js';
 import { Autopilot } from './autopilot/autopilot.js';
 import { readAutopilotConfig } from './autopilot/config.js';
 import { readProjectOrigins, syncProjectBaseline } from './autopilot/origin.js';
+import { effectiveAutopilotProjects } from './autopilot/projects.js';
 import { kernelEndpoint, loadKernelClientConfig, runMcpStdio } from './api/mcp-stdio.js';
 import { createKernelApiServer } from './api/server.js';
 import { acceptanceContract, object, stringField } from './api/service.js';
@@ -79,13 +80,16 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
     targets: new Map([...targets].map(([environment, { host }]) =>
       [environment, { host, orca: new OrcaReconcileClient({ ...orcaOptions, environment }) }])) });
   let autopilot: Autopilot | undefined;
-  if (config.projectIds.length) {
-    const first = ledger.db.prepare(`SELECT repo_path AS repoPath FROM projects WHERE id IN (${config.projectIds.map(() => '?').join(',')})
-      ORDER BY execution_environment=? DESC, created_at, id LIMIT 1`).get(...config.projectIds, localEnvironment) as { repoPath: string } | undefined;
+  // Effective autopilot list = KERNEL_AUTOPILOT_PROJECTS united with the persistent projects.autopilot_enabled switch, re-read on every pass.
+  const effectiveProjectIds = (): string[] => effectiveAutopilotProjects(ledger.db, config.projectIds);
+  const startupProjectIds = effectiveProjectIds();
+  if (startupProjectIds.length) {
+    const first = ledger.db.prepare(`SELECT repo_path AS repoPath FROM projects WHERE id IN (${startupProjectIds.map(() => '?').join(',')})
+      ORDER BY execution_environment=? DESC, created_at, id LIMIT 1`).get(...startupProjectIds, localEnvironment) as { repoPath: string } | undefined;
     const mailboxWorktree = config.mailboxWorktree ?? (first ? `path:${first.repoPath}` : undefined);
     if (mailboxWorktree) {
       autopilot = new Autopilot(ledger, new OrcaAdapter({ ...orcaOptions, mailboxWorktree, mailboxTitle: 'kernel-autopilot-mailbox' }), {
-        projectIds: config.projectIds, projectOrigins, targets, localEnvironment, intervalMs: config.intervalMs, leaseDurationMs: config.leaseDurationMs,
+        projectIds: effectiveProjectIds, projectOrigins, targets, localEnvironment, intervalMs: config.intervalMs, leaseDurationMs: config.leaseDurationMs,
         ...(process.platform === 'linux' && userInfo().username === 'kernel' ? { reviewReader: env.KERNEL_REVIEW_READER ?? 'agent' } : {}),
         ...(nativeConfig.modelSettingsPath ? { modelSettingsPath: nativeConfig.modelSettingsPath } : {}),
         workerStartTimeoutMs: config.workerStartTimeoutMs, workerStallMs: config.workerStallMs, reviewTimeoutMs: config.reviewTimeoutMs, reviewerProviders: config.reviewerProviders,
@@ -98,10 +102,11 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
     } else onError(new Error('Autopilot disabled: none of KERNEL_AUTOPILOT_PROJECTS is registered'));
   }
   const autopilotProjects = autopilot ? [...config.projectIds] : [];
+  const startupSummary = autopilot ? startupProjectIds : [];
   const api = createKernelApiServer({ ledger, scheduler, token, port, host: nativeConfig.host, onError, autopilotProjects,
     policyStore, processRegistry, runtimeMode: nativeConfig.runtimeMode,
     hooks: { taskEnqueued: () => autopilot?.trigger(), decisionAnswered: () => autopilot?.trigger(),
-      concurrencyUpdated: () => autopilot?.trigger(),
+      concurrencyUpdated: () => autopilot?.trigger(), autopilotUpdated: () => autopilot?.trigger(),
       deliverSteer: async (request) => autopilot
         ? autopilot.deliverSteer(request)
         : { delivered: false, detail: 'Autopilot is not running' },
@@ -124,7 +129,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
     const address = await api.listen();
     void reconciler.start().catch(onError);
     autopilot?.start();
-    return { address, stop, autopilotProjects };
+    return { address, stop, autopilotProjects: startupSummary };
   } catch (error) {
     await stop();
     throw error;
