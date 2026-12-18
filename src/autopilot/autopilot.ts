@@ -1161,7 +1161,7 @@ export class Autopilot {
       || (worker.liveness !== 'live' && worker.state !== 'running' && worker.stage !== 'running')) return;
     const orca = this.client(execution.executionEnvironment);
     const sample = await sampleWorker(orca, dispatchId, worker);
-    const idle = this.state.observeWorker(taskId, executionId, dispatchId, sample.fingerprint, this.credentials(task));
+    const idle = this.state.observeWorker(taskId, executionId, dispatchId, sample.fingerprint, this.credentials(task), sample.evidence);
     if (idle < (this.options.workerStallMs ?? 20 * 60_000) && !sample.rateLimited) return;
 
     // Recheck mail, identity, output and the lease immediately before stopping a live writer.
@@ -1171,7 +1171,7 @@ export class Autopilot {
     if (!latest || execution.dispatchId !== dispatchId || waitingForHuman(latest) || latest.liveness === 'exited'
       || latest.stage === 'settled' || this.pendingDecision(taskId)) return;
     const check = await sampleWorker(orca, dispatchId, latest);
-    this.state.observeWorker(taskId, executionId, dispatchId, check.fingerprint, this.credentials(task));
+    this.state.observeWorker(taskId, executionId, dispatchId, check.fingerprint, this.credentials(task), check.evidence);
     if (check.fingerprint !== sample.fingerprint || this.pendingDecision(taskId)) return;
     const stopped = record(await orca.stopWorker(dispatchId));
     if (stopped?.dispatchId && stopped.dispatchId !== dispatchId) return;

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -54,10 +55,31 @@ function healthFixture(t: TestContext) {
   state.recordExecution('task', { id: 'exec', dispatchId: 'author', startedAt: 2, provider: 'codex', status: 'running' },
     { ...guard, nowMs: 2 });
   const progress = (nowMs: number, value: string | null) =>
-    state.observeWorker('task', 'exec', 'author', value, { ...guard, nowMs });
+    state.observeWorker('task', 'exec', 'author', value, { ...guard, nowMs },
+      value === null ? undefined : { contentHash: createHash('sha256').update(value).digest('hex') });
   const read = (now: number) => readExecutionHealth(ledger, 'task', now, 20)!;
   return { ledger, state, guard, progress, read };
 }
+
+test('execution health never infers recovery from legacy activity fingerprints or quoted balance warnings', (t) => {
+  const { ledger, guard, progress, read } = healthFixture(t);
+  const message = (ts: number, body: string) => ledger.appendEvent({ ts, taskId: 'task', entityType: 'orca_message',
+    entityId: 'msg-' + ts, fencingToken: guard.fencingToken, eventType: 'autopilot.message_received',
+    payload: { dispatchId: 'author', type: 'escalation', body } });
+  progress(3, 'first');
+  message(4, 'Order payment failed\n⚠ Insufficient account balance');
+  message(5, 'Example: ⚠ Insufficient account balance');
+  ledger.appendEvent({ ts: 5, taskId: 'task', entityType: 'orca_message', entityId: 'order', fencingToken: guard.fencingToken,
+    eventType: 'autopilot.message_received', payload: { dispatchId: 'author', type: 'escalation', subject: 'Order payment',
+      body: '⚠ Insufficient account balance' } });
+  assert.equal(read(5).health, 'progressing');
+  message(6, 'HTTP 502');
+  ledger.appendEvent({ ts: 7, taskId: 'task', entityType: 'execution', entityId: 'exec', fencingToken: guard.fencingToken,
+    eventType: 'execution.progress', payload: { dispatchId: 'author', fingerprint: 'new-activity-only' } });
+  assert.equal(read(8).health, 'model_failure');
+  assert.equal(read(8).lastProgressAt, 3);
+  assert.equal(read(8).httpStatus, 502);
+});
 
 test('execution health separates lease expiry from stale reports, preserves progress and recovers without writes', (t) => {
   const { ledger, state, guard, progress, read } = healthFixture(t);

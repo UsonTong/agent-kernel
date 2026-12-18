@@ -1,4 +1,5 @@
 import type { Ledger } from '../ledger/ledger.js';
+import { providerFault } from '../orca/observation.js';
 
 type Execution = {
   executionId: string | null; dispatchId: string | null; fencingToken: number; current: number;
@@ -6,15 +7,17 @@ type Execution = {
   status: string; failureClass: string | null;
 };
 
-function providerStatus(payload: Record<string, unknown>): number | null {
-  if (payload.type !== 'escalation' && !(payload.type === 'worker_done' && payload.outcome === 'failed')) return null;
+function messageFault(payload: Record<string, unknown>) {
+  if (payload.type !== 'escalation' && !(payload.type === 'worker_done' && payload.outcome === 'failed')) return;
   for (const value of [payload.stopReason, payload.body, payload.subject]) {
     if (typeof value !== 'string') continue;
-    const tail = value.trim().split(/\r?\n/).at(-1) ?? '';
-    const code = /^(?:Last error:\s*)?(?:API Error:\s*|HTTP(?:\/\d(?:\.\d)?)?\s+)(401|429|502)\b/i.exec(tail);
-    if (code) return Number(code[1]);
+    const fault = providerFault(value);
+    if (!fault) continue;
+    // A warning quoted by a billing or example report is not a provider signal.
+    if ('fault' in fault && [payload.subject, payload.body].some((field) => typeof field === 'string'
+      && /\b(?:order|payment|checkout|invoice|example|quote|quoted)\b|订单|支付|引用|示例/i.test(field))) continue;
+    return fault;
   }
-  return null;
 }
 
 /** Ledger projection only. Lease renewal says nothing about worker output.
@@ -33,7 +36,8 @@ export function readExecutionHealth(ledger: Ledger, taskId: string, now = Date.n
   let lastHeartbeatAt: number | null = null;
   let lastProgressAt: number | null = null;
   let lastProgress: string | null = null;
-  let httpStatus: number | null = null;
+  const seen = new Set<string>();
+  let fault: ReturnType<typeof providerFault>;
   let exit: 'exited' | 'missing' | null = null;
   let waiting = false;
   let roundStart = row.startedAt ?? now;
@@ -57,7 +61,9 @@ export function readExecutionHealth(ledger: Ledger, taskId: string, now = Date.n
     if (!dispatchId || ts < roundStart || (row.finishedAt !== null && ts > row.finishedAt)) continue;
     if (event.type === 'task.rework_requested' || (event.type === 'execution.handed_on' && payload.to === dispatchId)) {
       roundStart = ts;
-      lastProgress = lastProgressAt = httpStatus = null;
+      lastProgress = lastProgressAt = null;
+      seen.clear();
+      fault = undefined;
       waiting = false;
       continue;
     }
@@ -66,19 +72,33 @@ export function readExecutionHealth(ledger: Ledger, taskId: string, now = Date.n
       const state = (payload.evidence as { orcaState?: unknown } | null)?.orcaState;
       if (state === 'exited' || state === 'missing') exit = state;
     } else if (event.type === 'autopilot.message_received') {
-      httpStatus = providerStatus(payload) ?? httpStatus;
+      fault = messageFault(payload) ?? fault;
     } else if (event.type === 'execution.progress') {
       if (payload.fingerprint === null) waiting = true;
       if (typeof payload.fingerprint !== 'string' || !payload.fingerprint) continue;
+      waiting = false;
+      if (payload.fault === 'insufficient_balance') {
+        fault = { fault: payload.fault };
+        continue;
+      }
+      if (typeof payload.httpStatus === 'number' && [401, 429, 502].includes(payload.httpStatus)) {
+        fault = { httpStatus: payload.httpStatus };
+        continue;
+      }
+      // A legacy activity fingerprint cannot establish progress, even after a wait.
+      if (typeof payload.contentHash !== 'string' || !/^[a-f0-9]{64}$/.test(payload.contentHash)
+        || seen.has(payload.contentHash)) continue;
+      seen.add(payload.contentHash);
       lastProgress = payload.fingerprint;
       lastProgressAt = ts;
-      waiting = false;
-      httpStatus = null;
+      fault = undefined;
     }
   }
 
   const active = row.current && row.status === 'running' && row.finishedAt === null;
-  const health = exit ?? (httpStatus !== null || ['auth_invalid', 'rate_limited', 'model_failure'].includes(row.failureClass ?? '')
+  const httpStatus = fault && 'httpStatus' in fault ? fault.httpStatus : null;
+  const failureClass = fault && 'fault' in fault ? fault.fault : row.failureClass;
+  const health = exit ?? (fault || ['auth_invalid', 'rate_limited', 'model_failure'].includes(row.failureClass ?? '')
     ? 'model_failure'
     : leaseExpiresAt !== null && leaseExpiresAt <= now ? 'heartbeat_expired'
     : !active || !dispatchId ? 'unknown'
@@ -86,5 +106,5 @@ export function readExecutionHealth(ledger: Ledger, taskId: string, now = Date.n
     : now - (lastProgressAt ?? roundStart) >= reportTimeoutMs ? 'report_stale'
     : lastProgressAt === null ? 'unknown' : 'progressing');
   return { executionId, dispatchId, fencingToken, current: Boolean(row.current), health, httpStatus,
-    failureClass: row.failureClass, lastHeartbeatAt, leaseExpiresAt, lastProgress, lastProgressAt };
+    failureClass, lastHeartbeatAt, leaseExpiresAt, lastProgress, lastProgressAt };
 }

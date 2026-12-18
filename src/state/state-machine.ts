@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { JsonValue } from '../ledger/events.js';
 import type { Ledger } from '../ledger/ledger.js';
 import { writeTransaction } from '../ledger/transaction.js';
+import type { WorkerDiagnostic } from '../orca/observation.js';
 import { settleImpossibleDagTasks } from '../v2/dag.js';
 import {
   ExecutionLeaseConflictError, InvalidStateTransitionError, LeaseExpiredError,
@@ -367,7 +368,8 @@ export class TaskStateMachine {
   }
 
   /** Compare only successful observations of this live lease. A human wait starts a fresh grace period. */
-  observeWorker(taskId: string, executionId: string, dispatchId: string, fingerprint: string | null, opts: LeaseWriteOptions): number {
+  observeWorker(taskId: string, executionId: string, dispatchId: string, fingerprint: string | null, opts: LeaseWriteOptions,
+    evidence?: WorkerDiagnostic): number {
     return writeTransaction(this.ledger.db, () => {
       const nowMs = timestamp(opts.nowMs);
       const task = this.getTask(taskId);
@@ -380,8 +382,17 @@ export class TaskStateMachine {
         FROM events WHERE task_id=? AND fencing_token=? AND (event_type='task.rework_requested'
           OR (event_type='execution.progress' AND entity_id=?)) ORDER BY seq DESC LIMIT 1`).get(taskId, opts.fencingToken, executionId);
       if (last && last.fingerprint === fingerprint) return fingerprint === null ? 0 : Math.max(0, nowMs - Number(last.ts));
+      const payload: Record<string, JsonValue> = { dispatchId, fingerprint };
+      // Whitelist diagnostic fields so the ledger never receives the sampled output.
+      if (evidence && 'contentHash' in evidence && /^[a-f0-9]{64}$/.test(evidence.contentHash)) {
+        payload.contentHash = evidence.contentHash;
+      } else if (evidence && 'fault' in evidence && evidence.fault === 'insufficient_balance') {
+        payload.fault = evidence.fault;
+      } else if (evidence && 'httpStatus' in evidence && [401, 429, 502].includes(evidence.httpStatus)) {
+        payload.httpStatus = evidence.httpStatus;
+      }
       this.ledger.appendEvent({ entityType: 'execution', entityId: executionId, taskId, ts: nowMs,
-        fencingToken: opts.fencingToken, eventType: 'execution.progress', payload: { dispatchId, fingerprint } });
+        fencingToken: opts.fencingToken, eventType: 'execution.progress', payload });
       return 0;
     });
   }
