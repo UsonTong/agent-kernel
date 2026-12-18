@@ -4,6 +4,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import type { Verdict } from '../state/state-machine.js';
 import type { AcceptanceContract, CommandEvidence, VerificationCheck, VerificationCommand, VerificationResult } from '../verify/contract.js';
 import { isInside, VerificationGit } from '../verify/git.js';
+import { buildNewTestRunnerCommands, creditNewTestRunners, withEntryCoverage } from '../verify/new-test-runners.js';
 import { checkProtectedFiles, sensitivePaths } from '../verify/protected-tests.js';
 import { enforceBashPipefail, missingTestFiles, runCleanCommands, verifyCommit } from '../verify/runner.js';
 import { passedCommand } from '../verify/vitest-baseline.js';
@@ -99,7 +100,7 @@ export async function verifyCheckpoint(git: KernelGit, repoPath: string, baseCom
     });
     const guardedHead = new Map(headTree);
     for (const [path, baseline] of baseTree) if (isApproved(path)) guardedHead.set(path, baseline);
-    const protection = await checkProtectedFiles(reader, baseTree, guardedHead, []);
+    const protection = await checkProtectedFiles(reader, baseTree, guardedHead, [], contract);
     result.evidence.protectedFingerprints = { ...protection.fingerprints };
     if (protection.changed.length) return finish('falsified', 'Protected verification files changed', protection.changed);
     update('passed', 'Protected SHA-256 fingerprints match the baseline');
@@ -109,8 +110,11 @@ export async function verifyCheckpoint(git: KernelGit, repoPath: string, baseCom
 
     if (!contract.commands.length) return finish('unverified', 'No trusted acceptance commands were configured');
     exportPath = await mkdtemp(join(git.directory, 'clean-'));
-    await runCleanCommands(reader, headTree, contract.commands, exportPath, git.hooksDir, result.evidence.commands,
-      new Set(protection.addedTests));
+    const runnerCommands = buildNewTestRunnerCommands(contract.newTestRunners, protection.addedTests);
+    const commands = [...withEntryCoverage(contract.commands, protection.appendedFiles), ...runnerCommands];
+    await runCleanCommands(reader, headTree, commands, exportPath, git.hooksDir,
+      result.evidence.commands, new Set(protection.addedTests));
+    creditNewTestRunners(runnerCommands, result.evidence.commands.slice(contract.commands.length));
     const failure = result.evidence.commands.find((command) => !passedCommand(command));
     if (failure?.exitCode === null) return finish('unverified', `Acceptance command did not complete (${failure.error ?? 'process error'})`);
     if (failure) return finish('falsified', failure.testRun?.reason ?? `Acceptance command exited ${failure.exitCode}`);

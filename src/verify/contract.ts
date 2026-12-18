@@ -26,6 +26,16 @@ export interface VerificationCommand {
   parallelGroup?: string;
 }
 
+/** Runs only when the candidate adds files matching `pattern`; `{files}` expands to those files' paths relative to `cwd`. */
+export interface NewTestRunner {
+  /** Repository-relative glob (`*`, `**`, `?`) matched against newly added file paths. */
+  pattern: string;
+  file: string;
+  args?: readonly string[];
+  cwd?: string;
+  timeoutMs?: number;
+}
+
 export type TestIdentity = { file: string; title: string };
 
 /** The kernel supplies this contract from trusted project configuration. */
@@ -39,7 +49,15 @@ export interface AcceptanceContract {
   pinnedGitlinks?: Readonly<Record<string, string>>;
   /** Exact dependency symlink paths and raw relative targets in the trusted baseline. */
   pinnedDependencyLinks?: Readonly<Record<string, string>>;
+  /**
+   * When true and the candidate also changes source files, new files added inside test directories pass protected_files
+   * (modifying or deleting existing tests, test configuration and support setup files is still rejected).
+   */
   allowNewTestsWithSourceChanges?: boolean;
+  /** Protected files that may only grow: a candidate diff with added lines and no removed or changed lines passes protected_files. */
+  appendOnlyPaths?: readonly string[];
+  /** Extra acceptance commands run for newly added files matching a pattern; their success credits those files as passing. */
+  newTestRunners?: readonly NewTestRunner[];
   externalVerification?: readonly string[];
   /** Test sources covered only by the project manager's external acceptance run. */
   externalTestDirectories?: readonly string[];

@@ -6,6 +6,7 @@ import { prepareJUnitReport } from './junit-report.js';
 import { prepareNodeReporter } from './node-baseline.js';
 import { prepareVitestReporter, readVitestBaseline, vitestReporterArg } from './vitest-baseline.js';
 import { prepareWrappedTests } from './wrapped-tests.js';
+import { prepareBundleCoverage } from './bundled-tests.js';
 
 async function cacheDirectory(name: string, source: string, scratch: string): Promise<string> {
   const path = resolve(source);
@@ -101,7 +102,7 @@ export interface LegacyRunnerSetup {
  * (Vitest baseline/tmpfs, Node `--test` tsconfig outDir->rootDir mapping, wrapped tests, Gradle JUnit).
  */
 export async function prepareLegacyTestRunners(
-  check: VerificationCommand,
+  check: VerificationCommand & { appendedEntries?: readonly string[] },
   args: string[],
   baseEnv: NodeJS.ProcessEnv,
   tree: string,
@@ -125,6 +126,8 @@ export async function prepareLegacyTestRunners(
   const argv = vitest ? args.map((arg) => arg === vitestReporterArg ? `--reporter=${vitest.reporter}` : arg) : [...args];
   const wrapped = newTests.size && !vitest && !node && !junit
     ? await prepareWrappedTests(check.file, argv, childEnv, tree, newTests, entries) : undefined;
+  const bundle = wrapped && check.appendedEntries?.length
+    ? await prepareBundleCoverage(childEnv, tree, entries, check.appendedEntries, newTests) : undefined;
 
   return {
     argv,
@@ -137,6 +140,9 @@ export async function prepareLegacyTestRunners(
         result.testRun = commandRun;
         if (incompleteFiles?.length) result.incompleteTestFiles = incompleteFiles;
         if (passedFiles?.length && testRun.passed) result.passedTestFiles = passedFiles;
+      } else if (bundle && result.exitCode === 0) {
+        const passed = await bundle();
+        if (passed.length) result.passedTestFiles = passed;
       }
       if (junit && result.exitCode === 0) {
         result.passedTestFiles = await junit().catch(() => []);

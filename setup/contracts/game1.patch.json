@@ -1,0 +1,3 @@
+{
+  "appendOnlyPaths": ["apps/mini/tests/run.ts"]
+}
