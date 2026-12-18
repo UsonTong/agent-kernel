@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { readExecutionHealth } from '../src/state/execution-health.js';
 import {
   ExecutionLeaseConflictError, InvalidStateTransitionError, Ledger, LeaseExpiredError,
   StaleFencingTokenError, TaskNotClaimableError, TaskStateMachine, type LeaseWriteOptions,
@@ -44,6 +45,82 @@ function readProtectedData(ledger: Ledger) {
     events: ledger.queryEvents(),
   };
 }
+
+function healthFixture(t: TestContext) {
+  const { ledger, state } = fixture(t, 'task');
+  const { fencingToken } = state.claimTask('task', 'owner', 100, 0);
+  const guard = { ownerId: 'owner', fencingToken };
+  state.transitionTask('task', 'running', { ...guard, nowMs: 1 });
+  state.recordExecution('task', { id: 'exec', dispatchId: 'author', startedAt: 2, provider: 'codex', status: 'running' },
+    { ...guard, nowMs: 2 });
+  const progress = (nowMs: number, value: string | null) =>
+    state.observeWorker('task', 'exec', 'author', value, { ...guard, nowMs });
+  const read = (now: number) => readExecutionHealth(ledger, 'task', now, 20)!;
+  return { ledger, state, guard, progress, read };
+}
+
+test('execution health separates lease expiry from stale reports, preserves progress and recovers without writes', (t) => {
+  const { ledger, state, guard, progress, read } = healthFixture(t);
+  assert.equal(read(3).health, 'unknown');
+  assert.equal(read(3).lastHeartbeatAt, null);
+  assert.equal(read(3).lastProgressAt, null);
+  progress(5, 'first');
+  state.heartbeatLease('task', 'owner', guard.fencingToken, 100, 24);
+  const before = readProtectedData(ledger);
+  assert.equal(read(24).health, 'progressing');
+  assert.equal(read(25).health, 'report_stale');
+  assert.equal(read(25).lastHeartbeatAt, 24);
+  assert.equal(read(25).lastProgressAt, 5);
+  assert.equal(read(124).health, 'heartbeat_expired');
+  assert.equal(read(124).lastProgress, 'first');
+  assert.deepEqual(readProtectedData(ledger), before);
+  progress(26, null);
+  assert.equal(read(50).health, 'waiting');
+  assert.equal(read(50).lastProgressAt, 5);
+  progress(51, 'second');
+  assert.equal(read(51).health, 'progressing');
+  progress(30, 'late');
+  assert.equal(read(52).lastProgress, 'second');
+  assert.equal(read(52).lastProgressAt, 51);
+  state.transitionTask('task', 'verifying', { ...guard, nowMs: 55 });
+  state.requestRework('task', {}, { ...guard, nowMs: 56 });
+  assert.equal(read(57).lastProgress, null);
+  assert.equal(read(57).health, 'unknown');
+});
+
+test('execution health uses scoped provider diagnostics and explicit exit evidence only', (t) => {
+  const { ledger, state, guard, progress, read } = healthFixture(t);
+  const message = (ts: number, body: string, dispatchId = 'author', outcome = 'failed') =>
+    ledger.appendEvent({ ts, taskId: 'task', entityType: 'orca_message', entityId: 'msg-' + ts,
+      fencingToken: guard.fencingToken, eventType: 'autopilot.message_received',
+      payload: { dispatchId, type: 'worker_done', outcome, body } });
+  progress(3, 'a');
+  message(4, 'HTTP 401', 'other');
+  message(5, 'HTTP 429', 'author', 'succeeded');
+  message(6, 'HTTP 502\nCompiling');
+  assert.equal(read(6).health, 'progressing');
+  for (const [ts, code] of [[7, 401], [10, 429], [13, 502]] as const) {
+    message(ts, 'Last error: HTTP ' + code + ' sensitive output');
+    const health = read(ts);
+    assert.equal(health.health, 'model_failure');
+    assert.equal(health.httpStatus, code);
+    assert.equal(health.lastProgressAt, ts === 7 ? 3 : ts - 2);
+    assert.ok(!JSON.stringify(health).includes('sensitive'));
+    progress(ts + 1, 'recovered-' + ts);
+    assert.equal(read(ts + 1).health, 'progressing');
+    assert.equal(read(ts + 1).httpStatus, null);
+  }
+  message(9, 'HTTP 502');
+  assert.equal(read(16).health, 'progressing');
+  assert.ok(state.reconcileLostExecution({ taskId: 'task', executionId: 'exec', dispatchId: 'author',
+    fencingToken: guard.fencingToken }, 'reconciled_lost', { orcaState: 'exited' }, 17));
+  assert.equal(read(18).health, 'exited');
+  assert.equal(read(18).current, false);
+  assert.equal(read(18).lastProgressAt, 14);
+  state.claimTask('task', 'new', 100, 19);
+  assert.equal(read(20).health, 'unknown');
+  assert.equal(read(20).executionId, null);
+});
 
 test('accepts legal state changes, rejects illegal edges, and immediately fences released leases', (t) => {
   const { ledger, state } = fixture(t, 'task');

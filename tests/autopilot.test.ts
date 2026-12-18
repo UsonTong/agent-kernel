@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { KernelApiService } from '../src/api/service.js';
+import { readExecutionHealth } from '../src/state/execution-health.js';
 import { readProjectOrigins, syncProjectBaseline } from '../src/autopilot/origin.js';
 import {
   Autopilot, chooseRoute, clearProviderCooldown, createKernelApiServer, DEFAULT_AUTOPILOT_PROJECTS, DEFAULT_WORKER_START_TIMEOUT_MS,
@@ -1043,6 +1044,45 @@ test('a stalled worker is fenced, cooled and retried after restart without spend
   assert.equal(f.ledger.db.prepare("SELECT failure_class FROM executions WHERE dispatch_id='ctx_1'").get()?.failure_class, 'stalled');
   const change = f.ledger.queryEvents({ taskId: 'stall' }).find((event) => event.eventType === 'routing.provider_switched');
   assert.equal((change?.payload as { reason: string }).reason, 'stalled');
+});
+
+test('reading stale health is inert and late reports cannot replace the watchdog replacement', async (t) => {
+  const f = fixture(t, { workerStallMs: 10_000 });
+  const { orca, setOutput } = observed(f);
+  f.enqueue('health');
+  const loop = f.make(orca);
+  await pass(loop);
+  await pass(loop);
+  const first = f.service.getTask('health').executionHealth!;
+  assert.equal(first.dispatchId, 'ctx_1');
+  assert.ok(first.lastProgressAt);
+  const snapshot = f.ledger.queryEvents();
+  const stale = readExecutionHealth(f.ledger, 'health', first.lastProgressAt + 10_000, 10_000)!;
+  assert.equal(stale.health, 'report_stale');
+  assert.deepEqual(f.service.listTasks({ compact: true })[0]?.executionHealth, first);
+  assert.deepEqual(f.ledger.queryEvents(), snapshot);
+  assert.deepEqual(orca.stopped, []);
+  assert.deepEqual(orca.released, []);
+  assert.equal(orca.authorStarts().length, 1);
+  assert.equal(f.status('health').status, 'running');
+
+  f.advance(11_000);
+  await pass(loop);
+  assert.deepEqual(orca.stopped, ['ctx_1']);
+  assert.deepEqual(orca.released, ['ctx_1']);
+  assert.equal(orca.authorStarts().length, 2);
+  setOutput('replacement working');
+  await pass(loop);
+  const now = Date.now() + 12_000;
+  const current = readExecutionHealth(f.ledger, 'health', now, 10_000)!;
+  assert.equal(current.dispatchId, 'ctx_2');
+  assert.ok(current.fencingToken > first.fencingToken);
+  assert.equal(current.health, 'progressing');
+  assert.ok(current.lastProgressAt! > first.lastProgressAt);
+  f.ledger.appendEvent({ ts: now, taskId: 'health', fencingToken: first.fencingToken,
+    entityType: 'orca_message', entityId: 'late', eventType: 'autopilot.message_received',
+    payload: { dispatchId: first.dispatchId, type: 'worker_done', outcome: 'failed', body: 'HTTP 401' } });
+  assert.deepEqual(readExecutionHealth(f.ledger, 'health', now, 10_000), current);
 });
 
 test('output, activity, human waits and pending answers each protect an otherwise idle worker', async (t) => {
