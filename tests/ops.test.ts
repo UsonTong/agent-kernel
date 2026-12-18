@@ -404,3 +404,90 @@ test('smoke reports an unreachable Windows target independently of the WSL runti
   assert.equal(result.checks.find((c) => c.name === 'orca.capabilities')?.ok, true);
   assert.match(result.checks.find((c) => c.name === 'orca.win-local')!.detail, /WSL NAT gateway/);
 });
+
+test('contract revisions with a test baseline need an approval, except non-baseline fields, and every approval is audited', (t) => {
+  const { ledger } = fixture(t);
+  const service = new KernelApiService(ledger);
+  const baselineCommand = { file: process.execPath, args: ['--test'], nodeTestBaseline: { directory: 'dist',
+    failures: [{ file: 'dist/a.test.js', title: 'known' }] } };
+  const contract = acceptanceContract({ commands: [baselineCommand], protectedPaths: ['tests'] });
+  ledger.db.prepare('UPDATE projects SET contract_json=?,verify_command=? WHERE id=?').run(JSON.stringify(contract), 'node --test', 'p');
+  const stored = () => JSON.parse(String(ledger.db.prepare("SELECT contract_json FROM projects WHERE id='p'").get()?.contract_json));
+  const events = (type: string) => ledger.queryEvents().filter(({ eventType }) => eventType === type);
+  const revise = (change: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
+    service.updateProjectContract('p', { verifyCommand: 'node --test', contract: { ...contract, ...change }, ...extra });
+
+  // Non-baseline fields: no approval needed, the baseline stays byte-for-byte intact.
+  revise({ appendOnlyPaths: ['apps/mini/tests/run.ts'] }, { reason: 'let the entry file grow' });
+  assert.deepEqual(stored().appendOnlyPaths, ['apps/mini/tests/run.ts']);
+  assert.deepEqual(stored().commands[0].nodeTestBaseline.failures, [{ file: 'dist/a.test.js', title: 'known' }]);
+  revise({ appendOnlyPaths: ['apps/mini/tests/run.ts'], protectedPaths: ['tests', 'fixtures'],
+    newTestRunners: [{ pattern: 'tests/**/*.cjs', file: 'node', args: ['--test', '{files}'] }] });
+  assert.equal(stored().newTestRunners.length, 1);
+  assert.equal(events('project.contract_updated').length, 2);
+  assert.equal(events('project.contract_approved').length, 0, 'no approval was supplied, so none is recorded');
+
+  // Baseline edits and verify command changes still require approval.
+  const widened = { commands: [{ ...baselineCommand, nodeTestBaseline: { directory: 'dist',
+    failures: [{ file: 'dist/a.test.js', title: 'known' }, { file: 'dist/b.test.js', title: 'new excuse' }] } }] };
+  assert.throws(() => revise(widened), /separate approval/);
+  assert.throws(() => revise({ commands: [{ file: process.execPath, args: ['--test'] }] }), /separate approval/);
+  assert.throws(() => service.updateProjectContract('p', { verifyCommand: 'something else', contract }), /separate approval/);
+  assert.throws(() => revise({}, { approval: { by: 'UT' } }), /Invalid reason/);
+  assert.throws(() => revise({}, { approval: { by: '', reason: 'x' } }), /Invalid by/);
+  assert.deepEqual(stored().commands[0].nodeTestBaseline.failures.length, 1, 'rejected revisions change nothing');
+
+  // An explicit approval lets the baseline change and writes an audit event with the actor and a field-level diff.
+  revise(widened, { approval: { by: 'UT', reason: 'accept one more known failure' }, reason: 'baseline revision' });
+  assert.equal(stored().commands[0].nodeTestBaseline.failures.length, 2);
+  const [approved] = events('project.contract_approved');
+  assert.ok(approved);
+  const payload = approved.payload as { approvedBy: string; reason: string; baselineChanged: boolean; changedFields: string[];
+    previousContractSha256: string; contractSha256: string };
+  assert.equal(payload.approvedBy, 'UT');
+  assert.equal(payload.reason, 'accept one more known failure');
+  assert.equal(payload.baselineChanged, true);
+  assert.deepEqual(payload.changedFields, ['appendOnlyPaths', 'commands', 'newTestRunners', 'protectedPaths']);
+  assert.match(payload.contractSha256, /^[a-f0-9]{64}$/);
+  assert.notEqual(payload.previousContractSha256, payload.contractSha256);
+  assert.equal(events('project.contract_updated').length, 3);
+  assert.deepEqual((events('project.contract_updated').at(-1)?.payload as { approval: unknown }).approval,
+    { by: 'UT', reason: 'accept one more known failure' });
+});
+
+test('the contract approval is reachable through HTTP and MCP', async (t) => {
+  const { ledger } = fixture(t);
+  const service = new KernelApiService(ledger);
+  const { createMcpHandler } = await import('../src/api/mcp.js');
+  const baseline = acceptanceContract({ commands: [{ file: process.execPath, args: ['--test'],
+    nodeTestBaseline: { directory: 'dist', failures: [{ file: 'dist/a.test.js', title: 'known' }] } }] });
+  ledger.db.prepare('UPDATE projects SET contract_json=?,verify_command=? WHERE id=?').run(JSON.stringify(baseline), 'node --test', 'p');
+  const mcp = createMcpHandler(service);
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const response = await mcp({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
+    return (response.body as { result: { isError?: boolean; content: { text: string }[] } }).result;
+  };
+  const tools = await mcp({ jsonrpc: '2.0', id: 0, method: 'tools/list' });
+  assert.ok((tools.body as { result: { tools: { name: string }[] } }).result.tools.some(({ name }) => name === 'update_project_contract'));
+  const widened = { ...baseline, commands: [{ ...baseline.commands[0], nodeTestBaseline: { directory: 'dist', failures: [] } }] };
+  const denied = await call('update_project_contract', { projectId: 'p', contract: widened, verifyCommand: 'node --test' });
+  assert.equal(denied.isError, true);
+  assert.match(denied.content[0]!.text, /separate approval/);
+  const granted = await call('update_project_contract', { projectId: 'p', contract: widened, verifyCommand: 'node --test',
+    approval: { by: 'UT', reason: 'baseline cleared' } });
+  assert.equal(granted.isError, undefined, granted.content[0]!.text);
+  assert.equal(ledger.queryEvents().filter(({ eventType }) => eventType === 'project.contract_approved').length, 1);
+  const api = createKernelApiServer({ ledger, token, port: 0 });
+  const { port } = await api.listen();
+  try {
+    const put = (extra: Record<string, unknown>) => fetch(`http://127.0.0.1:${port}/api/projects/p/contract`, {
+      method: 'PUT', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ contract: baseline, verifyCommand: 'node --test', ...extra }),
+    });
+    assert.equal((await put({})).status, 409);
+    assert.equal((await put({ approval: { by: ' ', reason: 'restore' } })).status, 400);
+    assert.equal((await put({ approval: { by: 'UT', reason: 'restore' } })).status, 200);
+    assert.equal((await put({ contract: { ...baseline, appendOnlyPaths: ['tests/run.ts'] } })).status, 200);
+    assert.equal(ledger.queryEvents().filter(({ eventType }) => eventType === 'project.contract_approved').length, 2);
+  } finally { await api.close(); }
+});

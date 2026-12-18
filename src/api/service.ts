@@ -1,5 +1,6 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { ZodError } from 'zod';
 import { ProcessRegistry } from '../control/process-registry.js';
 import type { JsonValue } from '../ledger/events.js';
@@ -26,8 +27,9 @@ import {
 } from '../v2/workflow-modes.js';
 import { detectWorktreeFileCollisions } from '../v2/watchdog.js';
 import { appendProjectRule, deleteProjectRule, listProjectRules, loadWorkflowMd } from '../v2/workflow-md.js';
-import type { AcceptanceContract, TestIdentity, VerifyProfile } from '../verify/contract.js';
+import type { AcceptanceContract, NewTestRunner, TestIdentity, VerifyProfile } from '../verify/contract.js';
 import { isPinnedDependencyLink, isRepoPath } from '../verify/git.js';
+import { validateNewTestRunner } from '../verify/new-test-runners.js';
 import { testKey, vitestReporterArg } from '../verify/vitest-baseline.js';
 
 export class ApiError extends Error {
@@ -225,7 +227,30 @@ export function acceptanceContract(input: unknown): AcceptanceContract {
     }
     riskPaths = data.riskPaths as string[];
   }
+  let appendOnlyPaths: string[] | undefined;
+  if (data.appendOnlyPaths !== undefined) {
+    if (!Array.isArray(data.appendOnlyPaths) || data.appendOnlyPaths.length > 50
+      || data.appendOnlyPaths.some((path) => typeof path !== 'string' || path.endsWith('/') || !isRepoPath(path))
+      || new Set(data.appendOnlyPaths).size !== data.appendOnlyPaths.length) {
+      throw new ApiError(400, 'Invalid appendOnlyPaths: expected unique repository-relative file paths');
+    }
+    appendOnlyPaths = data.appendOnlyPaths as string[];
+  }
+  let newTestRunners: NewTestRunner[] | undefined;
+  if (data.newTestRunners !== undefined) {
+    if (!Array.isArray(data.newTestRunners) || data.newTestRunners.length > 20) throw new ApiError(400, 'Invalid newTestRunners');
+    newTestRunners = data.newTestRunners.map((item) => {
+      const runner = typeof item === 'object' && item !== null && !Array.isArray(item)
+        ? validateNewTestRunner(item as Record<string, unknown>) : undefined;
+      if (!runner) {
+        throw new ApiError(400, 'Invalid newTestRunners entry: pattern, file, cwd, timeoutMs or args (args must include a standalone "{files}")');
+      }
+      return runner;
+    });
+  }
   return { commands, protectedPaths: protectedPaths as string[], allowNewTestsWithSourceChanges,
+    ...(appendOnlyPaths === undefined ? {} : { appendOnlyPaths }),
+    ...(newTestRunners === undefined ? {} : { newTestRunners }),
     ...(riskPaths === undefined ? {} : { riskPaths }),
     ...(pinnedGitlinks === undefined ? {} : { pinnedGitlinks: pinnedGitlinks as Record<string, string> }),
     ...(links === undefined ? {} : { pinnedDependencyLinks: links as Record<string, string> }),
@@ -552,20 +577,41 @@ export class KernelApiService {
     const contract = acceptanceContract(data.contract);
     const verifyCommand = stringField(data, 'verifyCommand');
     const reason = data.reason === undefined ? undefined : stringField(data, 'reason', 4000).trim();
+    let approval: { by: string; reason: string } | undefined;
+    if (data.approval !== undefined) {
+      const input = object(data.approval);
+      approval = { by: stringField(input, 'by', 200).trim(), reason: stringField(input, 'reason', 4000).trim() };
+    }
     const now = Date.now();
     const result = writeTransaction(this.ledger.db, () => {
-      const previous = this.ledger.db.prepare('SELECT contract_json FROM projects WHERE id=?').get(id);
+      const previous = this.ledger.db.prepare('SELECT contract_json,verify_command FROM projects WHERE id=?').get(id);
       if (!previous) throw new ApiError(404, 'Project not found');
-      const old = typeof previous.contract_json === 'string' ? JSON.parse(previous.contract_json) as AcceptanceContract : undefined;
+      const oldJson = typeof previous.contract_json === 'string' ? previous.contract_json : undefined;
+      const old = oldJson === undefined ? undefined : JSON.parse(oldJson) as AcceptanceContract;
       const hasKnownFailurePolicy = (value: AcceptanceContract | undefined) =>
         value?.commands.some((command) => command.knownVitestFailures !== undefined || command.nodeTestBaseline !== undefined);
-      if (hasKnownFailurePolicy(old) || hasKnownFailurePolicy(contract)) {
-        throw new ApiError(409, 'Project contract revisions with a test baseline require a separate approval');
+      const baselineChanged = Boolean(hasKnownFailurePolicy(old) || hasKnownFailurePolicy(contract))
+        && (previous.verify_command !== verifyCommand || !isDeepStrictEqual(old?.commands, contract.commands));
+      if (baselineChanged && !approval) {
+        throw new ApiError(409,
+          'Project contract revisions with a test baseline require a separate approval: resubmit with approval: { by, reason }');
       }
       const row = this.ledger.db.prepare(`UPDATE projects SET contract_json=?,verify_command=?,updated_at=? WHERE id=?
         RETURNING ${projectFields}`).get(JSON.stringify(contract), verifyCommand, now, id)!;
       this.ledger.appendEvent({ ts: now, entityType: 'project', entityId: id, eventType: 'project.contract_updated',
-        payload: { verifyCommand, ...(reason ? { reason } : {}) } });
+        payload: { verifyCommand, ...(reason ? { reason } : {}), ...(approval ? { approval } : {}) } });
+      if (approval) {
+        const fields = (value: AcceptanceContract | undefined) => (value ?? {}) as unknown as Record<string, unknown>;
+        const before = fields(old);
+        const after = fields(contract);
+        const changedFields = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort()
+          .filter((field) => !isDeepStrictEqual(before[field], after[field]));
+        if (previous.verify_command !== verifyCommand) changedFields.push('verifyCommand');
+        this.ledger.appendEvent({ ts: now, entityType: 'project', entityId: id, eventType: 'project.contract_approved',
+          payload: { approvedBy: approval.by, reason: approval.reason, baselineChanged, changedFields,
+            previousContractSha256: oldJson === undefined ? null : createHash('sha256').update(oldJson).digest('hex'),
+            contractSha256: createHash('sha256').update(JSON.stringify(contract)).digest('hex') } });
+      }
       return projectRow(row);
     });
     this.notify();

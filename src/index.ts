@@ -37,7 +37,7 @@ export { ProviderBudget } from './routing/budget.js';
 export type { BudgetOptions, DispatchBudgetBlock, DispatchBudgetOptions, HandoffBlock, ProviderBudgetLimit } from './routing/budget.js';
 export { decideRework, VERIFY_PROFILES } from './verify/contract.js';
 export type {
-  AcceptanceContract, CommandEvidence, CrossModelReviewer, CrossModelReviewRequest, CrossModelReviewResult,
+  AcceptanceContract, NewTestRunner, CommandEvidence, CrossModelReviewer, CrossModelReviewRequest, CrossModelReviewResult,
   ReviewEvidence, ReworkDecision, VerificationCheck, VerificationCheckId, VerificationCommand, VerificationEvidence,
   VerificationResult, VerifyCommitRequest, VerifyProfile,
 } from './verify/contract.js';

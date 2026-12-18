@@ -53,6 +53,10 @@ function tools(service: KernelApiService) {
     delete_project_rule: tool('Delete an outdated project rule by ID', {
       projectId: str, ruleId: str,
     }, ['projectId', 'ruleId'], (a) => service.deleteProjectRule(stringField(a, 'projectId'), stringField(a, 'ruleId'))),
+    update_project_contract: tool('Revise a project acceptance contract with an audit event. Changing commands or verifyCommand for a project with a test baseline requires approval ({ by, reason })', {
+      projectId: str, contract: obj, verifyCommand: str, reason: str,
+      approval: { type: 'object', properties: { by: str, reason: str }, required: ['by', 'reason'] },
+    }, ['projectId', 'contract', 'verifyCommand'], (a) => service.updateProjectContract(stringField(a, 'projectId'), a)),
     list_file_collisions: tool('Detect cross-worktree file collisions across active tasks (0-Token mechanical scan)', {
       projectId: str,
     }, [], (a) => service.listFileCollisions(a)),

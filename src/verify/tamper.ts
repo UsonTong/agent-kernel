@@ -3,14 +3,8 @@
 
 import { posix } from 'node:path';
 import type { TreeEntry, VerificationGit } from './git.js';
-import { isTestPath, isVerificationConfig } from './protected-tests.js';
-
-const sourceExtension = /\.(?:[cm]?[jt]sx?|py|go|rb|rs|java|kt|cs|sh|c|h|cpp|hpp|php|swift|vue|svelte)$/i;
-const dependencyPath = /(?:^|\/)(?:node_modules|vendor|site-packages|\.venv|dist|build)\//i;
-
-export function isSourcePath(path: string): boolean {
-  return !dependencyPath.test(path) && sourceExtension.test(path) && !isTestPath(path);
-}
+import { isSourcePath, isTestPath, isVerificationConfig, sourceExtension } from './protected-tests.js';
+export { isSourcePath } from './protected-tests.js';
 
 interface TestReferences {
   files: Set<string>;

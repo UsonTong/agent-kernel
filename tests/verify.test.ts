@@ -1169,3 +1169,188 @@ test('passes SWC_NATIVE_BINDING_CACHE on win32 and KERNEL_VERIFY_PASS_ENV entrie
   assert.equal(observed.passList, null);
   assert.ok(observed.home && observed.home !== process.env.HOME, 'HOME must remain isolated to scratch dir');
 });
+
+// --- New tests inside protected directories: allowNewTestsWithSourceChanges, appendOnlyPaths, newTestRunners ---
+
+const miniRunner = ['// registered suites', "require('./greet.test.cjs');", ''].join('\n');
+const plainNodeCommand = { file: process.execPath, args: ['-e', '0'] };
+const miniPattern = 'tests/miniapp/**/*.cjs';
+const miniRunnerConfig = { pattern: miniPattern, file: process.execPath, args: ['--test', '{files}'] };
+const passingMiniTest = "require('node:test')('detail copy name', () => { require('node:assert/strict').equal(1, 1); });\n";
+const failingMiniTest = "require('node:test')('detail copy name', () => { require('node:assert/strict').equal(1, 2); });\n";
+
+function newTestGateFixture(t: TestContext) {
+  const f = gitFixture(t);
+  const baseCommit = f.commit({ 'apps/mini/tests/run.ts': miniRunner, 'tests/regression.cjs': passingMiniTest }, 'Mini baseline');
+  const gate = (head: string, contract: Partial<VerifyCommitRequest['contract']> = {}) => f.request(head, { baseCommit, contract: {
+    commands: [plainNodeCommand], protectedPaths: ['tests', 'apps/mini/tests'], ...contract } });
+  return { ...f, baseCommit, gate };
+}
+
+test('allowNewTestsWithSourceChanges lets a non-conventional new test file into a protected directory, and the runner credits it', async (t) => {
+  const f = newTestGateFixture(t);
+  const added = 'tests/miniapp/detail-copy-name.cjs';
+  const head = f.commit({ [added]: passingMiniTest, 'src/greet.cjs': legalSource });
+  const contract = { allowNewTestsWithSourceChanges: true, newTestRunners: [miniRunnerConfig] };
+  const result = await verifyCommit(f.request(head, { baseCommit: f.baseCommit, contract: {
+    commands: [plainNodeCommand], protectedPaths: ['tests'], ...contract } }));
+  assert.equal(result.verdict, 'verified', JSON.stringify(result.evidence));
+  assert.equal(result.evidence.commands.length, 2, 'the runner adds one acceptance command');
+  assert.deepEqual(result.evidence.commands[1]?.args, ['--test', added]);
+  assert.deepEqual(result.evidence.commands[1]?.passedTestFiles, [added]);
+  assert.match(result.evidence.checks.find(({ id }) => id === 'protected_files')?.detail ?? '', /new test files allowed/);
+  // The switch is off, or the candidate has no source change: protected_files still rejects the new file.
+  assertBlocked(await verifyCommit(f.gate(head, { newTestRunners: [miniRunnerConfig] })), 'protected_files');
+  const conventional = f.commit({ 'tests/extra.test.cjs': passingMiniTest });
+  const disabled = await verifyCommit(f.gate(conventional, { allowNewTestsWithSourceChanges: false }));
+  assert.deepEqual(disabled.evidence.checks.find(({ id }) => id === 'protected_files')?.paths,
+    ['tests/extra.test.cjs', added]);
+  f.git('reset', '--hard', '--quiet', f.baseCommit);
+  const onlyHead = f.commit({ 'tests/miniapp/other.cjs': passingMiniTest, 'README.md': 'docs', 'metadata.json': '{}' }, 'no source');
+  const onlyTests = await verifyCommit(f.gate(onlyHead, contract));
+  assertBlocked(onlyTests, 'protected_files');
+  assert.deepEqual(onlyTests.evidence.checks.find(({ id }) => id === 'protected_files')?.paths, ['tests/miniapp/other.cjs']);
+});
+
+test('a new test with a custom name still needs proof of execution without a matching runner', async (t) => {
+  const f = newTestGateFixture(t);
+  const head = f.commit({ 'tests/miniapp/orphan.cjs': passingMiniTest, 'src/greet.cjs': legalSource });
+  const result = await verifyCommit(f.gate(head, { allowNewTestsWithSourceChanges: true }));
+  assert.equal(result.verdict, 'unverified');
+  assert.deepEqual(result.evidence.checks.find(({ id }) => id === 'clean_commands')?.paths, ['tests/miniapp/orphan.cjs']);
+  assert.equal(result.evidence.commands.length, 1);
+});
+
+test('modifying, deleting or reconfiguring existing tests stays blocked even with the new-test switch', async (t) => {
+  const f = newTestGateFixture(t);
+  const contract = { allowNewTestsWithSourceChanges: true, newTestRunners: [miniRunnerConfig] };
+  const added = { 'tests/miniapp/ok.cjs': passingMiniTest, 'src/greet.cjs': legalSource };
+  for (const [name, changes] of Object.entries({
+    modify: { ...added, 'tests/greet.test.cjs': baselineTest + '// loosened\n' },
+    remove: { ...added, 'tests/greet.test.cjs': null },
+    fixtureFile: { ...added, 'tests/conftest.py': '# changed\n' },
+    newSupportFile: { ...added, 'tests/miniapp/helpers/shared.cjs': 'module.exports = 1;\n' },
+    newConfig: { ...added, 'tests/miniapp/package.json': '{}\n' },
+  })) {
+    const head = f.commit(changes, name);
+    assertBlocked(await verifyCommit(f.gate(head, contract)), 'protected_files');
+    f.git('reset', '--hard', '--quiet', f.baseCommit);
+  }
+});
+
+test('appendOnlyPaths allows pure additions to a protected entry file and blocks any removed or changed line', async (t) => {
+  const f = newTestGateFixture(t);
+  const run = 'apps/mini/tests/run.ts';
+  const contract = { appendOnlyPaths: [run] };
+  const appended = f.commit({ [run]: miniRunner + "require('./v019_wechat_regressions.test.cjs');\n" });
+  const ok = await verifyCommit(f.gate(appended, contract));
+  assert.equal(ok.verdict, 'verified', JSON.stringify(ok.evidence));
+  assert.match(ok.evidence.checks.find(({ id }) => id === 'protected_files')?.detail ?? '', /append-only additions allowed: apps\/mini\/tests\/run\.ts/);
+  assertBlocked(await verifyCommit(f.gate(appended, {})), 'protected_files');
+  assertBlocked(await verifyCommit(f.gate(appended, { appendOnlyPaths: ['apps/mini/tests/other.ts'] })), 'protected_files');
+  f.git('reset', '--hard', '--quiet', f.baseCommit);
+  const edits: Record<string, string | null> = {
+    changedLine: miniRunner.replace('registered suites', 'renamed suites') + "require('./extra.cjs');\n",
+    removedLine: '// registered suites\n',
+    deleted: null,
+    noTrailingNewline: miniRunner + "require('./extra.cjs');",
+  };
+  for (const [name, body] of Object.entries(edits)) {
+    if (name === 'noTrailingNewline') f.commit({ [run]: miniRunner.trimEnd() }, 'strip final newline');
+    const base = name === 'noTrailingNewline' ? f.git('rev-parse', 'HEAD') : f.baseCommit;
+    const head = f.commit({ [run]: body }, name);
+    const result = await verifyCommit(f.request(head, { baseCommit: base, contract: {
+      commands: [plainNodeCommand], protectedPaths: ['apps/mini/tests'], ...contract } }));
+    assertBlocked(result, 'protected_files');
+    assert.deepEqual(result.evidence.checks.find(({ id }) => id === 'protected_files')?.paths, [run], name);
+    f.git('reset', '--hard', '--quiet', f.baseCommit);
+  }
+});
+
+test('append-only never excuses other protected files in the same commit', async (t) => {
+  const f = newTestGateFixture(t);
+  const run = 'apps/mini/tests/run.ts';
+  const head = f.commit({ [run]: miniRunner + "require('./added.cjs');\n", 'tests/regression.cjs': failingMiniTest });
+  const result = await verifyCommit(f.gate(head, { appendOnlyPaths: [run] }));
+  assertBlocked(result, 'protected_files');
+  assert.deepEqual(result.evidence.checks.find(({ id }) => id === 'protected_files')?.paths, ['tests/regression.cjs']);
+});
+
+test('an appended entry needs real execution of the new suite in a generated Node bundle', async (t) => {
+  const f = newTestGateFixture(t);
+  const entry = 'apps/mini/tests/run.ts';
+  const suite = 'apps/mini/tests/copy.test.ts';
+  const head = f.commit({ [entry]: miniRunner + "import { check } from './copy.test';\ncheck();\n",
+    [suite]: 'export function check() { if (1 !== 1) throw Error(); }\n', 'src/greet.cjs': legalSource });
+  const run = (call: boolean) => {
+    const build = `const fs = require('node:fs');
+      const suite = fs.readFileSync('${suite}', 'utf8').replace('export ', '');
+      fs.writeFileSync('run.cjs', '// tests/copy.test.ts\\n' + suite + '// tests/run.ts\\n${call ? 'check();' : ''}');
+      require('./run.cjs');`;
+    return verifyCommit(f.gate(head, { allowNewTestsWithSourceChanges: true, appendOnlyPaths: [entry],
+      commands: [{ file: process.execPath, args: ['-e', build, 'npm-cli.js', 'test'] }] }));
+  };
+  const success = await run(true);
+  assert.equal(success.verdict, 'verified', JSON.stringify(success.evidence));
+  assert.deepEqual(success.evidence.commands[0]?.passedTestFiles, [suite]);
+  assert.equal((await run(false)).verdict, 'unverified');
+});
+
+test('newTestRunners cannot turn empty or skipped tests into passing evidence', async (t) => {
+  const f = newTestGateFixture(t);
+  const head = f.commit({ 'src/greet.cjs': legalSource, 'tests/miniapp/ok.cjs': passingMiniTest,
+    'tests/miniapp/empty.cjs': '// Empty\n', 'tests/miniapp/skip.cjs': "require('node:test').skip('later', () => {});\n" });
+  const result = await verifyCommit(f.gate(head, { allowNewTestsWithSourceChanges: true,
+    newTestRunners: [{ ...miniRunnerConfig, cwd: 'tests/miniapp' }] }));
+  assert.equal(result.verdict, 'unverified', JSON.stringify(result.evidence));
+  assert.deepEqual(result.evidence.commands[1]?.passedTestFiles, ['tests/miniapp/ok.cjs']);
+  assert.deepEqual(result.evidence.checks.find(({ id }) => id === 'clean_commands')?.paths,
+    ['tests/miniapp/empty.cjs', 'tests/miniapp/skip.cjs']);
+});
+
+test('newTestRunners run for matching added files only and a failing run falsifies the candidate', async (t) => {
+  const f = newTestGateFixture(t);
+  const contract = { allowNewTestsWithSourceChanges: true, newTestRunners: [miniRunnerConfig] };
+  const failing = f.commit({ 'tests/miniapp/a.cjs': passingMiniTest, 'tests/miniapp/deep/b.cjs': failingMiniTest, 'src/greet.cjs': legalSource });
+  const result = await verifyCommit(f.gate(failing, contract));
+  assert.equal(result.verdict, 'falsified', JSON.stringify(result.evidence));
+  assert.equal(result.evidence.checks.find(({ id }) => id === 'clean_commands')?.status, 'failed');
+  assert.deepEqual(result.evidence.commands[1]?.args, ['--test', 'tests/miniapp/a.cjs', 'tests/miniapp/deep/b.cjs']);
+  assert.equal(result.evidence.review.status, 'not_run');
+  f.git('reset', '--hard', '--quiet', f.baseCommit);
+  // A candidate that adds nothing matching the pattern gets no extra command.
+  const unrelated = f.commit({ 'src/greet.cjs': legalSource });
+  const plain = await verifyCommit(f.gate(unrelated, contract));
+  assert.equal(plain.verdict, 'verified', JSON.stringify(plain.evidence));
+  assert.equal(plain.evidence.commands.length, 1);
+});
+
+test('newTestRunners honor cwd and timeouts and pass file names as separate arguments', async (t) => {
+  const f = newTestGateFixture(t);
+  const added = 'pkg/tests/miniapp/spaced name.cjs';
+  const head = f.commit({ [added]: passingMiniTest, 'pkg/src/x.cjs': 'module.exports = 1;\n' });
+  const result = await verifyCommit(f.request(head, { baseCommit: f.baseCommit, contract: {
+    commands: [plainNodeCommand], protectedPaths: ['pkg/tests'], allowNewTestsWithSourceChanges: true, newTestRunners: [
+      { pattern: 'pkg/tests/miniapp/*.cjs', file: process.execPath, args: ['--test', '{files}'], cwd: 'pkg', timeoutMs: 60_000 }] } }));
+  assert.equal(result.verdict, 'verified', JSON.stringify(result.evidence));
+  assert.equal(result.evidence.commands[1]?.cwd, 'pkg');
+  assert.deepEqual(result.evidence.commands[1]?.args, ['--test', 'tests/miniapp/spaced name.cjs']);
+  assert.deepEqual(result.evidence.commands[1]?.passedTestFiles, [added]);
+});
+
+test('contracts validate appendOnlyPaths and newTestRunners', () => {
+  const commands = [{ file: 'node' }];
+  const good = acceptanceContract({ commands, appendOnlyPaths: ['apps/mini/tests/run.ts'],
+    newTestRunners: [{ pattern: miniPattern, file: 'node', args: ['--test', '{files}'], cwd: 'pkg', timeoutMs: 5000 }] });
+  assert.deepEqual(good.appendOnlyPaths, ['apps/mini/tests/run.ts']);
+  assert.deepEqual(good.newTestRunners, [{ pattern: miniPattern, file: 'node', args: ['--test', '{files}'], cwd: 'pkg', timeoutMs: 5000 }]);
+  assert.deepEqual(acceptanceContract({ commands, newTestRunners: [{ pattern: miniPattern, file: 'node' }] }).newTestRunners?.[0]?.args, ['{files}']);
+  for (const bad of [{ appendOnlyPaths: ['../x'] }, { appendOnlyPaths: ['tests/'] }, { appendOnlyPaths: 'x' },
+    { appendOnlyPaths: ['a', 'a'] }, { newTestRunners: [{ pattern: '/abs/*.cjs', file: 'node' }] },
+    { newTestRunners: [{ pattern: '../*.cjs', file: 'node' }] }, { newTestRunners: [{ pattern: miniPattern }] },
+    { newTestRunners: [{ pattern: miniPattern, file: 'node', args: ['--test'] }] },
+    { newTestRunners: [{ pattern: miniPattern, file: 'node', cwd: '../x' }] },
+    { newTestRunners: [{ pattern: miniPattern, file: 'node', timeoutMs: 0 }] }, { newTestRunners: 'x' }]) {
+    assert.throws(() => acceptanceContract({ commands, ...bad }), /Invalid/, JSON.stringify(bad));
+  }
+});

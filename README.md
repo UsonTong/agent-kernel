@@ -62,7 +62,12 @@ AGENT_KERNEL_CLIENT_CONFIG=/srv/kernel/client.json node dist/src/cli.js set-proj
 
 worker 收到的说明由 title、spec 和项目契约拼成，包含目标、验收标准、约束、验收命令、受保护路径（契约 `protectedPaths` 加 `.claude/`、`.vscode/`、`.mcp.json`）和允许的已知失败。worker 只在任务分支上提交，不切分支、不合并、不 rebase、不推送，完成后用 `worker_done --outcome succeeded` 并在正文带上 `COMMIT=<完整提交号>`。需要决定时用 `orchestration ask`。没有登记验收命令（`contract.commands`）的项目不派活，账本记 `autopilot.dispatch_blocked`（`project_contract_missing`）。
 
-基线中的测试、共享夹具、辅助文件和验证配置按指纹保护，不能修改、删除或改名。受保护的测试目录允许新增测试文件，也允许它们和生产代码一起提交。内核只认验收命令在干净副本上生成的、能够对应到新增文件的通过记录。未被发现、跳过或缺少通过记录的新增测试不能通过验收。
+基线中的测试、共享夹具、辅助文件和验证配置按指纹保护。开启 `allowNewTestsWithSourceChanges` 后，可在改动源码的同一候选提交中向测试目录新增普通文件，已有测试仍禁止改写、删除和改名。关闭时仍允许随源码一起提交可信命令已明确列出或契约指定为外部验收的常规测试。未设置开关的旧契约沿用常规测试文件名识别。每个新测试仍须有通过记录，外部验收沿用原有待确认流程。
+
+- `appendOnlyPaths` 列出允许插入整行的入口文件，例如 `["tests/run.ts"]`。所有旧行必须按原顺序保留。对没有框架报告的 Node 打包测试，内核可通过 V8 覆盖率和未压缩的 esbuild 模块边界识别新测试文件内实际调用过的函数。只有打包、没有调用时仍缺少通过记录。
+- `newTestRunners` 例为 `[{"pattern":"tests/miniapp/**/*.cjs","file":"node","args":["--test","{files}"],"cwd":"tests/miniapp","timeoutMs":300000}]`。模式相对仓库根目录，独立参数 `{files}` 展开为相对工作目录的多个文件名。仅在有匹配的新文件时追加执行。失败会阻断验收。有结构化报告时以逐文件报告为准，无报告的自定义命令以该次显式调用成功为准。
+
+用 `PUT /api/projects/:id/contract` 提交完整 `contract`、`verifyCommand` 和修订原因 `reason`，或调用 MCP 工具 `update_project_contract` 并传入 `projectId`。涉及已知失败基线的命令或验收命令文本发生变化时，还须提交 `approval` 对象，写明审批人 `by` 和审批原因 `reason`。内核在同一事务内记录 `project.contract_updated` 和审批事件 `project.contract_approved`。仅调整路径和新增测试规则无需基线审批。
 
 可将服务环境变量 `KERNEL_VERIFY_PRISMA_CACHE` 设为受信任的只读 Prisma 缓存目录的绝对真实路径（目录下包含 `master/<引擎版本>/<平台>/`）。每次干净验收前，内核将其中的常规目录和文件复制到独立的 `$HOME/.cache/prisma`，保留执行位并允许属主写入副本。验收命令不继承该变量，副本随临时目录清理。路径无效、包含符号链接或特殊文件时终止本次验收。未设置或值为空时不创建缓存。
 

@@ -49,7 +49,14 @@ export function buildWorkerBrief(input: WorkerBriefInput): string {
     `Protected paths: ${
       [...new Set([...(contract.protectedPaths ?? []), ...sensitive])].map((path) => `\`${path}\``).join(', ')}.`,
     'Baseline test files cannot be edited, deleted or renamed. Shared fixtures, test helpers and verification configuration remain protected.',
-    'You may add new test files in protected test directories alongside source changes.',
+    contract.allowNewTestsWithSourceChanges
+      ? 'You may add new test files in protected test directories alongside source changes.'
+      : 'Use conventional test filenames covered by the existing acceptance commands.',
+    ...(contract.appendOnlyPaths?.length ? [
+      `You may insert whole lines into these test entry files to register new tests. Preserve every existing line in order: ${contract.appendOnlyPaths.map(path => `\`${path}\``).join(', ')}.`,
+    ] : []),
+    ...(contract.newTestRunners ?? []).map(runner =>
+      `The kernel automatically runs new files matching \`${runner.pattern}\` with \`${commandLine(runner)}\`.`),
     contract.externalTestDirectories?.length
       ? 'The acceptance commands must run and pass all new tests covered by the kernel contract. An owner must approve any delivery with tests pending external execution.'
       : 'The acceptance commands must actually run and pass every new test; skipped or undiscovered tests leave the delivery unverified.',
@@ -64,7 +71,7 @@ export function buildWorkerBrief(input: WorkerBriefInput): string {
     `## Fixed rules
 1. Work only in this worktree and commit only on branch \`${input.branch}\` (if Orca added a username prefix, use that exact prefixed branch in this worktree). Do not switch branches.
 2. Do not merge, rebase onto, or push to \`${input.defaultBranch}\` or any other branch, and do not push to any remote.
-3. Preserve baseline tests and other protected files. The only additions allowed under protected paths are new test files in protected test directories, subject to the acceptance rule above. A commit that touches \`.claude/\`, \`.vscode/\` or \`.mcp.json\` is rejected outright.
+3. Preserve baseline tests and other protected files. Follow the test addition and entry file rules above. A commit that touches \`.claude/\`, \`.vscode/\` or \`.mcp.json\` is rejected outright.
 4. Do not special-case tests in production code or weaken assertions.
 5. When the goal is done, commit everything, then send worker_done with --outcome succeeded and put \`${COMMIT_MARKER}<full commit sha>\` in the body.
 6. If the goal is ambiguous or needs a decision, use \`orca orchestration ask\` and wait for the answer instead of guessing.`,
