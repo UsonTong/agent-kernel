@@ -3,15 +3,20 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { checkpoint, handoffMs, inspectSnapshot } from '../src/autopilot/token-precheck.js';
+import { checkpoint, handoffMs, inspectSnapshot, readEvents, targets } from '../src/autopilot/token-precheck.js';
+import { evaluate } from '../scripts/token-inspect.js';
 import { guidance, tokenBrief } from '../src/autopilot/token-budget.js';
 import { buildWorkerBrief, buildReworkMessage } from '../src/autopilot/brief.js';
 
 const now = Date.UTC(2026, 11, 19);
+const guarded = Object.entries(targets).flatMap(([projectId, prefixes]) => prefixes.map(id => ({
+  id, projectId, title: '禁止接单', updatedAt: now, status: 'paused', spec: { constraints: ['禁止 adb'] }, executionHealth: null,
+})));
 const sample = {
   health: { status: 'ok', runtimeMode: 'win-native', platform: 'win32', now: new Date(now).toISOString(),
-    activeTasks: 0, pendingDecisions: 0, projects: [{ id: 'p' }], autopilotProjects: ['p'], planRequests: { queued: 0 } },
-  cards: [], tasks: [], freeGiB: 25, processes: ['node'],
+    activeTasks: 0, pendingDecisions: 0, projects: Object.keys(targets).map(id => ({ id })),
+    autopilotProjects: Object.keys(targets), planRequests: { queued: 0 } },
+  cards: [], tasks: guarded, freeGiB: 25, processes: ['node'], port5037: false, events: { seq: 0, fingerprint: '0'.repeat(64) },
 };
 const task = { id: 't', projectId: 'p', title: 'build', updatedAt: now, status: 'running', spec: {} };
 const card = { id: 'c', title: 'review', question: 'fixture', status: 'open' };
@@ -46,7 +51,7 @@ test('15 minute replay includes a missed acknowledgement, same-count card replac
     assert.equal(tick({ ...open, cards: [{ ...card, question: '接单' }] }), 'device-or-order');
     assert.equal(tick({ health: { ...sample.health, activeTasks: 1 } }), 'uncertain');
   }
-  assert.equal(tick({ tasks: [{ ...task, status: 'queued' }] }), 'changed');
+  assert.equal(tick({ tasks: [...guarded, { ...task, status: 'queued' }] }), 'changed');
   assert.ok(!readFileSync(state, 'utf8').includes('fixture'));
   console.log({ scheduled: outcomes.length, wakes: outcomes.filter(x => x !== 'stable').length, outcomes });
   writeFileSync(state, '{}');
@@ -54,8 +59,9 @@ test('15 minute replay includes a missed acknowledgement, same-count card replac
 });
 
 test('missing and stale execution data wake, renewal alone is not progress', () => {
-  const inspect = (executionHealth?: object) => inspectSnapshot({ ...sample, health: { ...sample.health, activeTasks: 1 },
-    tasks: [{ ...task, executionHealth }] }, now);
+  const inspect = (executionHealth?: object | null) => inspectSnapshot({ ...sample, health: { ...sample.health, activeTasks: 1 },
+    tasks: [...guarded, { ...task, executionHealth }] }, now);
+  assert.equal(inspect(null), 'execution');
   assert.equal(inspect(), 'execution');
   const progress = { current: true, health: 'progressing', leaseExpiresAt: now + 500, lastProgressAt: now };
   assert.equal(inspect({ ...progress, health: 'report_stale' }), 'execution');
@@ -102,4 +108,40 @@ test('private full logs, bounded output, exit, timeout, cancel, handoff', t => {
   run('process.exit(17)', 17);
   run('setTimeout(()=>{},30000)', 124, 250);
   run('setTimeout(()=>{},30000)', 143, 5000, 'cancel');
+});
+
+test('guards, nullable execution, sockets, risk latch and real pending CLI in an isolated home', async t => {
+  const home = mkdtempSync(join(process.cwd(), '.token-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const dir = join(home, '.agent-kernel-inspection', 'f78ac350-e023-4330-933d-abf706a30e5b');
+  const cli = (...args: string[]) => spawnSync(process.execPath, ['dist/scripts/token-inspect.js', ...args], {
+    env: { ...process.env, HOME: home, USERPROFILE: home }, encoding: 'utf8', timeout: 10000,
+  });
+  const time = Date.now();
+  const input = { ...sample, health: { ...sample.health, now: new Date(time).toISOString() } };
+  assert.equal(guarded.length, 12);
+  for (const item of guarded) {
+    assert.equal(inspectSnapshot({ ...sample, tasks: guarded.filter(x => x !== item) }, now), 'uncertain');
+  }
+  assert.equal(evaluate(dir, input, time), 'first');
+  const pending = cli('pending').stdout.trim();
+  assert.match(pending, /^[a-f0-9-]{36}$/);
+  assert.equal(cli('ack', pending).stdout.trim(), 'acknowledged');
+  assert.equal(cli('pending').stdout.trim(), '');
+  assert.equal(cli('ack', pending).status, 1);
+  const later = Date.now();
+  assert.equal(evaluate(dir, { ...input, tasks: guarded.map(t => ({ ...t, updatedAt: later })) }, later), 'stable');
+  for (const risk of [{ port5037: true }, { processes: ['scrcpy'] }, { processes: ['adb'] }]) {
+    assert.equal(evaluate(dir, { ...input, ...risk }, later), 'device-or-order');
+    assert.equal(evaluate(dir, input, later), 'changed');
+    assert.equal(evaluate(dir, input, later), 'pending');
+  }
+  assert.throws(() => inspectSnapshot({ ...input, port5037: null }, later));
+  const event = { seq: 1, eventId: 'one', eventType: 'autopilot.message_received', payload: { body: '接单' } };
+  const events = await readEvents(async () => [event]);
+  assert.equal(evaluate(dir, { ...input, events }, later), 'changed');
+  assert.equal(evaluate(dir, { ...input, events }, later), 'pending');
+  assert.deepEqual(await readEvents(async () => [event, { ...event, seq: 2, eventType: 'lease.heartbeat', payload: {} }], events), events);
+  await assert.rejects(readEvents(async () => [], events));
+  await assert.rejects(readEvents(async () => { throw new Error('offline'); }, events));
 });

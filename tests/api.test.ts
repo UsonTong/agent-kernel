@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import './token-entry.test.js';
+import './token-tools.test.js';
 import { once } from 'node:events';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';

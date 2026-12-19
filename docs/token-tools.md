@@ -18,7 +18,7 @@ orca skills get orca-cli --full | Select-String 'precheck'
 1. 在固定安装根目录取得 $root，确认自动化账号的 PowerShell 可运行受信任脚本、node.exe 为 22 系列。先跑离线测试。独立运行 powershell.exe -NoProfile -NonInteractive -File .\scripts\token-precheck.ps1 会实际读取本机状态并写私有检查点，42 表示稳定，0 表示唤醒。首次必须唤醒。
 2. 在原自动化说明末尾追加下段，替换 ROOT 为固定绝对目录，保留原说明和静默要求。未加确认步骤会持续唤醒。
 
-> 巡检开始时仅从 ~/.agent-kernel-inspection/f78ac350-e023-4330-933d-abf706a30e5b/v1.json 取当时的 pending UUID。完成原巡检、必要的交接和风险处理后，只有确定安全且有该 UUID 才执行 node "ROOT/dist/scripts/token-inspect.js" ack <当时的UUID>。失败、未处理、不确定均不确认，不重取新 UUID 代签。禁止操作设备。
+> 巡检开始时执行 node "ROOT/dist/scripts/token-inspect.js" pending 并在当前会话保存其输出的 UUID，不在报告中转发。完成原巡检、必要的交接和风险处理后，只有确定安全且有该 UUID 才执行 node "ROOT/dist/scripts/token-inspect.js" ack <当时的UUID>。失败、未处理、不确定均不确认，不重取新 UUID 代签。禁止操作设备。
 
 3. 在 PowerShell 7.3+ 的标准原生参数模式执行下列接入命令。先核对本机路径及引号，命令使用绝对路径，不改运行目录或计划。
 
@@ -35,9 +35,9 @@ orca automations runs --id $id --json | ConvertFrom-Json | Select-Object -Expand
 orca automations edit $id --precheck ""
 ```
 
-内层采集 20 秒、外层 Node 进程 30 秒，只有 42 和 stable 同时成立才跳过。最外层 PowerShell 本身启动失败、执行策略拒绝或 Orca 超时无法由脚本补救。正常检查不调用模型、adb 或设备，不写内核。复用现有客户端鉴权，仅运行时在内存加载 ~/.config/agent-kernel/client.json，限 http://127.0.0.1:7420，不跟随重定向。仅 GET /health、/api/tasks?compact=true 和 /api/decisions?limit=1000。只在内存处理响应，16 MiB 上限、卡数不符、缺字段、过期、无可信进度等都唤醒。#332 当前执行只允许 progressing 且租约未过期，忽略执行投影中的续租时间。旧基线活动任务保守唤醒。未改 #301 相关的启动恢复、超时、看门狗或任何账本写路径。
+内层采集 20 秒、外层 Node 进程 30 秒，只有 42 和 stable 同时成立才跳过。最外层 PowerShell 本身启动失败、执行策略拒绝或 Orca 超时无法由脚本补救。正常检查不调用模型、adb 或设备，不写内核。复用现有客户端鉴权，仅运行时在内存加载 ~/.config/agent-kernel/client.json，限 http://127.0.0.1:7420，不跟随重定向。仅 GET /health、/api/tasks?compact=true、/api/decisions?limit=1000 和 /api/events?limit=1000&afterSeq=…。只在内存处理响应，16 MiB 上限、卡数不符、缺字段、过期、无可信进度等都唤醒。#332 当前执行只允许 progressing 且租约未过期，忽略执行投影中的续租时间。旧基线活动任务保守唤醒。无执行时允许 #332 的空投影。保留 #301 契约审批及验收保护，未改启动恢复、超时、看门狗或账本写路径。
 
-默认两小时自上次确认到期，C 或 D 可用不足 10 GiB、进程名、开放卡、非终态或最近两小时更新任务中的 adb/接单等命中均持续唤醒。仅覆盖可见信号，不探测真实设备、外部业务系统、历史未采样的瞬时变化或任意命令行。关键词可能误报。进程获取失败和缺盘也唤醒。状态只含摘要、时间和待确认 UUID，按账号和自动化隔离，以互斥目录和同目录原子替换防止并发覆盖。风险本身不推进检查点，变化或交接到期在确认前反复唤醒。损坏状态或遗留 lock 会持续唤醒，确认无进程使用后将该自动化的状态目录改名留存，下一轮重新建立。
+默认上次确认两小时后到期。三个项目必须启用，按各项目四个任务 ID 前缀唯一核对全部 12 个目标。C 或 D 可用不足 10 GiB、进程名或开放卡出现 adb、scrcpy、接单等信号、TCP 5037 监听或任一端连接均持续唤醒。用 .NET 读取本机 TCP 表，不发网络探测。任务标题和静态说明只参与变化检测，忽略采样时刻、任务 updatedAt、租约到期与心跳时间。新事件按序号与摘要跟踪，跳过普通续租，其他事件均要求确认。初次分页读取，后续复核上次事件再增量读取。序列缺口、历史丢失或采集失败都唤醒。仅覆盖可见信号，不探测真实设备、外部业务系统、历史未采样的瞬时变化或任意命令行。关键词可能误报。进程获取失败和缺盘也唤醒。状态只含摘要、事件序号、时间和待确认 UUID，按账号和自动化隔离，以互斥目录和同目录原子替换防止并发覆盖。持续风险使旧确认失效且不推进事件游标，恢复后也需确认，变化或交接到期在确认前反复唤醒。损坏状态或遗留 lock 会持续唤醒，确认无进程使用后将该自动化的状态目录改名留存，下一轮重新建立。
 
 ## 共用工具
 
@@ -63,4 +63,4 @@ $code = $LASTEXITCODE
 
 ## 离线回放
 
-标准 pnpm test 固定列举原测试文件，另跑 pnpm run build 后的 node --test dist/tests/token-tools.test.js dist/tests/token-entry.test.js。21 个模拟时点原计划唤醒 21 次，实测 14 次，7 次稳定跳过。合成成功日志 70,003 字符，摘要 114 字符（耗时位数可变）。入口覆盖缺构建、假 42、真稳定、异常和真实 20 秒超时。仅为离线测量，不代表线上消耗或准确率。
+标准 pnpm test 通过 tests/api.test.ts 导入两组回归。可单独运行 pnpm run build 后的 node --test dist/tests/token-tools.test.js dist/tests/token-entry.test.js。21 个模拟时点原计划唤醒 21 次，实测 14 次，7 次稳定跳过。合成成功日志 70,003 字符，摘要 114 字符（耗时位数可变）。入口覆盖缺构建、假 42、真稳定、异常和真实 20 秒超时。仅为离线测量，不代表线上消耗或准确率。
