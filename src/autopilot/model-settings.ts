@@ -52,6 +52,31 @@ export function readModelSettings(path: string, plannerFallback?: string): Model
     backend: model(roles.backend), frontend: model(roles.frontend), council: council(roles.council ?? []) }, projectOverrides };
 }
 
+function findProjectOverride(overrides: ReadonlyMap<string, Partial<Roles>>, projectId: string): Partial<Roles> | undefined {
+  const exact = overrides.get(projectId);
+  if (exact) return exact;
+  const target = projectId.trim().toLowerCase();
+  if (!target) return undefined;
+  let parenMatch: Partial<Roles> | undefined;
+  let prefixMatch: Partial<Roles> | undefined;
+  for (const [key, override] of overrides) {
+    if (key.trim().toLowerCase() === target) return override;
+    if (!parenMatch) {
+      for (const match of key.matchAll(/[（(]\s*([^（）()]+?)\s*[）)]/g)) {
+        if (match[1]?.trim().toLowerCase() === target) {
+          parenMatch = override;
+          break;
+        }
+      }
+    }
+    if (!prefixMatch && /[（(]/.test(key)) {
+      const prefix = key.split(/[（(]/, 1)[0]?.trim().toLowerCase();
+      if (prefix === target) prefixMatch = override;
+    }
+  }
+  return parenMatch ?? prefixMatch;
+}
+
 export function projectModels(settings: ModelSettings, projectId: string): Roles {
-  return { ...settings.roles, ...settings.projectOverrides.get(projectId) };
+  return { ...settings.roles, ...findProjectOverride(settings.projectOverrides, projectId) };
 }

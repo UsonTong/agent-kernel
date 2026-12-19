@@ -15,7 +15,7 @@ export {
 } from './state/errors.js';
 export { Scheduler, TaskNotDeferrableError } from './scheduler/scheduler.js';
 export type {
-  CandidateSkip, DispatchPlan, SchedulerOptions, SchedulingBlock, SchedulingCandidate, TickResult,
+  CandidateSkip, DispatchPlan, SchedulerLimitsSnapshot, SchedulerOptions, SchedulingBlock, SchedulingCandidate, TickResult,
 } from './scheduler/scheduler.js';
 export { WindowsRunner, type WindowsConfig, type HostRunner } from './orca/windows.js';
 export { OrcaAdapter } from './orca/adapter.js';
@@ -142,8 +142,10 @@ export { generateWeeklyReport } from './ops/weekly-report.js';
 export type {
   BlockedCompletion, ProviderUsageSummary, WeeklyReport, WeeklyReportSummary, WeeklyReportWindow,
 } from './ops/weekly-report.js';
-export { Autopilot, selectReviewerCandidates, verdictReasons } from './autopilot/autopilot.js';
+export { Autopilot, isInvalidEffortError, selectReviewerCandidates, verdictReasons } from './autopilot/autopilot.js';
 export type { AutopilotOptions, AutopilotOrca, AutopilotPassReport } from './autopilot/autopilot.js';
+export { projectModels, readModelSettings } from './autopilot/model-settings.js';
+export type { ModelSettings } from './autopilot/model-settings.js';
 export { buildReworkMessage, buildWorkerBrief, COMMIT_MARKER } from './autopilot/brief.js';
 export type { WorkerBriefInput } from './autopilot/brief.js';
 export { DEFAULT_AUTOPILOT_PROJECTS, DEFAULT_REVIEWER_EXCLUDE, DEFAULT_ROUTES, DEFAULT_WORKER_START_TIMEOUT_MS, readAutopilotConfig } from './autopilot/config.js';

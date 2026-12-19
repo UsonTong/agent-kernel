@@ -10,8 +10,8 @@ import { readExecutionHealth } from '../src/state/execution-health.js';
 import { readProjectOrigins, syncProjectBaseline } from '../src/autopilot/origin.js';
 import {
   Autopilot, chooseRoute, clearProviderCooldown, createKernelApiServer, DEFAULT_AUTOPILOT_PROJECTS, DEFAULT_WORKER_START_TIMEOUT_MS,
-  Ledger, OrcaAdapter, OrcaCommandError, OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError, parseReviewReply, parseTaskSpec,
-  ProviderBudget, providerCooldownUntil, readAutopilotConfig, recordProviderCooldown, REVIEW_MARKER, selectReviewerCandidates,
+  isInvalidEffortError, Ledger, OrcaAdapter, OrcaCommandError, OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError, parseReviewReply, parseTaskSpec,
+  projectModels, ProviderBudget, providerCooldownUntil, readAutopilotConfig, readModelSettings, recordProviderCooldown, REVIEW_MARKER, selectReviewerCandidates,
   waitForDispatchSettlement, type AutopilotOptions, type AutopilotOrca, type JsonValue, type OrcaCommandOptions,
   type OrcaCommandRunner, type OrcaRecord, type OrcaWorkerEvent, type OrcaWorkerHandle, type WorkerLookupQuery,
   type WorkerStartRequest,
@@ -1511,7 +1511,7 @@ for (const tamper of [false, true]) {
     assert.equal(git(original, 'rev-parse', 'main'), f.baseCommit);
     assert.equal(git(original, 'status', '--porcelain'), '');
     if (!tamper) {
-      assert.equal(remote.starts[1]?.agent, 'claude');
+      assert.equal(remote.starts[1]?.agent, 'antigravity');
       if (process.platform !== 'win32') assert.match(remote.starts[1]!.spec!, /\\\\wsl\.localhost\\Ubuntu\\/);
       assert.ok(remote.paths.every(file => !existsSync(dirname(file))));
       assert.equal(git(original, 'rev-parse', 'kernel/host'), commit);
@@ -1952,4 +1952,159 @@ test('adopts a live outcome-unknown worker after lease reclaim instead of launch
   assert.equal(deadStartCalls, 2);
   assert.equal(f.status('adopt-dead').status, 'running');
   assert.ok(!f.events('adopt-dead').includes('execution.adopted'));
+});
+
+test('projectModels matches exact projectId first and falls back to case-insensitive and parenthesized display-name keys', (t) => {
+  const root = mkdtempSync(join(process.cwd(), '.test-tmp-model-settings-'));
+  t.after(() => rmSync(root, { recursive: true }));
+  const path = join(root, 'model-config.json');
+  writeFileSync(path, JSON.stringify({
+    version: 1,
+    roles: {
+      backend: { agent: 'codex', model: 'global-backend', effort: 'medium' },
+      frontend: { agent: 'claude', model: 'global-frontend', effort: 'low' },
+      council: [{ agent: 'claude', model: 'global-review', effort: 'high' }],
+    },
+    projectOverrides: {
+      'exact-proj': { roles: { backend: { agent: 'codex', model: 'exact-model', effort: 'high' } } },
+      '精确测试（exact-proj）': { roles: { backend: { agent: 'claude', model: 'legacy-shadowed' } } },
+      '小灵 ERP（erp-ai-assistant）': { roles: { backend: { agent: 'antigravity', model: 'erp-model', effort: 'high' } } },
+      'Demo Portal (demo-portal)': { roles: { frontend: { agent: 'codex', model: 'demo-fe', effort: 'medium' } } },
+      'CaseProject': { roles: { backend: { agent: 'claude', model: 'case-model' } } },
+      'legacy-prefix（旧展示名）': { roles: { backend: { agent: 'codex', model: 'prefix-model' } } },
+    },
+  }));
+  const settings = readModelSettings(path);
+  assert.equal(projectModels(settings, 'exact-proj').backend.model, 'exact-model');
+  assert.equal(projectModels(settings, 'erp-ai-assistant').backend.model, 'erp-model');
+  assert.equal(projectModels(settings, 'ERP-AI-ASSISTANT').backend.model, 'erp-model');
+  assert.equal(projectModels(settings, 'demo-portal').frontend.model, 'demo-fe');
+  assert.equal(projectModels(settings, 'caseproject').backend.model, 'case-model');
+  assert.equal(projectModels(settings, 'legacy-prefix').backend.model, 'prefix-model');
+  assert.equal(projectModels(settings, 'unmatched-proj').backend.model, 'global-backend');
+});
+
+test('respects council provider order without REVIEWER_POOL resorting and looks up fallback model/effort from council', async (t) => {
+  const f = fixture(t, {
+    reviewerProviders: ['claude', 'antigravity', 'codex'],
+    router: { fallbackProviders: ['codex', 'claude', 'antigravity'] },
+  });
+  const modelSettingsPath = join(f.root, 'model-config.json');
+  writeFileSync(modelSettingsPath, JSON.stringify({
+    version: 1,
+    roles: {
+      backend: { agent: 'antigravity', model: 'agy-main', effort: 'high' },
+      frontend: { agent: 'antigravity', model: 'agy-ui', effort: 'medium' },
+      council: [
+        { id: 'chair', agent: 'codex', model: 'codex-council', effort: 'high' },
+        { id: 'second', agent: 'claude', model: 'claude-council', effort: 'low' },
+      ],
+    },
+  }));
+  const autopilot = f.make(f.orca, { modelSettingsPath });
+
+  // 1) Author is antigravity -> council lists codex before claude -> must review with codex first (not claude).
+  f.enqueue('council-order');
+  await pass(autopilot);
+  assert.equal(f.orca.authorStarts()[0]?.agent, 'antigravity');
+  const commit = f.orca.commit('ctx_1', { 'src/app.mjs': fixedSource });
+  f.orca.post('ctx_1', 'worker_done', `COMMIT=${commit}`);
+  await pass(autopilot);
+  const reviews = f.orca.starts.filter((start) => start.taskId.startsWith('council-order#review#'));
+  assert.equal(reviews.length, 1);
+  assert.equal(reviews[0]?.agent, 'codex');
+  assert.equal(reviews[0]?.model, 'codex-council');
+  assert.equal(reviews[0]?.effort, 'high');
+
+  // 2) When antigravity is cooling, fallback to codex must recover model/effort from council.
+  recordProviderCooldown(f.ledger, 'antigravity', Date.now() + 3_600_000);
+  f.enqueue('council-fallback', 'p2');
+  await pass(autopilot);
+  const fallbackStart = f.orca.starts.find((start) => start.taskId === 'council-fallback');
+  assert.equal(fallbackStart?.agent, 'codex');
+  assert.equal(fallbackStart?.model, 'codex-council');
+  assert.equal(fallbackStart?.effort, 'high');
+});
+
+test('fs.watch on modelSettingsPath debounces updates to wake Autopilot immediately and closes cleanly on stop', async (t) => {
+  const f = fixture(t, { intervalMs: 60_000, modelSettingsWatchDebounceMs: 80 });
+  const modelSettingsPath = join(f.root, 'model-config.json');
+  // Start with invalid JSON so initial tick on start() cannot dispatch the queued task.
+  writeFileSync(modelSettingsPath, '{invalid-json');
+  f.enqueue('watch-wake', 'p1');
+  const autopilot = f.make(f.orca, { modelSettingsPath });
+  t.after(async () => { await autopilot.stop(); });
+  autopilot.start();
+  await delay(120);
+  assert.equal(f.orca.starts.length, 0);
+
+  // Rapidly write valid settings twice; debounced fs.watch should wake scheduling immediately without waiting 60s.
+  const writeConfig = (model: string) => writeFileSync(modelSettingsPath, JSON.stringify({
+    version: 1,
+    roles: {
+      backend: { agent: 'codex', model, effort: 'high' },
+      frontend: { agent: 'claude', model: 'fe-model' },
+      council: [{ agent: 'claude', model: 'rev-model' }],
+    },
+  }));
+  writeConfig('model-v1');
+  writeConfig('model-v2');
+
+  const deadline = Date.now() + 4000;
+  while (f.orca.starts.length === 0 && Date.now() < deadline) {
+    await delay(40);
+  }
+  await autopilot.idle();
+  assert.equal(f.orca.starts.length, 1);
+  assert.equal(f.orca.starts[0]?.taskId, 'watch-wake');
+  assert.equal(f.orca.starts[0]?.model, 'model-v2');
+
+  // After stop(), watcher is closed and further file writes do not trigger dispatches.
+  await autopilot.stop();
+  f.enqueue('after-stop', 'p2');
+  writeConfig('model-v3');
+  await delay(250);
+  assert.equal(f.orca.starts.filter((s) => s.taskId === 'after-stop').length, 0);
+});
+
+test('diagnoses worker-start --effort rejection with clear Chinese message and invalid_effort failure class', async (t) => {
+  assert.equal(isInvalidEffortError("error: invalid value 'xhigh' for '--effort <EFFORT>'", 'xhigh'), true);
+  assert.equal(isInvalidEffortError('Model does not support xhigh', 'xhigh'), true);
+  assert.equal(isInvalidEffortError('ENOENT: orca executable not found', 'high'), false);
+
+  const f = fixture(t);
+  const modelSettingsPath = join(f.root, 'model-config.json');
+  writeFileSync(modelSettingsPath, JSON.stringify({
+    version: 1,
+    roles: {
+      backend: { agent: 'claude', model: 'claude-sonnet-4-6', effort: 'xhigh' },
+      frontend: { agent: 'claude', model: 'claude-sonnet-4-6', effort: 'high' },
+      council: [{ agent: 'codex', model: 'gpt-5.4', effort: 'high' }],
+    },
+  }));
+  const failingOrca: AutopilotOrca = {
+    findRepoId: () => f.orca.findRepoId(),
+    peekRunMessages: () => f.orca.peekRunMessages(),
+    sendToDispatch: (d, s, b) => f.orca.sendToDispatch(d, s, b),
+    replyToMessage: (m, b) => f.orca.replyToMessage(m, b),
+    stopWorker: (d) => f.orca.stopWorker(d),
+    releaseWorker: (d) => f.orca.releaseWorker(d),
+    async startWorker() {
+      throw new OrcaCommandError('invalid_argument', "error: invalid value 'xhigh' for '--effort <EFFORT>': unsupported effort");
+    },
+  };
+  const autopilot = f.make(failingOrca, { modelSettingsPath });
+  f.enqueue('bad-effort');
+  await pass(autopilot);
+
+  assert.equal(f.status('bad-effort').status, 'needs_decision');
+  const exec = f.ledger.db.prepare('SELECT failure_class, summary_json FROM executions WHERE task_id = ?').get('bad-effort') as
+    { failure_class: string; summary_json: string };
+  assert.equal(exec.failure_class, 'invalid_effort');
+  assert.match(exec.summary_json, /--effort=xhigh/);
+  const [card] = f.service.listDecisions({}) as unknown as { title: string; contextMd: string; question: string }[];
+  assert.match(card!.title, /--effort/);
+  assert.match(card!.contextMd, /非环境故障/);
+  assert.match(card!.contextMd, /--effort=xhigh/);
+  assert.match(card!.question, /effort/);
 });

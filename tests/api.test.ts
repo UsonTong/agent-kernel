@@ -183,7 +183,7 @@ test('project concurrency wakes scheduling, preserves contract bytes and admits 
   let wakes = 0;
   const { port, ledger } = await fixture(t, { hooks: { concurrencyUpdated: () => { wakes++; } } });
   const post = (path: string, body: unknown) => http(port, path, { headers: auth, method: 'POST', body });
-  assert.equal((await post('/api/projects', { id: 'p', name: 'P', repoPath: '/repo', verifyCommand: 'verify',
+  assert.equal((await post('/api/projects', { id: 'p', name: 'P', repoPath: '/repo', verifyCommand: 'verify', maxConcurrency: 1,
     pilotSince: '2026-12-01', contract: { commands: [{ file: 'verify', args: ['基线'] }] } })).status, 201);
   const protectedFields = () => ledger.db.prepare(`SELECT hex(contract_json) AS bytes,verify_command,routes_json,
     execution_environment,orca_repo,pilot_since FROM projects WHERE id='p'`).get();
@@ -554,4 +554,113 @@ test('MCP list_tasks returns compact summaries by default while GET /api/tasks/:
   const mcpSingle = JSON.parse((await rpc('get_task', { taskId: 't1' })).body.result.content[0].text);
   assert.equal(mcpSingle.id, 't1');
   assert.equal(mcpSingle.verdictEvidence.commands[0].stdoutTail.length, 250_000);
+});
+
+test('registerProject reads policy defaultProjectConcurrency and PUT /api/policy broadcasts eventHub and invokes hook', async (t) => {
+  const updatedPolicies: number[] = [];
+  const { port } = await fixture(t, {
+    hooks: { policyUpdated: (policy) => { updatedPolicies.push(policy.defaultProjectConcurrency); } },
+  });
+  const post = (path: string, body?: unknown) => http(port, path, { headers: auth, method: 'POST', body });
+  const put = (path: string, body: unknown) => http(port, path, { headers: auth, method: 'PUT', body });
+
+  // Built-in defaultPolicy has defaultProjectConcurrency = 2.
+  const pDefault = await post('/api/projects', { id: 'p-default', repoPath: '/repo-default', verifyCommand: 'test' });
+  assert.equal(pDefault.status, 201);
+  assert.equal(pDefault.body.maxConcurrency, 2);
+
+  // Connect WebSocket subscriber before policy update to verify eventHub broadcast.
+  const ws = await websocket(port, '/ws?afterSeq=0', auth);
+  assert.match(ws.headers, /^HTTP\/1\.1 101 Switching Protocols/);
+  t.after(() => ws.client.socket.destroy());
+  assert.equal((await ws.client.event()).eventType, 'project.registered');
+
+  const updated = await put('/api/policy', { defaultProjectConcurrency: 4, reason: 'raise default concurrency' });
+  assert.equal(updated.status, 200);
+  assert.equal(updated.body.defaultProjectConcurrency, 4);
+  assert.deepEqual(updatedPolicies, [4]);
+  const wsPolicyEvent = await ws.client.event();
+  assert.equal(wsPolicyEvent.eventType, 'policy.updated');
+
+  // Newly registered project without explicit maxConcurrency inherits updated policy default (4).
+  const pPolicy = await post('/api/projects', { id: 'p-policy', repoPath: '/repo-policy', verifyCommand: 'test' });
+  assert.equal(pPolicy.status, 201);
+  assert.equal(pPolicy.body.maxConcurrency, 4);
+
+  // Explicit maxConcurrency still takes precedence over policy default.
+  const pExplicit = await post('/api/projects', { id: 'p-explicit', repoPath: '/repo-explicit', verifyCommand: 'test', maxConcurrency: 1 });
+  assert.equal(pExplicit.status, 201);
+  assert.equal(pExplicit.body.maxConcurrency, 1);
+});
+
+test('POST /api/autopilot/trigger enforces bearer auth and invokes the trigger hook', async (t) => {
+  let triggers = 0;
+  const f1 = await fixture(t, { hooks: { triggerAutopilot: () => { triggers += 1; } } });
+  assert.equal((await http(f1.port, '/api/autopilot/trigger', { method: 'POST' })).status, 401);
+  assert.equal(triggers, 0);
+
+  const emptyBody = await http(f1.port, '/api/autopilot/trigger', { method: 'POST', headers: auth });
+  assert.equal(emptyBody.status, 200);
+  assert.equal(emptyBody.body.ok, true);
+  assert.equal(emptyBody.body.triggered, true);
+  assert.equal(triggers, 1);
+
+  const withReason = await http(f1.port, '/api/autopilot/trigger', {
+    method: 'POST', headers: auth, body: { reason: 'model-config-saved' },
+  });
+  assert.equal(withReason.status, 200);
+  assert.equal(withReason.body.ok, true);
+  assert.equal(withReason.body.triggered, true);
+  assert.equal(withReason.body.reason, 'model-config-saved');
+  assert.equal(triggers, 2);
+
+  // Without a registered triggerAutopilot hook, endpoint still succeeds and reports triggered: false.
+  const f2 = await fixture(t);
+  const idle = await http(f2.port, '/api/autopilot/trigger', { method: 'POST', headers: auth });
+  assert.equal(idle.status, 200);
+  assert.equal(idle.body.ok, true);
+  assert.equal(idle.body.triggered, false);
+});
+
+test('/health exposes schedulerLimits including global coding occupancy and backpressure status', async (t) => {
+  const root = mkdtempSync(join(process.cwd(), '.test-tmp-api-limits-'));
+  const ledger = new ObservableLedger(join(root, 'ledger.sqlite'));
+  const scheduler = new Scheduler(ledger, { maxGlobalCoding: 3, maxPerProvider: 3, maxPendingReview: 2 });
+  const api = createKernelApiServer({ ledger, scheduler, token, pollIntervalMs: 10 });
+  const { port } = await api.listen();
+  t.after(async () => { await api.close(); ledger.close(); rmSync(root, { recursive: true }); });
+  const post = (path: string, body?: unknown) => http(port, path, { headers: auth, method: 'POST', body });
+  const get = (path: string) => http(port, path, { headers: auth });
+
+  const initial = await get('/health');
+  assert.equal(initial.status, 200);
+  assert.deepEqual(initial.body.schedulerLimits, {
+    activeCoding: 0,
+    maxGlobalCoding: 3,
+    maxPerProvider: 3,
+    pendingReviewCount: 0,
+    maxPendingReview: 2,
+    backpressurePaused: false,
+  });
+
+  await post('/api/projects', { id: 'p', name: 'Limits', repoPath: '/repo', verifyCommand: 'test', maxConcurrency: 3 });
+  await post('/api/tasks', { id: 't1', projectId: 'p', title: 'Task 1', spec: { provider: 'codex' } });
+  const state = new TaskStateMachine(ledger);
+  state.claimTask('t1', 'kernel-autopilot', 60_000, Date.now());
+
+  const activeHealth = await get('/health');
+  assert.equal(activeHealth.body.schedulerLimits.activeCoding, 1);
+  assert.equal(activeHealth.body.schedulerLimits.backpressurePaused, false);
+
+  decision(ledger, 'd1', 't1');
+  decision(ledger, 'd2', null);
+  const pausedHealth = await get('/health');
+  assert.deepEqual(pausedHealth.body.schedulerLimits, {
+    activeCoding: 1,
+    maxGlobalCoding: 3,
+    maxPerProvider: 3,
+    pendingReviewCount: 2,
+    maxPendingReview: 2,
+    backpressurePaused: true,
+  });
 });

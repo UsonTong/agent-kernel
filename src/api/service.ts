@@ -11,7 +11,7 @@ import { requestEvent, requestFields, requestRow, resumeRequest, statuses } from
 import { migratePlanner } from '../planner/schema.js';
 import { PolicyStore, type KernelPolicy } from '../policy/policy.js';
 import { detectRuntimeMode, type KernelRuntimeMode } from '../runtime/windows-native.js';
-import { Scheduler, TaskNotDeferrableError } from '../scheduler/scheduler.js';
+import { Scheduler, TaskNotDeferrableError, type SchedulerLimitsSnapshot } from '../scheduler/scheduler.js';
 import { choiceDecisionKinds, parseDecisionOption, recordUnparsedDecision } from '../state/decision-options.js';
 import { InvalidStateTransitionError, LeaseExpiredError, StaleFencingTokenError, TaskNotFoundError } from '../state/errors.js';
 import { TaskStateMachine } from '../state/state-machine.js';
@@ -307,6 +307,10 @@ export interface KernelApiHooks {
   concurrencyUpdated?: () => void;
   /** Called after the persistent autopilot switch of a project changed, so the autopilot can pick it up at once. */
   autopilotUpdated?: () => void;
+  /** Called by POST /api/autopilot/trigger to immediately wake the autopilot dispatch loop. */
+  triggerAutopilot?: () => void;
+  /** Optional provider of live scheduler occupancy and backpressure limits (e.g. from Autopilot's scheduler). */
+  getSchedulerLimits?: () => SchedulerLimitsSnapshot;
   policyUpdated?: (policy: KernelPolicy) => void;
   deliverSteer?: (request: SteerDispatchRequest) => Promise<{ delivered: boolean; detail?: string }>;
   cancelDispatch?: (request: CancelDispatchRequest) => Promise<void>;
@@ -347,7 +351,15 @@ export class KernelApiService {
     for (const { status, count } of this.ledger.db.prepare('SELECT status,count(*) AS count FROM plan_requests GROUP BY status').all()) {
       planRequests[String(status)] = Number(count);
     }
-    return { status: 'ok', runtimeMode: this.runtimeMode, platform: process.platform, planRequests, now: new Date().toISOString(), ...counts, autopilotProjects, projects: activeProjects };
+    const schedulerLimits = this.hooks.getSchedulerLimits?.() ?? this.scheduler.limits();
+    return { status: 'ok', runtimeMode: this.runtimeMode, platform: process.platform, planRequests, now: new Date().toISOString(), ...counts, autopilotProjects, projects: activeProjects, schedulerLimits };
+  }
+
+  triggerAutopilot(data: Record<string, unknown> = {}) {
+    const reason = data.reason === undefined ? undefined : stringField(data, 'reason', 500).trim();
+    const triggered = Boolean(this.hooks.triggerAutopilot);
+    this.hooks.triggerAutopilot?.();
+    return { ok: true, triggered, ...(reason ? { reason } : {}), now: new Date().toISOString() };
   }
 
   getProjectMemory(projectId: string) {
@@ -447,7 +459,7 @@ export class KernelApiService {
       ? 'wsl-local'
       : 'wsl-local';
     const { environment, repo } = target({ execution_environment: defaultEnv, ...data });
-    const defaultConcurrency = workflow.config.concurrency ?? 1;
+    const defaultConcurrency = workflow.config.concurrency ?? this.policyStore.get().defaultProjectConcurrency;
     const maxConcurrency = integer(data.maxConcurrency ?? defaultConcurrency, 'maxConcurrency', 1);
     const now = Date.now();
     const result = writeTransaction(this.ledger.db, () => {
