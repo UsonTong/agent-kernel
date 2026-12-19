@@ -5,6 +5,8 @@ import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { KernelApiService } from '../src/api/service.js';
+import { sampleWorker } from '../src/orca/observation.js';
+import { readExecutionHealth } from '../src/state/execution-health.js';
 import { readProjectOrigins, syncProjectBaseline } from '../src/autopilot/origin.js';
 import {
   Autopilot, chooseRoute, clearProviderCooldown, createKernelApiServer, DEFAULT_AUTOPILOT_PROJECTS, DEFAULT_WORKER_START_TIMEOUT_MS,
@@ -1025,6 +1027,177 @@ function observed(f: ReturnType<typeof fixture>) {
   return { rows, orca, setOutput(text: string) { output = text; } };
 }
 
+const balanceWarning = '⚠ Insufficient account balance';
+
+test('diagnostic collection excludes prompt and tool echoes even if the terminal contains a warning', async () => {
+  const sample = (role: string, type: string) => sampleWorker({
+    async readWorkerOutput() {
+      return { text: balanceWarning, transcript: { messages: [{ role, blocks: [{ type, text: balanceWarning }] }] } };
+    },
+  }, 'dispatch', {});
+  assert.equal((await sample('user', 'text')).evidence, undefined);
+  assert.equal((await sample('tool', 'text')).evidence, undefined);
+  assert.equal((await sample('assistant', 'tool_result')).evidence, undefined);
+  assert.deepEqual((await sample('system', 'text')).evidence, { fault: 'insufficient_balance' });
+});
+
+for (const body of ['HTTP 502', balanceWarning]) {
+  test(`diagnostic collection keeps ${body} across waits, replies and replayed output`, async (t) => {
+    const f = fixture(t);
+    const { orca, rows, setOutput } = observed(f);
+    const loop = f.make(orca);
+    f.enqueue('collect');
+    const read = () => readExecutionHealth(f.ledger, 'collect', Date.now() + 600_000)!;
+    await pass(loop);
+    setOutput('Compiled module A');
+    await pass(loop);
+    setOutput('Compiled module B');
+    await pass(loop);
+    const initial = read();
+    assert.ok(initial.lastProgressAt);
+    const check = () => {
+      const current = read();
+      assert.equal(current.health, 'model_failure');
+      assert.equal(current.httpStatus, body === balanceWarning ? null : 502);
+      if (body === balanceWarning) assert.equal(current.failureClass, 'insufficient_balance');
+      assert.equal(current.lastProgress, initial.lastProgress);
+      assert.equal(current.lastProgressAt, initial.lastProgressAt);
+    };
+    const id = orca.post('ctx_1', 'escalation', body);
+    f.advance(460_000);
+    await pass(loop);
+    check();
+    assert.ok(read().lastHeartbeatAt);
+    f.service.answerDecision('ask-' + id, { answer: 'continue' });
+    await pass(loop);
+    assert.equal(orca.replies.length, 1);
+    check();
+    await pass(loop);
+    check();
+    rows.set('ctx_1', { updatedAt: Date.now(), activity: 'working' });
+    for (const output of ['Compiled module B', 'Compiled module A', '[12:30:01] Compiled module B',
+      'Error: build failed', 'Tests not passed', '测试未通过', 'Waiting for user', '']) {
+      setOutput(output);
+      await pass(loop);
+      check();
+    }
+    setOutput('Compiled module C');
+    f.advance(1);
+    await pass(loop);
+    assert.equal(read().health, 'progressing');
+    assert.equal(read().failureClass, null);
+    assert.equal(read().httpStatus, null);
+    assert.ok(read().lastProgressAt! > initial.lastProgressAt);
+    assert.deepEqual(orca.stopped, []);
+    assert.equal(orca.authorStarts().length, 1);
+  });
+}
+
+test('diagnostic collection recognizes standalone terminal balance errors without retaining warning text', async (t) => {
+  const f = fixture(t);
+  const { orca, rows, setOutput } = observed(f);
+  const loop = f.make(orca);
+  f.enqueue('terminal');
+  const read = () => f.service.getTask('terminal').executionHealth!;
+  await pass(loop);
+  setOutput('Compiled first module');
+  await pass(loop);
+  const first = read();
+  assert.ok(first.lastProgressAt);
+  rows.set('ctx_1', { updatedAt: 500, activity: 'working' });
+  await pass(loop);
+  assert.deepEqual(read(), first);
+  for (const text of ['Insufficient account balance', 'Order payment: ' + balanceWarning,
+    '> ' + balanceWarning, 'Payment failed\n' + balanceWarning]) {
+    setOutput(text);
+    await pass(loop);
+    assert.deepEqual(read(), first);
+  }
+  setOutput(balanceWarning);
+  await pass(loop);
+  assert.equal(read().health, 'model_failure');
+  assert.equal(read().failureClass, 'insufficient_balance');
+  assert.equal(read().httpStatus, null);
+  assert.equal(read().lastProgressAt, first.lastProgressAt);
+  assert.ok(!JSON.stringify(f.ledger.queryEvents()).includes(balanceWarning));
+  assert.deepEqual(orca.stopped, []);
+  setOutput('Compiled second module');
+  await pass(loop);
+  assert.equal(read().health, 'progressing');
+  assert.equal(read().failureClass, null);
+});
+
+for (const pending of [false, true]) {
+  test(`incrementing receipt clock keeps failure evidence inside the execution (pending=${pending})`, async (t) => {
+    let now = 1_700_000_000_000;
+    const f = fixture(t, { clock: () => ++now });
+    const { orca } = observed(f);
+    const loop = f.make(orca);
+    const taskId = 'timed-balance';
+    f.enqueue(taskId, 'p1', {}, 0);
+    await pass(loop);
+    if (pending) {
+      orca.post('ctx_1', 'question', 'Which option?');
+      await pass(loop);
+    }
+    orca.post('ctx_1', 'worker_done', balanceWarning, { outcome: 'failed' });
+    await pass(loop);
+    const receipt = f.ledger.queryEvents({ taskId }).filter(e => e.eventType === 'autopilot.message_received').at(-1)!;
+    const row = f.ledger.db.prepare("SELECT finished_at, failure_class FROM executions WHERE dispatch_id='ctx_1'").get()!;
+    const health = readExecutionHealth(f.ledger, taskId, now)!;
+    assert.equal(row.failure_class, 'model_failure');
+    assert.equal(receipt.ts, row.finished_at, `received=${receipt.ts}, finished=${row.finished_at}, diagnosis=${health.failureClass}`);
+    assert.equal(health.failureClass, 'insufficient_balance');
+    assert.equal(health.health, 'model_failure');
+    assert.equal(health.current, false);
+
+    // A different fault after settlement or from another token must not replace the original diagnosis.
+    for (const [id, ts, token] of [
+      ['late', receipt.ts + 1, health.fencingToken],
+      ['old', receipt.ts, health.fencingToken - 1],
+    ] as const) {
+      f.ledger.appendEvent({ ts, taskId, fencingToken: token, entityType: 'orca_message', entityId: id,
+        eventType: 'autopilot.message_received',
+        payload: { dispatchId: 'ctx_1', type: 'worker_done', outcome: 'failed', body: 'HTTP 502' } });
+      assert.deepEqual(readExecutionHealth(f.ledger, taskId, now + 10), health);
+    }
+  });
+}
+
+test('legacy activity without scoped evidence stays unknown despite a pre-start balance report', async (t) => {
+  let now = 1_700_000_000_000;
+  const f = fixture(t, { clock: () => ++now });
+  const taskId = 'legacy-evidence';
+  f.enqueue(taskId);
+  await pass(f.make());
+  const row = f.ledger.db.prepare("SELECT started_at FROM executions WHERE dispatch_id='ctx_1'").get()!;
+  const initial = readExecutionHealth(f.ledger, taskId, now)!;
+  assert.equal(initial.health, 'unknown');
+  assert.equal(initial.failureClass, null);
+  f.ledger.appendEvent({ ts: Number(row.started_at) - 1, taskId, fencingToken: initial.fencingToken,
+    entityType: 'orca_message', entityId: 'before', eventType: 'autopilot.message_received',
+    payload: { dispatchId: 'ctx_1', type: 'worker_done', outcome: 'failed', body: balanceWarning } });
+  f.ledger.appendEvent({ ts: now, taskId, fencingToken: initial.fencingToken, entityType: 'execution',
+    entityId: initial.executionId!, eventType: 'execution.progress', payload: { dispatchId: 'ctx_1', fingerprint: 'legacy' } });
+  assert.deepEqual(readExecutionHealth(f.ledger, taskId, now), initial);
+});
+
+test('diagnostic collection classifies failed balance reports without changing the execution failure class', async (t) => {
+  const f = fixture(t);
+  const { orca } = observed(f);
+  const loop = f.make(orca);
+  f.enqueue('failed-balance', 'p1', {}, 0);
+  await pass(loop);
+  orca.post('ctx_1', 'worker_done', balanceWarning, { outcome: 'failed' });
+  await pass(loop);
+  const health = f.service.getTask('failed-balance').executionHealth!;
+  assert.equal(health.health, 'model_failure');
+  assert.equal(health.failureClass, 'insufficient_balance');
+  assert.equal(health.httpStatus, null);
+  assert.equal(f.ledger.db.prepare("SELECT failure_class FROM executions WHERE dispatch_id='ctx_1'").get()?.failure_class,
+    'model_failure');
+});
+
 test('a stalled worker is fenced, cooled and retried after restart without spending a rework', async (t) => {
   assert.equal(readAutopilotConfig({}).workerStallMs, 1_200_000);
   assert.throws(() => readAutopilotConfig({ KERNEL_AUTOPILOT_WORKER_STALL_MS: '0' }));
@@ -1043,6 +1216,46 @@ test('a stalled worker is fenced, cooled and retried after restart without spend
   assert.equal(f.ledger.db.prepare("SELECT failure_class FROM executions WHERE dispatch_id='ctx_1'").get()?.failure_class, 'stalled');
   const change = f.ledger.queryEvents({ taskId: 'stall' }).find((event) => event.eventType === 'routing.provider_switched');
   assert.equal((change?.payload as { reason: string }).reason, 'stalled');
+});
+
+test('reading stale health is inert and late reports cannot replace the watchdog replacement', async (t) => {
+  const f = fixture(t, { workerStallMs: 10_000 });
+  const { orca, setOutput } = observed(f);
+  f.enqueue('health');
+  const loop = f.make(orca);
+  await pass(loop);
+  setOutput('Compiled first module');
+  await pass(loop);
+  const first = f.service.getTask('health').executionHealth!;
+  assert.equal(first.dispatchId, 'ctx_1');
+  assert.ok(first.lastProgressAt);
+  const snapshot = f.ledger.queryEvents();
+  const stale = readExecutionHealth(f.ledger, 'health', first.lastProgressAt + 10_000, 10_000)!;
+  assert.equal(stale.health, 'report_stale');
+  assert.deepEqual(f.service.listTasks({ compact: true })[0]?.executionHealth, first);
+  assert.deepEqual(f.ledger.queryEvents(), snapshot);
+  assert.deepEqual(orca.stopped, []);
+  assert.deepEqual(orca.released, []);
+  assert.equal(orca.authorStarts().length, 1);
+  assert.equal(f.status('health').status, 'running');
+
+  f.advance(11_000);
+  await pass(loop);
+  assert.deepEqual(orca.stopped, ['ctx_1']);
+  assert.deepEqual(orca.released, ['ctx_1']);
+  assert.equal(orca.authorStarts().length, 2);
+  setOutput('Compiled replacement module');
+  await pass(loop);
+  const now = Date.now() + 12_000;
+  const current = readExecutionHealth(f.ledger, 'health', now, 10_000)!;
+  assert.equal(current.dispatchId, 'ctx_2');
+  assert.ok(current.fencingToken > first.fencingToken);
+  assert.equal(current.health, 'progressing');
+  assert.ok(current.lastProgressAt! > first.lastProgressAt);
+  f.ledger.appendEvent({ ts: now, taskId: 'health', fencingToken: first.fencingToken,
+    entityType: 'orca_message', entityId: 'late', eventType: 'autopilot.message_received',
+    payload: { dispatchId: first.dispatchId, type: 'worker_done', outcome: 'failed', body: 'HTTP 401' } });
+  assert.deepEqual(readExecutionHealth(f.ledger, 'health', now, 10_000), current);
 });
 
 test('output, activity, human waits and pending answers each protect an otherwise idle worker', async (t) => {

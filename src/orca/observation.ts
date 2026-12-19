@@ -44,6 +44,29 @@ export function waitingForHuman(row: OrcaRecord): boolean {
     .some((value) => value === true || value === 'yes' || value === 'waiting_on_human' || value === 'waiting_for_human');
 }
 
+export type WorkerDiagnostic = { contentHash: string } | { fault: 'insufficient_balance' } | { httpStatus: number };
+
+/** Only a standalone provider warning is evidence of account balance. */
+export function providerFault(text: string) {
+  const value = text.trim();
+  if (/^⚠\uFE0F?[ \t]+Insufficient account balance$/i.test(value)) return { fault: 'insufficient_balance' } as const;
+  const tail = value.split(/\r?\n/).at(-1) ?? '';
+  const code = /^(?:Last error:\s*)?(?:API Error:\s*|HTTP(?:\/\d(?:\.\d)?)?\s+)(401|429|502)\b/i.exec(tail);
+  return code ? { httpStatus: Number(code[1]) } : undefined;
+}
+
+/** Progress evidence is intentionally narrower than watchdog activity. Ignore polling
+ * metadata, terminal history, generic chatter and failure or retry messages. */
+function progressEvidence(text: string): WorkerDiagnostic | undefined {
+  const fault = providerFault(text);
+  if (fault) return fault;
+  const line = text.trim().split(/\r?\n/).at(-1)?.trim()
+    .replace(/^\[?(?:\d{4}-\d\d-\d\d[T ])?\d\d:\d\d:\d\d(?:\.\d+)?Z?\]?\s+/, '').replace(/\s+/g, ' ');
+  if (!line || /^(?:>|["“]|status:)|⚠|\b(?:errors?|fail(?:ed|ure)?|exception|retry\w*|waiting|insufficient|denied|timeout|HTTP|not|unable)\b|报错|失败|错误|等待|重试|不足|未通过/i.test(line)) return;
+  if (!/\b(?:compiled|completed|passed|built|implemented|fixed|committed|verified|finished|commit=[a-f0-9]{7,40})\b|已完成|通过|已提交|已修复|已验证|^\d+\/\d+\b/i.test(line)) return;
+  return { contentHash: createHash('sha256').update(line).digest('hex') };
+}
+
 /** Hash bounded output, never persist terminal text, polling timestamps or opaque page cursors. */
 export async function sampleWorker(orca: WorkerObserver, dispatchId: string, row: OrcaRecord) {
   const output = await orca.readWorkerOutput?.(dispatchId, { limit: 40 });
@@ -62,5 +85,12 @@ export async function sampleWorker(orca: WorkerObserver, dispatchId: string, row
   const rateLimited = /^[⎿❯⚠!✻]*\s*(?:API Error:\s*429\b|HTTP(?:\/\d(?:\.\d)?)? 429\b|429 Too Many Requests\b)/i.test(tail);
   // Structured Orca chats surface provider retries as system blocks.
   const http = /^(?:Last error:\s*)?(?:API Error:\s*|HTTP(?:\/\d(?:\.\d)?)?\s+)(401|403|429|50[0234])\b/i.exec(tail);
-  return { fingerprint, rateLimited: rateLimited || http?.[1] === '429', httpStatus: http ? Number(http[1]) : undefined };
+  // Do not fall back to a terminal echo for a user prompt or tool result.
+  let evidence: WorkerDiagnostic | undefined;
+  if (!last) evidence = progressEvidence(output?.text ?? '');
+  else if ((last.role === 'assistant' || last.role === 'system') && Array.isArray(last.blocks)) {
+    const blocks = last.blocks.map(record).filter((block) => !block?.type || block.type === 'text');
+    evidence = progressEvidence(blocks.map((block) => string(block?.text) ?? '').join('\n'));
+  }
+  return { fingerprint, rateLimited: rateLimited || http?.[1] === '429', httpStatus: http ? Number(http[1]) : undefined, evidence };
 }

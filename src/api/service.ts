@@ -15,6 +15,7 @@ import { Scheduler, TaskNotDeferrableError } from '../scheduler/scheduler.js';
 import { choiceDecisionKinds, parseDecisionOption, recordUnparsedDecision } from '../state/decision-options.js';
 import { InvalidStateTransitionError, LeaseExpiredError, StaleFencingTokenError, TaskNotFoundError } from '../state/errors.js';
 import { TaskStateMachine } from '../state/state-machine.js';
+import { readExecutionHealth } from '../state/execution-health.js';
 import { TASK_STATUSES } from '../state/status.js';
 import {
   addTaskEdges, ARTIFACT_KINDS, CycleDetectedError, evaluateTaskDependencies, isDagBlockedTask,
@@ -637,6 +638,7 @@ export class KernelApiService {
       ...task,
       spec: jsonColumn(task.spec),
       verdictEvidence: jsonColumn(task.verdictEvidence),
+      executionHealth: readExecutionHealth(this.ledger, id),
       ...this.enrichTaskDag(task),
       ...(edges.incoming.length || edges.outgoing.length ? { edges } : {}),
     };
@@ -655,7 +657,7 @@ export class KernelApiService {
       : this.ledger.db.prepare(sql).all(status, status, projectId, projectId, limit);
     return rows.map((task) => {
       const evidence = jsonColumn(task.verdictEvidence);
-      const dag = this.enrichTaskDag(task);
+      const dag = { ...this.enrichTaskDag(task), executionHealth: readExecutionHealth(this.ledger, String(task.id)) };
       if (compact) {
         return { ...task, spec: jsonColumn(task.spec), verdictEvidence: null, verdictSummary: summarizeVerdictEvidence(evidence), ...dag };
       }
