@@ -1,6 +1,6 @@
 import type { AcceptanceContract } from '../verify/contract.js';
 import type { TaskSpec } from './spec.js';
-import { tokenBrief } from './token-budget.js';
+import { complexBrief, tokenBrief } from './token-budget.js';
 
 export interface WorkerBriefInput {
   taskId: string;
@@ -38,6 +38,7 @@ export function buildWorkerBrief(input: WorkerBriefInput): string {
   const sections = [
     cardLanguage,
     tokenBrief,
+    ...(input.priorAttempt ? [complexBrief] : []),
     `# ${input.title}`,
     `Kernel task ${input.taskId} in project ${input.projectName} (kind: ${spec.kind}).`,
     `## Goal\n${spec.goal}`,
@@ -88,6 +89,7 @@ export function buildReworkMessage(input: ReworkFeedbackInput): string {
   return [
     cardLanguage,
     tokenBrief,
+    complexBrief,
     ...(c ? [JSON.stringify({ task: c.taskId, base: c.baseCommit, head: c.headCommit,
       goal: c.spec.goal, acceptance: c.spec.acceptance, constraints: c.spec.constraints,
       commands: c.contract.commands.map(commandLine), external: c.contract.externalVerification,

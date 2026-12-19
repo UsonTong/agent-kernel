@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { buildReworkMessage } from '../src/autopilot/brief.js';
+import { buildReworkMessage, buildWorkerBrief } from '../src/autopilot/brief.js';
 
 test('task-scoped batch, revision and independent verification', t => {
   const home = mkdtempSync(join(process.cwd(), '.test-tmp-read-'));
@@ -76,4 +76,45 @@ test('rework carries original constraints and direct spec uses the same reader o
   const direct = spawnSync(process.execPath, ['scripts/token-brief.mjs'], {input:'goal\nacceptance',encoding:'utf8'});
   assert.match(direct.stdout,/token-read\.mjs/);
   assert.ok(direct.stdout.endsWith('goal\nacceptance\n'));
+});
+
+test('native batch guidance is compact, opt-in help and direct wrapping are idempotent', () => {
+  function wrap(input: string, ...flags: string[]) {
+    const result = spawnSync(process.execPath, ['scripts/token-brief.mjs', ...flags], { input, encoding:'utf8' });
+    assert.equal(result.status, 0);
+    return result.stdout;
+  }
+  const original = '  original goal\n  acceptance and constraints\n';
+  const simple = wrap(original);
+  assert.ok(simple.endsWith(original));
+  assert.match(simple, /原生批处理/);
+  assert.doesNotMatch(simple, /"requests"|force:true/);
+  assert.equal(wrap(simple), simple);
+  const complex = wrap(simple, '--complex');
+  assert.equal(complex, wrap(original, '--complex'));
+  assert.equal(wrap(complex, '--complex'), complex);
+  assert.equal(complex.match(/token-read\.mjs/g)?.length, 1);
+  assert.equal(complex.match(/token-run\.js/g)?.length, 1);
+  assert.match(complex, /"requests"/);
+  assert.ok(complex.endsWith(original));
+
+  const baseInput = {
+    taskId: 'demo-1', title: 'fixture', projectName: 'demo', branch: 'feature', defaultBranch: 'main',
+    spec: { goal: 'check', kind: 'test' as const, dispatchable: true, verifyProfile: 'standard' as const, acceptance: ['ok'], constraints: ['local'] },
+    contract: { commands: [{ file: 'pnpm', args: ['test'] }] },
+  };
+  const first = buildWorkerBrief(baseInput);
+  assert.match(first, /原生批处理/);
+  assert.doesNotMatch(first, /"requests"|force:true/);
+  assert.equal(wrap(first), first + '\n');
+  const retry = buildWorkerBrief({ ...baseInput, priorAttempt: 'previous failed' });
+  assert.match(retry, /"requests"/);
+  assert.match(retry, /force:true/);
+  assert.equal(retry.match(/token-read\.mjs/g)?.length, 1);
+  assert.equal(retry.match(/token-run\.js/g)?.length, 1);
+
+  const empty = spawnSync(process.execPath, ['scripts/token-brief.mjs'], { input: '   \n', encoding: 'utf8' });
+  assert.equal(empty.status, 2);
+  const badFlag = spawnSync(process.execPath, ['scripts/token-brief.mjs', '--unknown'], { input: original, encoding: 'utf8' });
+  assert.equal(badFlag.status, 2);
 });
