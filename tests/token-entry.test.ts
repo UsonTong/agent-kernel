@@ -32,3 +32,4 @@ test('scheduled entry skips only for confirmed stable, including a real child ti
   assert.equal(run('throw Error()'), 0);
   assert.equal(run('setTimeout(()=>{},45000)'), 0);
 });
+import './token-execution.test.js';

@@ -1,0 +1,65 @@
+{
+  "arm": "B",
+  "revisions": [
+    [
+      "marker 437",
+      "marker 437"
+    ],
+    [
+      "marker 437",
+      "marker 437"
+    ],
+    [
+      "marker 437",
+      "marker 822"
+    ],
+    [
+      "marker 437",
+      "marker 822"
+    ]
+  ],
+  "samples": [
+    {
+      "name": "read0",
+      "status": 0,
+      "chars": 305
+    },
+    {
+      "name": "read1",
+      "status": 0,
+      "chars": 273
+    },
+    {
+      "name": "read2",
+      "status": 0,
+      "chars": 349
+    },
+    {
+      "name": "read3",
+      "status": 0,
+      "chars": 306
+    },
+    {
+      "name": "ok",
+      "status": 0,
+      "chars": 120
+    },
+    {
+      "name": "bad",
+      "status": 17,
+      "chars": 123
+    },
+    {
+      "name": "timeout",
+      "status": 124,
+      "chars": 121
+    },
+    {
+      "name": "cancel",
+      "status": 143,
+      "chars": 119
+    }
+  ],
+  "tools": 8,
+  "chars": 1716
+}

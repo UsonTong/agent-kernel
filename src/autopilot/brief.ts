@@ -75,6 +75,7 @@ export function buildWorkerBrief(input: WorkerBriefInput): string {
 }
 
 export interface ReworkFeedbackInput {
+  context?: { taskId: string; baseCommit: string | null; headCommit: string | null; spec: TaskSpec; contract: AcceptanceContract };
   attempt: number;
   maxRework: number;
   verdict: string;
@@ -83,9 +84,14 @@ export interface ReworkFeedbackInput {
 }
 
 export function buildReworkMessage(input: ReworkFeedbackInput): string {
+  const c = input.context;
   return [
     cardLanguage,
     tokenBrief,
+    ...(c ? [JSON.stringify({ task: c.taskId, base: c.baseCommit, head: c.headCommit,
+      goal: c.spec.goal, acceptance: c.spec.acceptance, constraints: c.spec.constraints,
+      commands: c.contract.commands.map(commandLine), external: c.contract.externalVerification,
+      protected: c.contract.protectedPaths, delta: input.verdict, next: 'fix-and-independently-verify' })] : []),
     `Kernel acceptance ${input.verdict === 'falsified' ? 'rejected' : 'could not verify'} your delivery (rework ${input.attempt} of ${input.maxRework}).`,
     'Reasons:',
     ...input.reasons.map((reason) => `- ${reason}`),
