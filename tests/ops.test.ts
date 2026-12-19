@@ -404,3 +404,53 @@ test('smoke reports an unreachable Windows target independently of the WSL runti
   assert.equal(result.checks.find((c) => c.name === 'orca.capabilities')?.ok, true);
   assert.match(result.checks.find((c) => c.name === 'orca.win-local')!.detail, /WSL NAT gateway/);
 });
+
+test('contract revisions with a test baseline need an approval, except non-baseline fields, and every approval is audited', (t) => {
+  const { ledger } = fixture(t);
+  const service = new KernelApiService(ledger);
+  const baselineCommand = { file: process.execPath, args: ['--test'], nodeTestBaseline: { directory: 'dist',
+    failures: [{ file: 'dist/a.test.js', title: 'known' }] } };
+  const contract = acceptanceContract({ commands: [baselineCommand], protectedPaths: ['tests'] });
+  ledger.db.prepare('UPDATE projects SET contract_json=?,verify_command=? WHERE id=?').run(JSON.stringify(contract), 'node --test', 'p');
+  const stored = () => JSON.parse(String(ledger.db.prepare("SELECT contract_json FROM projects WHERE id='p'").get()?.contract_json));
+  const events = (type: string) => ledger.queryEvents().filter(({ eventType }) => eventType === type);
+  const revise = (change: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
+    service.updateProjectContract('p', { verifyCommand: 'node --test', contract: { ...contract, ...change }, ...extra });
+
+  // Non-baseline fields: no approval needed, the baseline stays byte-for-byte intact.
+  revise({ appendOnlyPaths: ['apps/mini/tests/run.ts'] }, { reason: 'let the entry file grow' });
+  assert.deepEqual(stored().appendOnlyPaths, ['apps/mini/tests/run.ts']);
+  assert.deepEqual(stored().commands[0].nodeTestBaseline.failures, [{ file: 'dist/a.test.js', title: 'known' }]);
+  revise({ appendOnlyPaths: ['apps/mini/tests/run.ts'], protectedPaths: ['tests', 'fixtures'],
+    newTestRunners: [{ pattern: 'tests/**/*.cjs', file: 'node', args: ['--test', '{files}'] }] });
+  assert.equal(stored().newTestRunners.length, 1);
+  assert.equal(events('project.contract_updated').length, 2);
+  assert.equal(events('project.contract_approved').length, 0, 'no approval was supplied, so none is recorded');
+
+  // Baseline edits and verify command changes still require approval.
+  const widened = { commands: [{ ...baselineCommand, nodeTestBaseline: { directory: 'dist',
+    failures: [{ file: 'dist/a.test.js', title: 'known' }, { file: 'dist/b.test.js', title: 'new excuse' }] } }] };
+  assert.throws(() => revise(widened), /separate approval/);
+  assert.throws(() => revise({ commands: [{ file: process.execPath, args: ['--test'] }] }), /separate approval/);
+  assert.throws(() => service.updateProjectContract('p', { verifyCommand: 'something else', contract }), /separate approval/);
+  assert.throws(() => revise({}, { approval: { by: 'UT' } }), /Invalid reason/);
+  assert.throws(() => revise({}, { approval: { by: '', reason: 'x' } }), /Invalid by/);
+  assert.deepEqual(stored().commands[0].nodeTestBaseline.failures.length, 1, 'rejected revisions change nothing');
+
+  // An explicit approval lets the baseline change and writes an audit event with the actor and a field-level diff.
+  revise(widened, { approval: { by: 'UT', reason: 'accept one more known failure' }, reason: 'baseline revision' });
+  assert.equal(stored().commands[0].nodeTestBaseline.failures.length, 2);
+  const [approved] = events('project.contract_approved');
+  assert.ok(approved);
+  const payload = approved.payload as { approvedBy: string; reason: string; baselineChanged: boolean; changedFields: string[];
+    previousContractSha256: string; contractSha256: string };
+  assert.equal(payload.approvedBy, 'UT');
+  assert.equal(payload.reason, 'accept one more known failure');
+  assert.equal(payload.baselineChanged, true);
+  assert.deepEqual(payload.changedFields, ['appendOnlyPaths', 'commands', 'newTestRunners', 'protectedPaths']);
+  assert.match(payload.contractSha256, /^[a-f0-9]{64}$/);
+  assert.notEqual(payload.previousContractSha256, payload.contractSha256);
+  assert.equal(events('project.contract_updated').length, 3);
+  assert.deepEqual((events('project.contract_updated').at(-1)?.payload as { approval: unknown }).approval,
+    { by: 'UT', reason: 'accept one more known failure' });
+});

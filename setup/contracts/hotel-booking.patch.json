@@ -1,0 +1,9 @@
+{
+  "newTestRunners": [
+    {
+      "pattern": "tests/miniapp/**/*.cjs",
+      "file": "node",
+      "args": ["--test", "{files}"]
+    }
+  ]
+}

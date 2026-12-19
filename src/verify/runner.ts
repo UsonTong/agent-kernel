@@ -17,6 +17,7 @@ import type {
 import { verificationCheckIds as checks } from './contract.js';
 import { isInside, isRepoPath, VerificationGit, type TreeEntry } from './git.js';
 import { prepareLegacyTestRunners, seedLegacyPrismaCache } from './legacy-adapters.js';
+import { buildNewTestRunnerCommands, creditNewTestRunners, withEntryCoverage } from './new-test-runners.js';
 import { checkProtectedFiles, isTestPath, sensitivePaths } from './protected-tests.js';
 import { checkSourceTestRefs } from './tamper.js';
 import { passedCommand } from './vitest-baseline.js';
@@ -488,7 +489,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     current = 'protected_files';
     // V2: legacy contract.protectedPaths are softened into riskPaths escalation rather than hard-blocking edits.
     // Structural guards (baseline tests, pinnedGitlinks, pinnedDependencyLinks) remain enforced.
-    const protectedFiles = await checkProtectedFiles(git, baseTree, headTree, []);
+    const protectedFiles = await checkProtectedFiles(git, baseTree, headTree, [], contract);
     evidence.protectedFingerprints = protectedFiles.fingerprints;
     if (protectedFiles.changed.length) return finish('falsified', 'Protected tests, fixtures or verification configuration changed', protectedFiles.changed);
     const escalatedByRiskPaths = matchRiskPaths(changed, {
@@ -533,6 +534,14 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
       evidence.reviewMode = workflowDecision.reviewMode;
       setCheck('passed', 'Protected file SHA-256 fingerprints match the baseline');
     }
+    const protectedNotes = [
+      ...(protectedFiles.addedTests.length ? [`new test files allowed: ${protectedFiles.addedTests.join(', ')}`] : []),
+      ...(protectedFiles.appendedFiles.length ? [`append-only additions allowed: ${protectedFiles.appendedFiles.join(', ')}`] : []),
+    ];
+    if (protectedNotes.length) {
+      const entry = evidence.checks[checks.indexOf(current)]!;
+      entry.detail = `${entry.detail}; ${protectedNotes.join('; ')}`.slice(0, 2000);
+    }
 
     current = 'source_test_refs';
     if (request.enableLegacyTamperCheck === true) {
@@ -563,6 +572,8 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     } else {
       if (!contract.commands.length) return finish('unverified', 'No trusted acceptance commands were configured');
       const newTests = new Set(protectedFiles.addedTests);
+      const runnerCommands = buildNewTestRunnerCommands(contract.newTestRunners, protectedFiles.addedTests);
+      const allCommands = [...withEntryCoverage(contract.commands, protectedFiles.appendedFiles), ...runnerCommands];
       const scope: CleanCommandScope = {
         changedPaths: changed,
         ...(contract.alwaysFullPaths ? { alwaysFullPaths: contract.alwaysFullPaths } : {}),
@@ -575,9 +586,9 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
         ...(request.signal ? { signal: request.signal } : {}),
       };
       if (request.executeClean) {
-        const activeFlags = contract.commands.map((command) =>
+        const activeFlags = allCommands.map((command) =>
           scope.forceFull ? true : shouldRunCommand(command, scope.changedPaths, newTests, scope.alwaysFullPaths));
-        const activeCommands = contract.commands.filter((_, i) => activeFlags[i]);
+        const activeCommands = allCommands.filter((_, i) => activeFlags[i]);
         const executed = activeCommands.length
           ? await request.executeClean(head, activeCommands, protectedFiles.addedTests)
           : [];
@@ -585,16 +596,17 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
           return finish('unverified', 'Incomplete acceptance evidence from target');
         }
         let execCursor = 0;
-        for (let i = 0; i < contract.commands.length; i += 1) {
+        for (let i = 0; i < allCommands.length; i += 1) {
           if (!activeFlags[i]) {
-            evidence.commands.push(skippedCommandEvidence(contract.commands[i]!));
+            evidence.commands.push(skippedCommandEvidence(allCommands[i]!));
           } else if (execCursor < executed.length) {
             evidence.commands.push(executed[execCursor++]!);
           }
         }
       } else {
-        await runCleanCommands(git, headTree, contract.commands, directory, hooks, evidence.commands, newTests, scope, runtime);
+        await runCleanCommands(git, headTree, allCommands, directory, hooks, evidence.commands, newTests, scope, runtime);
       }
+      creditNewTestRunners(runnerCommands, evidence.commands.slice(contract.commands.length));
       const failure = evidence.commands.find((command) => !passedCommand(command));
       if (failure?.timedOut) return finish('unverified', 'Acceptance command timed out');
       if (failure?.exitCode === null) return finish('unverified', `Acceptance command could not complete (${failure.error ?? 'process error'})`);
