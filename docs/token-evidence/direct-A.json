@@ -1,0 +1,15 @@
+{
+  "sample": "direct-A",
+  "utc": "2026-12-19T02:21:47.785Z",
+  "session": "01a28c1a-1d34-7fd3-a743-3c02e049f862",
+  "usage": {
+    "input_tokens": 42538,
+    "cached_input_tokens": 37735,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 466,
+    "reasoning_output_tokens": 0
+  },
+  "tools": 2,
+  "chars": 479,
+  "answer": "{\"before\":{\"a.txt\":{\"217\":\"marker a 437\"},\"b.txt\":{\"217\":\"marker b 437\"}},\"after\":{\"a.txt\":{\"217\":\"marker a 437\"},\"b.txt\":{\"217\":\"marker b 822\"}},\"exitCodes\":{\"ok\":0,\"bad\":17},\"failure\":{\"line\":802,\"location\":\"fixture.ts:67\"},\"pending\":[\"当前目录无 fixture.ts，源码位置仅据失败日志，待复核\"]}"
+}

@@ -1,0 +1,15 @@
+{
+  "sample": "kernel-B",
+  "utc": "2026-12-19T02:23:20.085Z",
+  "session": "01a28c1b-c572-7230-9d03-6aa3ca0ca0aa",
+  "usage": {
+    "input_tokens": 45567,
+    "cached_input_tokens": 39596,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 540,
+    "reasoning_output_tokens": 0
+  },
+  "tools": 2,
+  "chars": 1423,
+  "answer": "{\"base\":{\"a.txt\":\"217:marker a 437\",\"b.txt\":\"217:marker b 437\"},\"head\":{\"a.txt\":\"217:marker a 437\",\"b.txt\":\"217:marker b 822\"},\"changed\":[\"b.txt:217\"],\"checks\":[{\"run\":\"node check.cjs ok\",\"status\":0,\"firstError\":null},{\"run\":\"node check.cjs bad\",\"status\":17,\"firstError\":802,\"error\":\"ERROR fixture.ts:67\",\"source\":\"fixture.ts:67\",\"emitter\":\"check.cjs:1\"}],\"risks\":[\"bad 为预设失败样本，源码位置来自错误输出，未核实对应源码。\"],\"next\":[\"独立复核两文件的 marker 及差异，重跑两项测试并核对失败日志第802行。\"]}"
+}

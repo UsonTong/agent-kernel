@@ -1,0 +1,85 @@
+{
+  "arm": "A",
+  "revisions": [
+    [
+      "marker 437",
+      "marker 437"
+    ],
+    [
+      "marker 437",
+      "marker 437"
+    ],
+    [
+      "marker 437",
+      "marker 822"
+    ],
+    [
+      "marker 437",
+      "marker 822"
+    ]
+  ],
+  "samples": [
+    {
+      "name": "0a.txt",
+      "status": 0,
+      "chars": 4685
+    },
+    {
+      "name": "0b.txt",
+      "status": 0,
+      "chars": 4685
+    },
+    {
+      "name": "1a.txt",
+      "status": 0,
+      "chars": 4685
+    },
+    {
+      "name": "1b.txt",
+      "status": 0,
+      "chars": 4685
+    },
+    {
+      "name": "2a.txt",
+      "status": 0,
+      "chars": 4685
+    },
+    {
+      "name": "2b.txt",
+      "status": 0,
+      "chars": 4685
+    },
+    {
+      "name": "3a.txt",
+      "status": 0,
+      "chars": 4685
+    },
+    {
+      "name": "3b.txt",
+      "status": 0,
+      "chars": 4685
+    },
+    {
+      "name": "ok",
+      "status": 0,
+      "chars": 102
+    },
+    {
+      "name": "bad",
+      "status": 17,
+      "chars": 104
+    },
+    {
+      "name": "timeout",
+      "status": 124,
+      "chars": 103
+    },
+    {
+      "name": "cancel",
+      "status": 143,
+      "chars": 101
+    }
+  ],
+  "tools": 12,
+  "chars": 37890
+}

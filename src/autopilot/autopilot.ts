@@ -1565,7 +1565,9 @@ export class Autopilot {
       try {
         await this.followAuthor(execution);
         await this.client(execution.executionEnvironment).sendToDispatch(execution.dispatchId!, `Rework ${attempt}/${current.maxRework}: acceptance ${result.verdict}`,
-          buildReworkMessage({ attempt, maxRework: current.maxRework, verdict: result.verdict, reasons, branch }));
+          buildReworkMessage({ attempt, maxRework: current.maxRework, verdict: result.verdict, reasons, branch,
+            context: { taskId, baseCommit: execution.baseCommit, headCommit, spec: parseTaskSpec(JSON.parse(current.specJson) as JsonValue, current.title),
+              contract: projectContract(this.ledger, current.projectId) ?? { commands: [] } } }));
         this.state.requestRework(taskId, { verdict: result.verdict, reasons, headCommit, attempt }, this.credentials(current));
         // A successful send can start a successor. Transient show errors are retried by collect.
         await this.followAuthor(execution).catch((error: unknown) => this.options.onError?.(error));
