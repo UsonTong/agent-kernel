@@ -1,5 +1,6 @@
 import type { AcceptanceContract } from '../verify/contract.js';
 import type { TaskSpec } from './spec.js';
+import { tokenBrief } from './token-budget.js';
 
 export interface WorkerBriefInput {
   taskId: string;
@@ -36,6 +37,7 @@ export function buildWorkerBrief(input: WorkerBriefInput): string {
   const known = contract.commands.flatMap((command) => command.knownVitestFailures ?? command.nodeTestBaseline?.failures ?? []);
   const sections = [
     cardLanguage,
+    tokenBrief,
     `# ${input.title}`,
     `Kernel task ${input.taskId} in project ${input.projectName} (kind: ${spec.kind}).`,
     `## Goal\n${spec.goal}`,
@@ -83,6 +85,7 @@ export interface ReworkFeedbackInput {
 export function buildReworkMessage(input: ReworkFeedbackInput): string {
   return [
     cardLanguage,
+    tokenBrief,
     `Kernel acceptance ${input.verdict === 'falsified' ? 'rejected' : 'could not verify'} your delivery (rework ${input.attempt} of ${input.maxRework}).`,
     'Reasons:',
     ...input.reasons.map((reason) => `- ${reason}`),
