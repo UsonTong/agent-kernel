@@ -1,3 +1,5 @@
+import { existsSync, watch, type FSWatcher } from 'node:fs';
+import { basename, dirname } from 'node:path';
 import { Planner } from '../planner/worker.js';
 import { flushMemory } from '../planner/memory.js';
 import { ProcessRegistry } from '../control/process-registry.js';
@@ -15,7 +17,7 @@ import { listProjectRules, loadWorkflowMd } from '../v2/workflow-md.js';
 import { ProviderBudget, providerCooldownUntil, recordProviderCooldown, type BudgetOptions } from '../routing/budget.js';
 import { classifyFailure, type FailureClassification } from '../routing/failures.js';
 import { chooseRoute, type Route, type RouteChoice, type RouterOptions } from '../routing/router.js';
-import { Scheduler, type DispatchPlan } from '../scheduler/scheduler.js';
+import { Scheduler, type DispatchPlan, type SchedulerLimitsSnapshot } from '../scheduler/scheduler.js';
 import { TaskStateMachine, type DecisionCardInput, type ExecutionInput, type LeaseWriteOptions } from '../state/state-machine.js';
 import { choiceDecisionKinds, environmentCard, OPTION_DELIVER_PENDING, OPTION_FAIL, OPTION_REDELIVER, OPTION_REREVIEW, OPTION_REWORK,
   parseDecisionOption, pendingExternalCard, recordUnparsedDecision } from '../state/decision-options.js';
@@ -58,6 +60,8 @@ export interface AutopilotOptions {
   localEnvironment?: string;
   projectOrigins?: ReadonlyMap<string, ProjectOrigin>;
   modelSettingsPath?: string;
+  /** Debounce interval (ms) for fs.watch on modelSettingsPath. Defaults to 300ms. */
+  modelSettingsWatchDebounceMs?: number;
   ownerId?: string;
   intervalMs?: number;
   leaseDurationMs?: number;
@@ -130,6 +134,9 @@ type ReviewerCandidate = Route & { sameProviderFallback?: boolean };
 const REVIEWER_POOL = ['claude', 'antigravity', 'codex'] as const;
 const REVIEWER_UPSTREAM_UNAVAILABLE_RE = /\b(?:HTTP(?:\/\d(?:\.\d)?)?|status(?: code)?|API Error)\s*[:=]?\s*(50[234]|529)\b|\b(?:api_error|overloaded_error|bad gateway|service unavailable|gateway timeout)\b|\b50[234]\s+(?:bad gateway|service unavailable|gateway timeout)\b/i;
 const REVIEWER_START_BLOCKED_RE = /\bstart[-_]blocked\b|needs a person before it can start/i;
+const EFFORT_MENTION_RE = /(?:--effort|\breasoning[_ -]?effort\b|\beffort\b)/i;
+const EFFORT_INVALID_RE = /\b(?:invalid|unsupported|unknown|illegal|unrecognized|does not support|not supported|not support|not valid|not allowed|must be one of|allowed values|possible values|expected one of|bad option|bad argument)\b|不支持|无效|非法/i;
+const DEFAULT_MODEL_SETTINGS_WATCH_DEBOUNCE_MS = 300;
 const DEFAULT_REVIEWER_UNAVAILABLE_BACKOFF_MS = [15 * 60_000, 30 * 60_000, 60 * 60_000] as const;
 const DEFAULT_REVIEWER_BACKOFF_WINDOW_MS = 3 * 60 * 60_000;
 const kinds = ['worker_question', 'worker_escalation', ...choiceDecisionKinds];
@@ -144,6 +151,26 @@ function providerAliases(provider: string): string[] {
 
 function message(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).slice(0, 2000);
+}
+
+function diagnosticText(error: unknown): string {
+  const parts = [message(error)];
+  if (error instanceof Error && error.cause && typeof error.cause === 'object') {
+    const cause = error.cause as { message?: unknown; stderr?: unknown };
+    if (typeof cause.stderr === 'string' && cause.stderr.trim()) parts.push(cause.stderr.trim());
+    if (typeof cause.message === 'string' && cause.message.trim() && !parts.includes(cause.message.trim())) {
+      parts.push(cause.message.trim());
+    }
+  }
+  return parts.join('\n').slice(0, 2000);
+}
+
+/** Detects worker-start rejections caused by an unsupported or invalid --effort argument (e.g. xhigh). */
+export function isInvalidEffortError(errorMessage: string, effort?: string): boolean {
+  if (!errorMessage) return false;
+  if (EFFORT_MENTION_RE.test(errorMessage) && EFFORT_INVALID_RE.test(errorMessage)) return true;
+  if (effort && /^xhigh$/i.test(effort) && /\bxhigh\b/i.test(errorMessage) && EFFORT_INVALID_RE.test(errorMessage)) return true;
+  return false;
 }
 
 function slug(value: string): string {
@@ -206,6 +233,7 @@ export class Autopilot {
   private readonly clock: () => number;
   private readonly leaseDurationMs: number;
   private readonly intervalMs: number;
+  private readonly modelSettingsWatchDebounceMs: number;
   private readonly workerStartTimeoutMs: number;
   private readonly budget: ProviderBudget | undefined;
   private readonly inflight = new Map<string, Promise<void>>();
@@ -213,6 +241,8 @@ export class Autopilot {
   private readonly routeNotes = new Map<string, RouteChoice & { blocked?: { provider: string; reason: string }[] }>();
   private readonly blockedNotes = new Map<string, string>();
   private timer: NodeJS.Timeout | undefined;
+  private modelSettingsWatcher: FSWatcher | undefined;
+  private modelSettingsDebounce: NodeJS.Timeout | undefined;
   private running: Promise<AutopilotPassReport> | undefined;
   private again = false;
   private stopped = false;
@@ -224,9 +254,13 @@ export class Autopilot {
     this.clock = options.clock ?? Date.now;
     this.leaseDurationMs = options.leaseDurationMs ?? 15 * 60_000;
     this.intervalMs = options.intervalMs ?? 20_000;
+    this.modelSettingsWatchDebounceMs = options.modelSettingsWatchDebounceMs ?? DEFAULT_MODEL_SETTINGS_WATCH_DEBOUNCE_MS;
     this.workerStartTimeoutMs = options.workerStartTimeoutMs ?? DEFAULT_WORKER_START_TIMEOUT_MS;
     if (!Number.isSafeInteger(this.intervalMs) || this.intervalMs < 10 || this.intervalMs > 3_600_000) {
       throw new RangeError('Invalid autopilot interval');
+    }
+    if (!Number.isSafeInteger(this.modelSettingsWatchDebounceMs) || this.modelSettingsWatchDebounceMs < 0 || this.modelSettingsWatchDebounceMs > 60_000) {
+      throw new RangeError('Invalid model settings watch debounce');
     }
     if (!Number.isSafeInteger(this.workerStartTimeoutMs) || this.workerStartTimeoutMs < 1000 || this.workerStartTimeoutMs > 600_000) {
       throw new RangeError('Invalid worker start timeout');
@@ -250,7 +284,46 @@ export class Autopilot {
     if (this.timer || this.stopped) return;
     this.timer = setInterval(() => this.trigger(), this.intervalMs);
     this.timer.unref();
+    this.startModelSettingsWatch();
     this.trigger();
+  }
+
+  /** Point-in-time scheduler occupancy and backpressure snapshot for status endpoints. */
+  schedulerLimits(nowMs = this.clock()): SchedulerLimitsSnapshot {
+    return this.scheduler.limits(nowMs);
+  }
+
+  private startModelSettingsWatch(): void {
+    const settingsPath = this.options.modelSettingsPath;
+    if (!settingsPath || this.modelSettingsWatcher || this.stopped) return;
+    const watchDir = dirname(settingsPath);
+    const targetName = basename(settingsPath);
+    if (!existsSync(watchDir)) return;
+    const matchesTarget = (filename: string | Buffer | null | undefined): boolean => {
+      if (!filename) return true;
+      const name = typeof filename === 'string' ? filename : filename.toString('utf8');
+      return process.platform === 'win32'
+        ? name.toLowerCase() === targetName.toLowerCase()
+        : name === targetName;
+    };
+    const scheduleWake = (): void => {
+      if (this.stopped) return;
+      if (this.modelSettingsDebounce) clearTimeout(this.modelSettingsDebounce);
+      this.modelSettingsDebounce = setTimeout(() => {
+        this.modelSettingsDebounce = undefined;
+        if (!this.stopped) this.trigger();
+      }, this.modelSettingsWatchDebounceMs);
+      this.modelSettingsDebounce.unref();
+    };
+    try {
+      const watcher = watch(watchDir, { persistent: false }, (_eventType, filename) => {
+        if (matchesTarget(filename)) scheduleWake();
+      });
+      watcher.on('error', (error) => this.options.onError?.(error));
+      this.modelSettingsWatcher = watcher;
+    } catch (error) {
+      this.options.onError?.(error);
+    }
   }
 
   /** Runs a pass soon; calls during a pass coalesce into one follow-up pass. */
@@ -285,6 +358,14 @@ export class Autopilot {
     this.stopped = true;
     clearInterval(this.timer);
     this.timer = undefined;
+    if (this.modelSettingsDebounce) {
+      clearTimeout(this.modelSettingsDebounce);
+      this.modelSettingsDebounce = undefined;
+    }
+    if (this.modelSettingsWatcher) {
+      try { this.modelSettingsWatcher.close(); } catch { /* ignore watcher close errors on shutdown */ }
+      this.modelSettingsWatcher = undefined;
+    }
     await this.running?.catch(() => undefined);
   }
 
@@ -425,7 +506,7 @@ export class Autopilot {
       try {
         const models = projectModels(readModelSettings(this.options.modelSettingsPath), projectId);
         const preferred = spec.kind === 'frontend' ? models.frontend : models.backend;
-        const selected = spec.provider === undefined ? preferred : [preferred, models.backend, models.frontend]
+        const selected = spec.provider === undefined ? preferred : [preferred, models.backend, models.frontend, ...models.council]
           .find((route) => providerName(route.provider) === providerName(spec.provider!)) ?? preferred;
         if (spec.provider && !spec.model && providerName(spec.provider) !== providerName(selected.provider)) {
           this.noteBlocked(taskId, 'model_settings_provider_unmapped', { provider: spec.provider });
@@ -434,7 +515,7 @@ export class Autopilot {
         decision = chooseRoute(spec, null, { ...this.options.router, defaultRoutes: { [spec.kind]: selected }, availability });
         const chosen = decision.route;
         if (chosen?.fallbackFrom) {
-          const fallback = [models.backend, models.frontend].find((route) =>
+          const fallback = [models.backend, models.frontend, ...models.council].find((route) =>
             providerName(route.provider) === providerName(chosen.provider));
           if (fallback) Object.assign(chosen, fallback);
         }
@@ -900,8 +981,27 @@ export class Autopilot {
     }
     // A start blocked at an interactive prompt leaves a live worker behind; record and stop it.
     const blockedDispatch = error instanceof OrcaWorkerBlockedError ? error.dispatchId ?? null : execution.dispatchId ?? null;
+    const errDetail = diagnosticText(error);
     const failed = { ...execution, status: 'failed', finishedAt: credentials.nowMs, dispatchId: blockedDispatch,
       summary: { startError: message(error), ...(error instanceof OrcaWorkerBlockedError && error.screen ? { screen: error.screen.slice(-1500) } : {}) } };
+    if (!(error instanceof OrcaWorkerBlockedError) && isInvalidEffortError(errDetail, plan.effort)) {
+      const effortValue = plan.effort ?? '未指定';
+      const targetModel = plan.model ? `${plan.provider} / ${plan.model}` : plan.provider;
+      const diagnosticReason = `参数校验失败（非环境故障）：目标模型（${targetModel}）不支持思考强度 --effort=${effortValue}。请检查模型设置页并将该角色的 effort 改为目标模型支持的档位（如 high / medium / low 或 default）后重试。`;
+      const details = {
+        reason: 'invalid_effort',
+        diagnosticReason,
+        provider: plan.provider,
+        model: plan.model ?? null,
+        effort: plan.effort ?? null,
+        error: errDetail,
+      };
+      this.state.escalateTask(task.taskId, this.card(task, 'dispatch_failed', `模型参数不支持（--effort）：${task.title}`,
+        `${diagnosticReason}\n\n原始错误：${errDetail}`,
+        '请调整 model-config.json 中的 effort 档位后重新派活，还是结案为失败？', details), credentials,
+      { ...failed, failureClass: 'invalid_effort', summary: { ...failed.summary, diagnosticReason, effort: plan.effort ?? null } });
+      return;
+    }
     const classification = error instanceof OrcaWorkerBlockedError
       ? { category: 'auth_invalid', action: 'trip_circuit' } as const
       : classifyFailure({ provider: plan.provider, message: message(error), nowMs: credentials.nowMs });
@@ -1251,12 +1351,10 @@ export class Autopilot {
     const council = this.options.modelSettingsPath
       ? projectModels(readModelSettings(this.options.modelSettingsPath), task.projectId).council : [];
     const exclude = this.options.reviewerExclude ?? DEFAULT_REVIEWER_EXCLUDE;
-    const rank = (provider: string) => REVIEWER_POOL.indexOf(providerName(provider) as (typeof REVIEWER_POOL)[number]);
     const crossModel: ReviewerCandidate[] = selectReviewerCandidates({ council, fallback: this.options.reviewerProviders ?? REVIEWER_POOL,
       exclude, author,
       available: (provider) => this.availability(provider).allowed })
       .filter(({ provider }) => REVIEWER_POOL.includes(providerName(provider) as (typeof REVIEWER_POOL)[number]))
-      .sort((a, b) => rank(a.provider) - rank(b.provider))
       .map((route) => ({ ...route, sameProviderFallback: false }));
     if (!this.options.allowSameProviderReviewFallback) return crossModel;
     const authorCanonical = providerName(author);

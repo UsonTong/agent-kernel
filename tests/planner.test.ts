@@ -4,7 +4,7 @@ import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { KernelApiService } from '../src/api/service.js';
-import { Autopilot, createKernelApiServer, Ledger, TaskStateMachine,
+import { Autopilot, createKernelApiServer, Ledger, recordProviderCooldown, TaskStateMachine,
   type AutopilotOrca, type WorkerStartRequest, type OrcaWorkerEvent } from '../src/index.js';
 import { writeDoc, readMemory, flushMemory } from '../src/planner/memory.js';
 import { migratePlanner } from '../src/planner/schema.js';
@@ -317,4 +317,26 @@ test('pending memory survives a failed write and replay after rename is idempote
   save();
   flushMemory(f.ledger);
   assert.equal(f.api.getProjectMemory('test').state.split('replay note').length,2);
+});
+
+test('planner fallback resolves model and effort from council when backend and frontend use the cooling provider', async t => {
+  const f = fixture(t);
+  writeFileSync(join(f.root, 'settings.json'), JSON.stringify({
+    roles: {
+      planner: { agent: 'antigravity', model: 'agy-plan', effort: 'high' },
+      backend: { agent: 'antigravity', model: 'agy-be', effort: 'high' },
+      frontend: { agent: 'antigravity', model: 'agy-fe', effort: 'medium' },
+      council: [
+        { id: 'chair', agent: 'codex', model: 'codex-council', effort: 'high' },
+      ],
+    },
+  }));
+  recordProviderCooldown(f.ledger, 'antigravity', Date.now() + 3_600_000);
+  f.advance(5_000);
+  f.submit();
+  await f.tick();
+  assert.equal(f.starts.length, 1);
+  assert.equal(f.starts[0]?.agent, 'codex');
+  assert.equal(f.starts[0]?.model, 'codex-council');
+  assert.equal(f.starts[0]?.effort, 'high');
 });

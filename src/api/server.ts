@@ -190,6 +190,11 @@ export function createKernelApiServer(options: KernelApiOptions) {
       return;
     }
     if (method === 'POST') {
+      if (path === '/api/autopilot/trigger') {
+        const body = await readBody(request);
+        json(response, 200, service.triggerAutopilot(body === undefined ? {} : object(body)));
+        return;
+      }
       if (path === '/api/requests') { json(response, 201, service.submitRequest(object(await readBody(request)))); return; }
       const cancel = /^\/api\/requests\/([^/]+)\/cancel$/.exec(path);
       if (cancel) { request.resume(); json(response, 200, service.cancelRequest(idFromPath(cancel[1]!))); return; }

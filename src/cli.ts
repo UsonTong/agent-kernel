@@ -72,7 +72,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   const ledger = new ObservableLedger(dbPath, env.KERNEL_PROJECT_DOCS_DIR);
   const policyStore = new PolicyStore(explicitNative ? nativeConfig.policyPath : env.KERNEL_POLICY_PATH);
   const processRegistry = new ProcessRegistry();
-  const scheduler = new Scheduler(ledger);
+  const scheduler = new Scheduler(ledger, { maxPerProvider: config.maxPerProvider });
   const orcaOptions = buildLocalOrcaOptions(nativeConfig);
   const localEnvironment = nativeConfig.executionEnvironment;
   const orca = new OrcaReconcileClient(orcaOptions);
@@ -107,6 +107,9 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
     policyStore, processRegistry, runtimeMode: nativeConfig.runtimeMode,
     hooks: { taskEnqueued: () => autopilot?.trigger(), decisionAnswered: () => autopilot?.trigger(),
       concurrencyUpdated: () => autopilot?.trigger(), autopilotUpdated: () => autopilot?.trigger(),
+      policyUpdated: () => autopilot?.trigger(),
+      ...(autopilot ? { triggerAutopilot: () => autopilot.trigger() } : {}),
+      getSchedulerLimits: () => (autopilot ? autopilot.schedulerLimits() : scheduler.limits()),
       deliverSteer: async (request) => autopilot
         ? autopilot.deliverSteer(request)
         : { delivered: false, detail: 'Autopilot is not running' },

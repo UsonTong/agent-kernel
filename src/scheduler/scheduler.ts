@@ -45,6 +45,15 @@ export interface TickResult {
   blockedReason: SchedulingBlock | null;
 }
 
+export interface SchedulerLimitsSnapshot {
+  activeCoding: number;
+  maxGlobalCoding: number;
+  maxPerProvider: number;
+  pendingReviewCount: number;
+  maxPendingReview: number;
+  backpressurePaused: boolean;
+}
+
 export class TaskNotDeferrableError extends Error {
   constructor(readonly taskId: string, readonly status: TaskStatus) {
     super(`Task ${taskId} cannot be deferred in status ${status}`);
@@ -247,6 +256,20 @@ export class Scheduler {
 
   releaseReworkReservation(taskId: string, fencingToken: number): void {
     if (this.reworkReservations.get(taskId)?.fencingToken === fencingToken) this.reworkReservations.delete(taskId);
+  }
+
+  /** Point-in-time snapshot of global coding occupancy and pending-review backpressure limits. */
+  limits(nowMs = Date.now()): SchedulerLimitsSnapshot {
+    const { coding } = this.capacity(nowMs);
+    const pendingReviewCount = this.pendingReviewCount();
+    return {
+      activeCoding: coding,
+      maxGlobalCoding: this.maxGlobalCoding,
+      maxPerProvider: this.defaultProviderLimit,
+      pendingReviewCount,
+      maxPendingReview: this.maxPendingReview,
+      backpressurePaused: pendingReviewCount >= this.maxPendingReview,
+    };
   }
 
   private capacity(nowMs: number) {

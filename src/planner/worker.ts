@@ -22,6 +22,14 @@ const fields = `id,project_id AS projectId,fencing_token AS token,lease_owner AS
   mode,prompt,provider,active_environment AS environment,active_dispatch_id AS dispatch,run_id AS run,
   workspace,base_commit AS base,updated_at AS updatedAt`;
 
+function canonicalProvider(name: string): string {
+  const normalized = name.trim().toLowerCase();
+  if (normalized === 'agy') return 'antigravity';
+  if (normalized === 'claude-code') return 'claude';
+  if (normalized === 'codex-app') return 'codex';
+  return normalized;
+}
+
 function route(options: AutopilotOptions, projectId: string, available: ProviderAvailability) {
   const allowed = (name: string) => ['codex','claude','antigravity'].includes(name);
   const fallbackProviders = (options.router?.fallbackProviders ?? ['codex','claude','antigravity']).filter(allowed);
@@ -33,7 +41,8 @@ function route(options: AutopilotOptions, projectId: string, available: Provider
   });
   const chosen = decision.route;
   if (models && chosen?.fallbackFrom) {
-    const mapped = [models.backend, models.frontend].find(m => m.provider === chosen.provider);
+    const mapped = [models.backend, models.frontend, ...models.council]
+      .find(m => canonicalProvider(m.provider) === canonicalProvider(chosen.provider));
     if (mapped) Object.assign(chosen, mapped);
   }
   return decision;
