@@ -15,7 +15,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc",
-    "test": "tsc && node --test dist/tests/ledger.test.js dist/tests/state-machine.test.js dist/tests/scheduler.test.js dist/tests/orca-adapter.test.js dist/tests/routing.test.js dist/tests/verify.test.js dist/tests/handoff.test.js dist/tests/merge.test.js dist/tests/reconcile.test.js dist/tests/api.test.js dist/tests/ops.test.js dist/tests/mcp-stdio.test.js dist/tests/autopilot.test.js dist/tests/planner.test.js dist/tests/v2-wave1.test.js dist/tests/v2-wave2.test.js dist/tests/v2-wave3.test.js dist/tests/autopilot-hot-switch.test.js dist/tests/onboard-project.test.js",
+    "test": "tsc && node --test dist/tests/ledger.test.js dist/tests/state-machine.test.js dist/tests/scheduler.test.js dist/tests/orca-adapter.test.js dist/tests/routing.test.js dist/tests/verify.test.js dist/tests/handoff.test.js dist/tests/merge.test.js dist/tests/reconcile.test.js dist/tests/api.test.js dist/tests/ops.test.js dist/tests/mcp-stdio.test.js dist/tests/autopilot.test.js dist/tests/planner.test.js dist/tests/v2-wave1.test.js dist/tests/v2-wave2.test.js dist/tests/v2-wave3.test.js dist/tests/autopilot-hot-switch.test.js dist/tests/onboard-project.test.js dist/tests/telemetry.test.js",
     "start": "node dist/src/cli.js"
   },
   "devDependencies": {

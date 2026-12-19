@@ -7,11 +7,13 @@ import { parseTaskSpec } from '../autopilot/spec.js';
 import { withKernelGit } from '../handoff/git.js';
 import type { Ledger } from '../ledger/ledger.js';
 import { writeTransaction } from '../ledger/transaction.js';
+import type { OrcaWorkerEvent } from '../orca/adapter.js';
 import { observeDispatch, sampleWorker, waitingForHuman } from '../orca/observation.js';
-import { OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError } from '../orca/runner.js';
+import { OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError, type OrcaRecord } from '../orca/runner.js';
 import { recordProviderCooldown } from '../routing/budget.js';
 import { classifyFailure } from '../routing/failures.js';
-import { chooseRoute, type ProviderAvailability, type Route } from '../routing/router.js';
+import { chooseRoute, type ProviderAvailability, type RouteChoice } from '../routing/router.js';
+import { collectAndRecordStepUsage, mapFailureToOutcome, type StepOutcome } from '../telemetry/step-usage.js';
 import { flushMemory, readMemory } from './memory.js';
 import { parsePlan, plannerBrief } from './protocol.js';
 import { fenced, requestEvent, settleRequest, type RequestLease } from './requests.js';
@@ -19,7 +21,7 @@ import { migratePlanner } from './schema.js';
 
 type Project = { id: string; repo: string; branch: string; target: string; selector: string | null };
 const fields = `id,project_id AS projectId,fencing_token AS token,lease_owner AS owner,round,max_rounds AS maxRounds,
-  mode,prompt,provider,active_environment AS environment,active_dispatch_id AS dispatch,run_id AS run,
+  mode,prompt,provider,model,active_environment AS environment,active_dispatch_id AS dispatch,run_id AS run,
   workspace,base_commit AS base,updated_at AS updatedAt`;
 
 function canonicalProvider(name: string): string {
@@ -54,12 +56,70 @@ const pathOf = (workspace: string) => workspace.slice(workspace.indexOf('::') + 
 export class Planner {
   private readonly owner = randomUUID();
   private readonly samples = new Map<string, { fingerprint: string; since: number }>();
+  private readonly runMeta = new Map<string, { startedAt: number; model: string | null; effort: string | null; fallbackFrom: string | null }>();
   private readonly leaseMs: number;
   constructor(private ledger: Ledger, private options: AutopilotOptions, private now: () => number,
     private client: (environment: string) => AutopilotOrca, private available: ProviderAvailability,
     private remember: (environment: string) => Promise<void>) {
     migratePlanner(ledger);
     this.leaseMs = options.leaseDurationMs ?? 900_000;
+  }
+
+  private runKey(r: Pick<RequestLease, 'id' | 'token'>): string {
+    return `${r.id}:${r.token}`;
+  }
+
+  private async recordPlanningUsage(
+    r: RequestLease,
+    outcome: StepOutcome,
+    extras: { event?: OrcaWorkerEvent | null; workerRow?: OrcaRecord | null; meta?: Record<string, unknown> } = {},
+  ): Promise<void> {
+    const key = this.runKey(r);
+    const meta = this.runMeta.get(key);
+    const endedAt = this.now();
+    const startedAt = meta?.startedAt ?? r.updatedAt;
+    const orca = (() => {
+      try { return this.client(r.environment); } catch { return undefined; }
+    })();
+    await collectAndRecordStepUsage(
+      this.ledger,
+      {
+        taskId: `planner:${r.id}`,
+        projectId: r.projectId,
+        runId: r.run,
+        dispatchId: r.dispatch,
+        stage: 'planning',
+        role: 'planner',
+        attempt: r.round,
+        provider: r.provider,
+        model: meta?.model ?? r.model ?? null,
+        effort: meta?.effort ?? null,
+        workflowMode: null,
+        outcome,
+        exitCode: outcome === 'succeeded' ? 0 : null,
+        startedAt,
+        endedAt,
+        durationMs: Math.max(0, endedAt - startedAt),
+        dedupeKey: `planning:${r.id}:${r.token}:${r.dispatch ?? 'nodisp'}`,
+        meta: {
+          planRequestId: r.id,
+          round: r.round,
+          mode: r.mode,
+          ...(meta?.fallbackFrom ? { fallbackFrom: meta.fallbackFrom } : {}),
+          ...(extras.meta ?? {}),
+        },
+      },
+      {
+        ...(extras.event ? { event: extras.event } : {}),
+        ...(extras.workerRow ? { workerRow: extras.workerRow } : {}),
+      },
+      {
+        ...(orca ? { orca } : {}),
+        ...(this.options.pricingStore ? { pricingStore: this.options.pricingStore } : {}),
+        ...(this.options.ccSwitchDbPath ? { ccSwitchDbPath: this.options.ccSwitchDbPath } : {}),
+        ...(this.options.onError ? { onError: this.options.onError } : {}),
+      },
+    );
   }
 
   tick(track: (key: string, operation: () => Promise<void>) => void) {
@@ -114,7 +174,7 @@ export class Planner {
     if (claim) await this.start(project, claim.r, claim.choice);
   }
 
-  private async start(project: Project, r: RequestLease, choice: Route) {
+  private async start(project: Project, r: RequestLease, choice: RouteChoice) {
     const { db, docsDir } = this.ledger;
     const origin = this.options.projectOrigins?.get(project.id);
     let starting = false;
@@ -134,6 +194,12 @@ export class Planner {
         AND event_type='request.clarification_answered' ORDER BY seq`).all(r.id).map(row => JSON.parse(String(row.payload_json)));
       const spec = plannerBrief(r, readMemory(docsDir, project.id), history);
       if (!fenced(this.ledger, r, this.now(), () => true)) return;
+      this.runMeta.set(this.runKey(r), {
+        startedAt: this.now(),
+        model: choice.model ?? null,
+        effort: choice.effort ?? null,
+        fallbackFrom: choice.fallbackFrom ?? null,
+      });
       starting = true;
       const worker = await orca.startWorker({
         taskId: 'planner:' + r.id, fencingToken: r.token, agent: choice.provider,
@@ -171,6 +237,9 @@ export class Planner {
         }
       }
       this.fail(r, error, starting);
+      const errMsg = error instanceof Error ? error.message : String(error);
+      const errClass = classifyFailure({ provider: r.provider, message: errMsg }).category;
+      await this.recordPlanningUsage(r, mapFailureToOutcome(errClass, errMsg), { meta: { phase: 'start', error: errMsg.slice(0, 500) } });
       if (r.dispatch) await this.cleanup(r);
     }
   }
@@ -180,8 +249,11 @@ export class Planner {
     const { db } = this.ledger;
     const stall = this.options.workerStallMs ?? 1_200_000;
     let finished = false;
+    let settledReply: OrcaWorkerEvent | undefined;
+    let settledRow: OrcaRecord | undefined;
     try {
       const chain = orca.showWorker ? await observeDispatch(orca, r.dispatch!, r.run) : undefined;
+      settledRow = chain?.worker.row;
       if (chain && chain.ids.length > 1) {
         const dispatch = chain.worker.dispatchId;
         if (!fenced(this.ledger, r, this.now(), () => {
@@ -191,6 +263,7 @@ export class Planner {
         r.dispatch = dispatch;
       }
       const reply = (await orca.peekRunMessages(r.run!)).find(event => event.dispatchId === r.dispatch);
+      settledReply = reply;
       if (!reply) {
         const row = chain?.worker.row ?? {};
         if (waitingForHuman(row)) throw new Unavailable('start-blocked');
@@ -224,9 +297,21 @@ export class Planner {
       }
       const plan = parsePlan(reply.body ?? '');
       settleRequest(this.ledger, r, this.now(), plan);
+      await this.recordPlanningUsage(r, 'succeeded', {
+        event: reply,
+        ...(settledRow ? { workerRow: settledRow } : {}),
+        meta: { action: plan.action },
+      });
     } catch (error) {
       if (!finished && !(error instanceof Unavailable) && this.now() - r.updatedAt < stall) throw error;
       this.fail(r, error, !finished || error instanceof Unavailable);
+      const errMsg = error instanceof Error ? error.message : String(error);
+      const errClass = classifyFailure({ provider: r.provider, message: errMsg }).category;
+      await this.recordPlanningUsage(r, mapFailureToOutcome(errClass, errMsg), {
+        ...(settledReply ? { event: settledReply } : {}),
+        ...(settledRow ? { workerRow: settledRow } : {}),
+        meta: { phase: 'collect', error: errMsg.slice(0, 500) },
+      });
       finished = true;
     } finally {
       if (finished) await this.cleanup(r);
@@ -260,6 +345,7 @@ export class Planner {
   private async cleanup(r: RequestLease) {
     const orca = this.client(r.environment);
     this.samples.delete(r.id);
+    this.runMeta.delete(this.runKey(r));
     if (r.dispatch) {
       await orca.stopWorker(r.dispatch).catch(() => undefined);
       await orca.releaseWorker(r.dispatch).catch(() => undefined);

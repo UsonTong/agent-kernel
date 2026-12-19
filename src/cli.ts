@@ -17,6 +17,11 @@ import { ProcessRegistry } from './control/process-registry.js';
 import type { JsonValue } from './ledger/events.js';
 import { Ledger } from './ledger/ledger.js';
 import { PolicyStore } from './policy/policy.js';
+import { defaultPricingPath, PricingStore } from './telemetry/pricing.js';
+import {
+  exportStepUsageCsv, formatUsageReportTable, getUsageAnalytics, isStepRole, isStepStage, listStepUsage,
+  type StepRole, type StepStage,
+} from './telemetry/step-usage.js';
 import { resolveWindowsNativeConfig, type WindowsNativeRuntimeConfig } from './runtime/windows-native.js';
 import { WindowsRunner, type WindowsConfig } from './orca/windows.js';
 import { ExecFileOrcaCommandRunner } from './orca/runner.js';
@@ -71,6 +76,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   const targets = hostTargets(env);
   const ledger = new ObservableLedger(dbPath, env.KERNEL_PROJECT_DOCS_DIR);
   const policyStore = new PolicyStore(explicitNative ? nativeConfig.policyPath : env.KERNEL_POLICY_PATH);
+  const pricingStore = new PricingStore(explicitNative ? nativeConfig.pricingPath : (env.KERNEL_MODEL_PRICING_PATH ?? defaultPricingPath(env)));
   const processRegistry = new ProcessRegistry();
   const scheduler = new Scheduler(ledger, { maxPerProvider: config.maxPerProvider });
   const orcaOptions = buildLocalOrcaOptions(nativeConfig);
@@ -96,6 +102,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
         reviewerExclude: config.reviewerExclude, allowSameProviderReviewFallback: config.allowSameProviderReviewFallback,
         maxPerProvider: config.maxPerProvider,
         policyStore,
+        pricingStore,
         processRegistry,
         router: { defaultRoutes: config.defaultRoutes, fallbackProviders: config.fallbackProviders }, mailboxWorktree, onError,
       });
@@ -104,7 +111,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   const autopilotProjects = autopilot ? [...config.projectIds] : [];
   const startupSummary = autopilot ? startupProjectIds : [];
   const api = createKernelApiServer({ ledger, scheduler, token, port, host: nativeConfig.host, onError, autopilotProjects,
-    policyStore, processRegistry, runtimeMode: nativeConfig.runtimeMode,
+    policyStore, pricingStore, processRegistry, runtimeMode: nativeConfig.runtimeMode,
     hooks: { taskEnqueued: () => autopilot?.trigger(), decisionAnswered: () => autopilot?.trigger(),
       concurrencyUpdated: () => autopilot?.trigger(), autopilotUpdated: () => autopilot?.trigger(),
       policyUpdated: () => autopilot?.trigger(),
@@ -202,6 +209,83 @@ function weeklyReport(args: string[]): void {
     });
     process.stdout.write(values.json ? JSON.stringify(report, null, 2) + '\n' : report.markdown);
   } finally { db.close(); }
+}
+
+export function runUsageReportCli(args: string[], env: NodeJS.ProcessEnv = process.env): string {
+  const { values } = parseArgs({ args, options: {
+    db: { type: 'string' },
+    pricing: { type: 'string' },
+    days: { type: 'string' },
+    since: { type: 'string' },
+    until: { type: 'string' },
+    project: { type: 'string' },
+    stage: { type: 'string' },
+    role: { type: 'string' },
+    model: { type: 'string' },
+    format: { type: 'string' },
+    recalc: { type: 'string' },
+  } });
+  const format = (values.format ?? 'table').trim().toLowerCase();
+  if (format !== 'table' && format !== 'json' && format !== 'csv') {
+    throw new Error('Invalid --format: expected table, json or csv');
+  }
+  const now = Date.now();
+  let since: number | null = null;
+  let until: number | null = null;
+  if (values.since !== undefined) {
+    since = timestamp(values.since);
+    if (!Number.isFinite(since)) throw new Error('Invalid --since timestamp');
+  } else if (values.days !== undefined) {
+    const days = Number(values.days);
+    if (!Number.isFinite(days) || days <= 0 || days > 3650) throw new Error('Invalid --days: expected positive number');
+    since = Math.trunc(now - days * 86_400_000);
+  } else {
+    since = Math.trunc(now - 7 * 86_400_000);
+  }
+  if (values.until !== undefined) {
+    until = timestamp(values.until);
+    if (!Number.isFinite(until)) throw new Error('Invalid --until timestamp');
+  }
+  if (since !== null && until !== null && since >= until) {
+    throw new Error('--since must be earlier than --until');
+  }
+  let stage: StepStage | null = null;
+  if (values.stage !== undefined) {
+    if (!isStepStage(values.stage)) throw new Error('Invalid --stage');
+    stage = values.stage;
+  }
+  let role: StepRole | null = null;
+  if (values.role !== undefined) {
+    if (!isStepRole(values.role)) throw new Error('Invalid --role');
+    role = values.role;
+  }
+  const recalc = values.recalc === undefined ? true : !['0', 'false'].includes(values.recalc.trim().toLowerCase());
+  const nativeConfig = resolveWindowsNativeConfig(env);
+  const dbPath = resolve(values.db ?? env.KERNEL_DB_PATH ?? nativeConfig.dbPath);
+  const pricingPath = values.pricing?.trim()
+    ? resolve(values.pricing.trim())
+    : (env.KERNEL_MODEL_PRICING_PATH?.trim() ? resolve(env.KERNEL_MODEL_PRICING_PATH.trim()) : defaultPricingPath(env));
+  const pricingStore = new PricingStore(pricingPath);
+  const filter = {
+    since,
+    until,
+    projectId: values.project?.trim() || null,
+    stage,
+    role,
+    model: values.model?.trim() || null,
+  };
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    db.exec('PRAGMA busy_timeout = 5000');
+    if (format === 'csv') {
+      const { rows } = listStepUsage({ db }, filter, { pricingStore, recalc });
+      return exportStepUsageCsv(rows);
+    }
+    const report = getUsageAnalytics({ db }, filter, { pricingStore, recalc });
+    return format === 'json' ? `${JSON.stringify(report, null, 2)}\n` : formatUsageReportTable(report);
+  } finally {
+    db.close();
+  }
 }
 
 async function pilot(command: string, args: string[]): Promise<void> {
@@ -302,6 +386,7 @@ async function main(): Promise<void> {
     case 'serve': await serve(); break;
     case 'smoke': await smoke(args); break;
     case 'weekly-report': weeklyReport(args); break;
+    case 'usage-report': process.stdout.write(runUsageReportCli(args)); break;
     case 'provider-cooldown': providerCooldown(args); break;
     case 'set-project-concurrency': await setProjectConcurrency(args); break;
     case 'sync-baseline': {
@@ -333,7 +418,7 @@ async function main(): Promise<void> {
         await runMcpStdio({ config: await loadKernelClientConfig() });
       } catch { throw new Error('MCP stdio bridge failed. Use AGENT_KERNEL_CLIENT_CONFIG or AGENT_KERNEL_URL and AGENT_KERNEL_TOKEN.'); }
       break;
-    default: throw new Error('Expected serve, smoke, weekly-report, provider-cooldown, set-project-concurrency, sync-baseline, mcp-stdio or a pilot command');
+    default: throw new Error('Expected serve, smoke, weekly-report, usage-report, provider-cooldown, set-project-concurrency, sync-baseline, mcp-stdio or a pilot command');
   }
 }
 

@@ -2,8 +2,10 @@
 // Copyright (c) 2026 enderfga. See THIRD_PARTY_NOTICES.md.
 
 import type { ProcessRegistry } from '../control/process-registry.js';
+import type { Ledger } from '../ledger/ledger.js';
 import type { KernelPolicy } from '../policy/policy.js';
 import type { Verdict } from '../state/state-machine.js';
+import type { PricingStore } from '../telemetry/pricing.js';
 import type { WorkflowMode } from '../v2/workflow-modes.js';
 
 export const VERIFY_PROFILES = ['standard', 'fast'] as const;
@@ -175,6 +177,12 @@ export interface VerifyCommitRequest {
   processRegistry?: ProcessRegistry;
   taskId?: string;
   signal?: AbortSignal;
+  /** Optional ledger & pricing store for side-channel verify step telemetry (zero model calls/tokens). */
+  ledger?: Pick<Ledger, 'db'>;
+  pricingStore?: PricingStore;
+  executionId?: string;
+  attempt?: number;
+  onTelemetryError?: (error: unknown) => void;
   reviewer?: CrossModelReviewer;
   executeClean?: (head: string, commands: readonly VerificationCommand[], addedTests: readonly string[]) => Promise<CommandEvidence[]>;
   tempRoot?: string;

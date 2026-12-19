@@ -9,6 +9,7 @@ import type { ProcessRegistry } from '../control/process-registry.js';
 import { DEFAULT_POLICY, matchRiskPaths } from '../policy/policy.js';
 import { killProcessGroup } from '../reconcile/watchdog.js';
 import type { Verdict } from '../state/state-machine.js';
+import { safeRecordStepUsage, type StepOutcome } from '../telemetry/step-usage.js';
 import { evaluateWorkflowEscalation, resolveWorkflowMode } from '../v2/workflow-modes.js';
 import type {
   AcceptanceContract, CommandEvidence, VerificationCheck, VerificationCheckId, VerificationCommand,
@@ -456,10 +457,77 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
   };
   let current: VerificationCheckId = 'new_commit';
   let directory: string | undefined;
+  const verifyStartedAt = Date.now();
+  let verifyTelemetryRecorded = false;
+  const recordVerifyTelemetry = (outcome: StepOutcome, exitCode: number | null): void => {
+    if (verifyTelemetryRecorded || !request.ledger) return;
+    verifyTelemetryRecorded = true;
+    const endedAt = Date.now();
+    const executedCommands = evidence.commands.filter((command) => !command.skipped).length;
+    const attempt = Math.max(1, Math.trunc(request.attempt ?? 1));
+    const dedupeKey = `verify:${request.taskId ?? 'anon'}:${request.executionId ?? request.headCommit}:${attempt}`;
+    safeRecordStepUsage(
+      request.ledger,
+      {
+        taskId: request.taskId ?? null,
+        projectId: request.projectId ?? null,
+        stage: 'verify',
+        role: 'other',
+        attempt,
+        provider: null,
+        model: null,
+        effort: null,
+        workflowMode: evidence.effectiveWorkflowMode ?? request.workflowMode ?? null,
+        outcome,
+        exitCode,
+        durationMs: Math.max(0, endedAt - verifyStartedAt),
+        modelCalls: 0,
+        toolCalls: 0,
+        commandCalls: executedCommands,
+        inputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        uncachedInputTokens: 0,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        totalTokens: 0,
+        usageSource: 'native_usage',
+        dedupeKey,
+        startedAt: verifyStartedAt,
+        endedAt,
+        meta: {
+          baseCommit: evidence.baseCommit,
+          headCommit: evidence.headCommit,
+          verifyProfile,
+          ...(evidence.fastPath ? { fastPath: evidence.fastPath } : {}),
+          commandCount: evidence.commands.length,
+          skippedCommandCount: evidence.commands.length - executedCommands,
+        },
+      },
+      request.pricingStore,
+      request.onTelemetryError,
+    );
+  };
   const setCheck = (status: VerificationCheck['status'], detail: string, paths?: string[]): void => {
     evidence.checks[checks.indexOf(current)] = { id: current, status, detail, ...(paths ? { paths } : {}) };
   };
   const finish = (verdict: Verdict, detail: string, paths?: string[]): VerificationResult => {
+    if (!verifyTelemetryRecorded && current !== 'cross_model_review') {
+      const failedCmd = evidence.commands.find((command) => !passedCommand(command));
+      const outcome: StepOutcome = request.signal?.aborted
+        ? 'canceled'
+        : failedCmd?.timedOut
+          ? 'timed_out'
+          : verdict === 'verified'
+            ? 'succeeded'
+            : 'failed';
+      const exitCode = outcome === 'succeeded'
+        ? 0
+        : failedCmd
+          ? failedCmd.exitCode
+          : 1;
+      recordVerifyTelemetry(outcome, exitCode);
+    }
     setCheck(verdict === 'verified' ? 'passed' : verdict === 'falsified' ? 'failed' : 'unverified', detail, paths);
     return { verdict, evidence };
   };
@@ -618,6 +686,8 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
       if (pending.length) evidence.pendingExternalTests = pending;
       setCheck('passed', 'All acceptance commands passed in the clean commit export');
     }
+
+    recordVerifyTelemetry('succeeded', 0);
 
     current = 'cross_model_review';
     if (!workflowDecision.requiresCrossModelReview) {
