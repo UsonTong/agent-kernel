@@ -1127,6 +1127,61 @@ test('diagnostic collection recognizes standalone terminal balance errors withou
   assert.equal(read().failureClass, null);
 });
 
+for (const pending of [false, true]) {
+  test(`incrementing receipt clock keeps failure evidence inside the execution (pending=${pending})`, async (t) => {
+    let now = 1_700_000_000_000;
+    const f = fixture(t, { clock: () => ++now });
+    const { orca } = observed(f);
+    const loop = f.make(orca);
+    const taskId = 'timed-balance';
+    f.enqueue(taskId, 'p1', {}, 0);
+    await pass(loop);
+    if (pending) {
+      orca.post('ctx_1', 'question', 'Which option?');
+      await pass(loop);
+    }
+    orca.post('ctx_1', 'worker_done', balanceWarning, { outcome: 'failed' });
+    await pass(loop);
+    const receipt = f.ledger.queryEvents({ taskId }).filter(e => e.eventType === 'autopilot.message_received').at(-1)!;
+    const row = f.ledger.db.prepare("SELECT finished_at, failure_class FROM executions WHERE dispatch_id='ctx_1'").get()!;
+    const health = readExecutionHealth(f.ledger, taskId, now)!;
+    assert.equal(row.failure_class, 'model_failure');
+    assert.equal(receipt.ts, row.finished_at, `received=${receipt.ts}, finished=${row.finished_at}, diagnosis=${health.failureClass}`);
+    assert.equal(health.failureClass, 'insufficient_balance');
+    assert.equal(health.health, 'model_failure');
+    assert.equal(health.current, false);
+
+    // A different fault after settlement or from another token must not replace the original diagnosis.
+    for (const [id, ts, token] of [
+      ['late', receipt.ts + 1, health.fencingToken],
+      ['old', receipt.ts, health.fencingToken - 1],
+    ] as const) {
+      f.ledger.appendEvent({ ts, taskId, fencingToken: token, entityType: 'orca_message', entityId: id,
+        eventType: 'autopilot.message_received',
+        payload: { dispatchId: 'ctx_1', type: 'worker_done', outcome: 'failed', body: 'HTTP 502' } });
+      assert.deepEqual(readExecutionHealth(f.ledger, taskId, now + 10), health);
+    }
+  });
+}
+
+test('legacy activity without scoped evidence stays unknown despite a pre-start balance report', async (t) => {
+  let now = 1_700_000_000_000;
+  const f = fixture(t, { clock: () => ++now });
+  const taskId = 'legacy-evidence';
+  f.enqueue(taskId);
+  await pass(f.make());
+  const row = f.ledger.db.prepare("SELECT started_at FROM executions WHERE dispatch_id='ctx_1'").get()!;
+  const initial = readExecutionHealth(f.ledger, taskId, now)!;
+  assert.equal(initial.health, 'unknown');
+  assert.equal(initial.failureClass, null);
+  f.ledger.appendEvent({ ts: Number(row.started_at) - 1, taskId, fencingToken: initial.fencingToken,
+    entityType: 'orca_message', entityId: 'before', eventType: 'autopilot.message_received',
+    payload: { dispatchId: 'ctx_1', type: 'worker_done', outcome: 'failed', body: balanceWarning } });
+  f.ledger.appendEvent({ ts: now, taskId, fencingToken: initial.fencingToken, entityType: 'execution',
+    entityId: initial.executionId!, eventType: 'execution.progress', payload: { dispatchId: 'ctx_1', fingerprint: 'legacy' } });
+  assert.deepEqual(readExecutionHealth(f.ledger, taskId, now), initial);
+});
+
 test('diagnostic collection classifies failed balance reports without changing the execution failure class', async (t) => {
   const f = fixture(t);
   const { orca } = observed(f);
