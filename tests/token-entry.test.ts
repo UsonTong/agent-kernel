@@ -22,7 +22,7 @@ test('scheduled entry skips only for confirmed stable, including a real child ti
   const run = (fixture?: string) => {
     if (fixture) writeFileSync(join(dir, 'dist/scripts/token-inspect.js'), fixture);
     const result = spawnSync(win ? 'powershell.exe' : process.execPath, win
-      ? ['-NoProfile', '-NonInteractive', '-File', join(dir, 'scripts/token-precheck.ps1')]
+      ? ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', join(dir, 'scripts/token-precheck.ps1')]
       : [join(dir, 'scripts/token-precheck.mjs')], { timeout: 35000, encoding: 'utf8' });
     return result.status;
   };
