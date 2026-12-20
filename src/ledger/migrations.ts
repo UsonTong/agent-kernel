@@ -5,7 +5,13 @@ import { writeTransaction } from './transaction.js';
 const taskStatuses = TASK_STATUSES.map((status) => `'${status}'`).join(', ');
 const leasedStatuses = LEASED_TASK_STATUSES.map((status) => `'${status}'`).join(', ');
 
-const migrations = [
+interface Migration {
+  version: number;
+  sql?: string;
+  up?: (database: DatabaseSync) => void;
+}
+
+const migrations: readonly Migration[] = [
   {
     version: 1,
     sql: `
@@ -250,6 +256,79 @@ const migrations = [
       CREATE INDEX IF NOT EXISTS step_token_usage_started ON step_token_usage(started_at);
     `,
   },
+  {
+    version: 7,
+    up(database: DatabaseSync): void {
+      const columns = database.prepare('PRAGMA table_info(step_token_usage)').all().map((column) => String(column.name));
+      const hasLegacyCostColumn = columns.some((name) =>
+        name === 'cost_usd_snapshot' || name === 'cost_cny_snapshot' || name === 'pricing_version');
+      if (!hasLegacyCostColumn) return;
+
+      // Rebuild step_token_usage without legacy pricing/cost columns while preserving all rows, constraints, and indexes.
+      database.exec(`
+        CREATE TABLE step_token_usage_v7 (
+          id TEXT PRIMARY KEY,
+          task_id TEXT,
+          project_id TEXT,
+          run_id TEXT,
+          dispatch_id TEXT,
+          session_id TEXT,
+          stage TEXT NOT NULL CHECK (stage IN ('planning', 'coding', 'rework', 'review', 'verify', 'failover', 'other')),
+          role TEXT NOT NULL CHECK (role IN ('planner', 'backend', 'frontend', 'reviewer', 'council_chair', 'council_coder', 'council_redteam', 'other')),
+          attempt INTEGER NOT NULL DEFAULT 1 CHECK (attempt >= 0),
+          provider TEXT,
+          model TEXT,
+          effort TEXT,
+          workflow_mode TEXT,
+          outcome TEXT NOT NULL DEFAULT 'unknown' CHECK (outcome IN ('succeeded', 'failed', 'rejected', 'timed_out', 'canceled', 'rate_limited', 'insufficient_balance', 'unknown')),
+          exit_code INTEGER,
+          duration_ms INTEGER CHECK (duration_ms IS NULL OR duration_ms >= 0),
+          model_calls INTEGER CHECK (model_calls IS NULL OR model_calls >= 0),
+          tool_calls INTEGER CHECK (tool_calls IS NULL OR tool_calls >= 0),
+          command_calls INTEGER CHECK (command_calls IS NULL OR command_calls >= 0),
+          input_tokens INTEGER CHECK (input_tokens IS NULL OR input_tokens >= 0),
+          cache_read_tokens INTEGER CHECK (cache_read_tokens IS NULL OR cache_read_tokens >= 0),
+          cache_write_tokens INTEGER CHECK (cache_write_tokens IS NULL OR cache_write_tokens >= 0),
+          uncached_input_tokens INTEGER CHECK (uncached_input_tokens IS NULL OR uncached_input_tokens >= 0),
+          output_tokens INTEGER CHECK (output_tokens IS NULL OR output_tokens >= 0),
+          thinking_tokens INTEGER CHECK (thinking_tokens IS NULL OR thinking_tokens >= 0),
+          total_tokens INTEGER CHECK (total_tokens IS NULL OR total_tokens >= 0),
+          usage_source TEXT NOT NULL DEFAULT 'unavailable' CHECK (usage_source IN ('native_usage', 'cc_switch_session', 'unavailable')),
+          dedupe_key TEXT NOT NULL UNIQUE,
+          started_at INTEGER NOT NULL,
+          ended_at INTEGER,
+          created_at INTEGER NOT NULL,
+          meta_json TEXT CHECK (meta_json IS NULL OR json_valid(meta_json))
+        ) STRICT;
+
+        INSERT INTO step_token_usage_v7 (
+          id, task_id, project_id, run_id, dispatch_id, session_id,
+          stage, role, attempt, provider, model, effort, workflow_mode,
+          outcome, exit_code, duration_ms, model_calls, tool_calls, command_calls,
+          input_tokens, cache_read_tokens, cache_write_tokens, uncached_input_tokens,
+          output_tokens, thinking_tokens, total_tokens, usage_source, dedupe_key,
+          started_at, ended_at, created_at, meta_json
+        )
+        SELECT
+          id, task_id, project_id, run_id, dispatch_id, session_id,
+          stage, role, attempt, provider, model, effort, workflow_mode,
+          outcome, exit_code, duration_ms, model_calls, tool_calls, command_calls,
+          input_tokens, cache_read_tokens, cache_write_tokens, uncached_input_tokens,
+          output_tokens, thinking_tokens, total_tokens, usage_source, dedupe_key,
+          started_at, ended_at, created_at, meta_json
+        FROM step_token_usage;
+
+        DROP TABLE step_token_usage;
+        ALTER TABLE step_token_usage_v7 RENAME TO step_token_usage;
+
+        CREATE INDEX IF NOT EXISTS step_token_usage_task_started ON step_token_usage(task_id, started_at);
+        CREATE INDEX IF NOT EXISTS step_token_usage_project_started ON step_token_usage(project_id, started_at);
+        CREATE INDEX IF NOT EXISTS step_token_usage_stage_role_model ON step_token_usage(stage, role, model);
+        CREATE INDEX IF NOT EXISTS step_token_usage_session ON step_token_usage(session_id);
+        CREATE INDEX IF NOT EXISTS step_token_usage_started ON step_token_usage(started_at);
+      `);
+    },
+  },
 ] as const;
 
 export function migrate(database: DatabaseSync): void {
@@ -264,7 +343,8 @@ export function migrate(database: DatabaseSync): void {
     const recordVersion = database.prepare('INSERT INTO schema_migrations VALUES (?, ?)');
     for (const migration of migrations) {
       if (checkVersion.get(migration.version)) continue;
-      database.exec(migration.sql);
+      if (migration.up) migration.up(database);
+      else if (migration.sql) database.exec(migration.sql);
       recordVersion.run(migration.version, Date.now());
     }
     // Additive extensions to the v2 schema. Detect each independently for upgrades

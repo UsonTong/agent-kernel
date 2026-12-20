@@ -17,7 +17,6 @@ import { ProcessRegistry } from './control/process-registry.js';
 import type { JsonValue } from './ledger/events.js';
 import { Ledger } from './ledger/ledger.js';
 import { PolicyStore } from './policy/policy.js';
-import { defaultPricingPath, PricingStore } from './telemetry/pricing.js';
 import {
   exportStepUsageCsv, formatUsageReportTable, getUsageAnalytics, isStepRole, isStepStage, listStepUsage,
   type StepRole, type StepStage,
@@ -76,7 +75,6 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   const targets = hostTargets(env);
   const ledger = new ObservableLedger(dbPath, env.KERNEL_PROJECT_DOCS_DIR);
   const policyStore = new PolicyStore(explicitNative ? nativeConfig.policyPath : env.KERNEL_POLICY_PATH);
-  const pricingStore = new PricingStore(explicitNative ? nativeConfig.pricingPath : (env.KERNEL_MODEL_PRICING_PATH ?? defaultPricingPath(env)));
   const processRegistry = new ProcessRegistry();
   const scheduler = new Scheduler(ledger, { maxPerProvider: config.maxPerProvider });
   const orcaOptions = buildLocalOrcaOptions(nativeConfig);
@@ -102,7 +100,6 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
         reviewerExclude: config.reviewerExclude, allowSameProviderReviewFallback: config.allowSameProviderReviewFallback,
         maxPerProvider: config.maxPerProvider,
         policyStore,
-        pricingStore,
         processRegistry,
         router: { defaultRoutes: config.defaultRoutes, fallbackProviders: config.fallbackProviders }, mailboxWorktree, onError,
       });
@@ -111,7 +108,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   const autopilotProjects = autopilot ? [...config.projectIds] : [];
   const startupSummary = autopilot ? startupProjectIds : [];
   const api = createKernelApiServer({ ledger, scheduler, token, port, host: nativeConfig.host, onError, autopilotProjects,
-    policyStore, pricingStore, processRegistry, runtimeMode: nativeConfig.runtimeMode,
+    policyStore, processRegistry, runtimeMode: nativeConfig.runtimeMode,
     hooks: { taskEnqueued: () => autopilot?.trigger(), decisionAnswered: () => autopilot?.trigger(),
       concurrencyUpdated: () => autopilot?.trigger(), autopilotUpdated: () => autopilot?.trigger(),
       policyUpdated: () => autopilot?.trigger(),
@@ -214,7 +211,6 @@ function weeklyReport(args: string[]): void {
 export function runUsageReportCli(args: string[], env: NodeJS.ProcessEnv = process.env): string {
   const { values } = parseArgs({ args, options: {
     db: { type: 'string' },
-    pricing: { type: 'string' },
     days: { type: 'string' },
     since: { type: 'string' },
     until: { type: 'string' },
@@ -223,7 +219,6 @@ export function runUsageReportCli(args: string[], env: NodeJS.ProcessEnv = proce
     role: { type: 'string' },
     model: { type: 'string' },
     format: { type: 'string' },
-    recalc: { type: 'string' },
   } });
   const format = (values.format ?? 'table').trim().toLowerCase();
   if (format !== 'table' && format !== 'json' && format !== 'csv') {
@@ -259,13 +254,8 @@ export function runUsageReportCli(args: string[], env: NodeJS.ProcessEnv = proce
     if (!isStepRole(values.role)) throw new Error('Invalid --role');
     role = values.role;
   }
-  const recalc = values.recalc === undefined ? true : !['0', 'false'].includes(values.recalc.trim().toLowerCase());
   const nativeConfig = resolveWindowsNativeConfig(env);
   const dbPath = resolve(values.db ?? env.KERNEL_DB_PATH ?? nativeConfig.dbPath);
-  const pricingPath = values.pricing?.trim()
-    ? resolve(values.pricing.trim())
-    : (env.KERNEL_MODEL_PRICING_PATH?.trim() ? resolve(env.KERNEL_MODEL_PRICING_PATH.trim()) : defaultPricingPath(env));
-  const pricingStore = new PricingStore(pricingPath);
   const filter = {
     since,
     until,
@@ -278,10 +268,10 @@ export function runUsageReportCli(args: string[], env: NodeJS.ProcessEnv = proce
   try {
     db.exec('PRAGMA busy_timeout = 5000');
     if (format === 'csv') {
-      const { rows } = listStepUsage({ db }, filter, { pricingStore, recalc });
+      const { rows } = listStepUsage({ db }, filter);
       return exportStepUsageCsv(rows);
     }
-    const report = getUsageAnalytics({ db }, filter, { pricingStore, recalc });
+    const report = getUsageAnalytics({ db }, filter);
     return format === 'json' ? `${JSON.stringify(report, null, 2)}\n` : formatUsageReportTable(report);
   } finally {
     db.close();

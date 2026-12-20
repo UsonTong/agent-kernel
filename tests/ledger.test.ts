@@ -90,7 +90,7 @@ if (!isMainThread) {
     assert.equal(ledger.db.prepare('PRAGMA foreign_keys').get()?.foreign_keys, 1);
     assert.equal(ledger.db.prepare('PRAGMA synchronous').get()?.synchronous, 1);
     const before = ledger.db.prepare('SELECT * FROM schema_migrations').all();
-    assert.deepEqual(before.map((row) => row.version), [1, 2, 3, 4, 5, 6]);
+    assert.deepEqual(before.map((row) => row.version), [1, 2, 3, 4, 5, 6, 7]);
 
     seedTask(ledger);
     const concurrentConnection = new Ledger(ledger.path);
@@ -230,7 +230,7 @@ if (!isMainThread) {
     }
     const ledger = new Ledger(path);
     try {
-      assert.deepEqual(ledger.db.prepare('SELECT version FROM schema_migrations').all().map((row) => row.version), [1, 2, 3, 4, 5, 6]);
+      assert.deepEqual(ledger.db.prepare('SELECT version FROM schema_migrations').all().map((row) => row.version), [1, 2, 3, 4, 5, 6, 7]);
       assert.equal(ledger.db.prepare('PRAGMA journal_mode').get()?.journal_mode, 'wal');
       assert.deepEqual(ledger.queryEvents().map(({ entityId }) => entityId).sort(), workers.map((_, index) => String(index)));
     } finally {

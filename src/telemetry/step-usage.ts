@@ -7,9 +7,6 @@ import type { Ledger } from '../ledger/ledger.js';
 import type { OrcaWorkerEvent, OrcaWorkerOutput } from '../orca/adapter.js';
 import type { WorkerObserver } from '../orca/observation.js';
 import type { OrcaRecord } from '../orca/runner.js';
-import {
-  calculateStepCost, DEFAULT_PRICING_CONFIG, PricingStore, type ModelPricingConfig,
-} from './pricing.js';
 
 export const STEP_STAGES = ['planning', 'coding', 'rework', 'review', 'verify', 'failover', 'other'] as const;
 export type StepStage = (typeof STEP_STAGES)[number];
@@ -134,9 +131,6 @@ export interface StepUsageRow {
   totalTokens: number | null;
   usageSource: UsageSource;
   dedupeKey: string;
-  costUsdSnapshot: number | null;
-  costCnySnapshot: number | null;
-  pricingVersion: string | null;
   startedAt: number;
   endedAt: number | null;
   createdAt: number;
@@ -144,11 +138,9 @@ export interface StepUsageRow {
 }
 
 export interface StepUsageView extends StepUsageRow {
-  costUsd: number | null;
-  costCny: number | null;
-  effectivePricingVersion: string | null;
-  matchedModel: string | null;
-  costRecalculated: boolean;
+  cacheHitRate: number | null;
+  /** Fraction in [0, 1] of total tokens across the owning task/export set; 0 when total is 0 or usage is unavailable. */
+  tokenShare: number;
 }
 
 export interface RecordStepUsageResult {
@@ -157,9 +149,6 @@ export interface RecordStepUsageResult {
   id: string;
   dedupeKey: string;
   usageSource: UsageSource;
-  costUsdSnapshot: number | null;
-  costCnySnapshot: number | null;
-  pricingVersion: string | null;
 }
 
 export interface UsageAnomaly {
@@ -195,16 +184,12 @@ export interface TaskUsageTotals {
   knownUsageSteps: number;
   unavailableSteps: number;
   cacheHitRate: number | null;
-  costUsd: number;
-  costCny: number;
-  pricedSteps: number;
 }
 
 export interface TaskUsageReport {
   taskId: string;
-  recalculated: boolean;
-  pricingVersion: string;
   steps: StepUsageView[];
+  byStage: StageUsageBreakdown[];
   totals: TaskUsageTotals;
   anomalies: UsageAnomaly[];
 }
@@ -236,11 +221,9 @@ export interface StageUsageBreakdown {
   outputTokens: number;
   thinkingTokens: number;
   totalTokens: number;
-  costUsd: number;
-  costCny: number;
+  cacheHitRate: number | null;
   runShare: number;
   tokenShare: number;
-  costShare: number;
 }
 
 export interface RoleUsageBreakdown {
@@ -252,10 +235,8 @@ export interface RoleUsageBreakdown {
   avgDurationMs: number;
   totalDurationMs: number;
   totalTokens: number;
-  costUsd: number;
-  costCny: number;
+  runShare: number;
   tokenShare: number;
-  costShare: number;
 }
 
 export interface ModelUsageBreakdown {
@@ -271,8 +252,8 @@ export interface ModelUsageBreakdown {
   thinkingTokens: number;
   totalTokens: number;
   cacheHitRate: number | null;
-  costUsd: number;
-  costCny: number;
+  runShare: number;
+  tokenShare: number;
 }
 
 export interface ProjectUsageBreakdown {
@@ -280,9 +261,9 @@ export interface ProjectUsageBreakdown {
   runs: number;
   taskCount: number;
   totalTokens: number;
-  costUsd: number;
-  costCny: number;
   coverageRate: number;
+  runShare: number;
+  tokenShare: number;
 }
 
 export interface TopTaskUsage {
@@ -293,8 +274,7 @@ export interface TopTaskUsage {
   failedRuns: number;
   durationMs: number;
   totalTokens: number;
-  costUsd: number;
-  costCny: number;
+  tokenShare: number;
 }
 
 export interface UsageAnalyticsSummary {
@@ -319,15 +299,11 @@ export interface UsageAnalyticsSummary {
   knownUsageRuns: number;
   unavailableRuns: number;
   cacheHitRate: number | null;
-  costUsd: number;
-  costCny: number;
 }
 
 export interface UsageAnalyticsReport {
   window: { since: number | null; until: number | null };
   filters: { projectId: string | null; stage: StepStage | null; role: StepRole | null; model: string | null };
-  recalculated: boolean;
-  pricingVersion: string;
   summary: UsageAnalyticsSummary;
   byStage: StageUsageBreakdown[];
   byRole: RoleUsageBreakdown[];
@@ -359,12 +335,19 @@ function asIntOrNull(value: unknown): number | null {
   return null;
 }
 
-function round6(value: number): number {
-  return Math.round(value * 1_000_000) / 1_000_000;
-}
-
 function round4(value: number): number {
   return Math.round(value * 10_000) / 10_000;
+}
+
+function computeShare(part: number, total: number): number {
+  if (!Number.isFinite(part) || !Number.isFinite(total) || total <= 0 || part <= 0) return 0;
+  return round4(part / total);
+}
+
+function computeCacheHitRate(cacheReadTokens: number, uncachedInputTokens: number): number | null {
+  const denom = cacheReadTokens + uncachedInputTokens;
+  if (!Number.isFinite(denom) || denom <= 0) return null;
+  return round4(Math.max(0, cacheReadTokens) / denom);
 }
 
 function pickFirstString(records: readonly (Record<string, unknown> | undefined)[], keys: readonly string[]): string | null {
@@ -967,7 +950,6 @@ export function resolveStepUsage(
 export function recordStepUsage(
   ledger: Pick<Ledger, 'db'>,
   input: StepUsageInput,
-  pricingStore?: PricingStore,
 ): RecordStepUsageResult {
   const id = input.id?.trim() || randomUUID();
   const stage: StepStage = isStepStage(input.stage) ? input.stage : 'other';
@@ -993,23 +975,6 @@ export function recordStepUsage(
   const thinkingTokens = usageSource === 'unavailable' ? null : asNonNegInt(input.thinkingTokens);
   const totalTokens = usageSource === 'unavailable' ? null : asNonNegInt(input.totalTokens);
 
-  const pricing = pricingStore ? pricingStore.get() : DEFAULT_PRICING_CONFIG;
-  const cost = calculateStepCost(
-    {
-      usageSource,
-      inputTokens,
-      cacheReadTokens,
-      cacheWriteTokens,
-      uncachedInputTokens,
-      outputTokens,
-      thinkingTokens,
-      totalTokens,
-      ...(input.thinkingIncludedInOutput === undefined ? {} : { thinkingIncludedInOutput: input.thinkingIncludedInOutput }),
-    },
-    input.model,
-    pricing,
-  );
-
   const metaObj: Record<string, unknown> = {
     ...(input.meta ?? {}),
     ...(input.thinkingIncludedInOutput !== undefined ? { thinkingIncludedInOutput: input.thinkingIncludedInOutput } : {}),
@@ -1023,7 +988,6 @@ export function recordStepUsage(
       outcome, exit_code, duration_ms, model_calls, tool_calls, command_calls,
       input_tokens, cache_read_tokens, cache_write_tokens, uncached_input_tokens,
       output_tokens, thinking_tokens, total_tokens, usage_source, dedupe_key,
-      cost_usd_snapshot, cost_cny_snapshot, pricing_version,
       started_at, ended_at, created_at, meta_json
     ) VALUES (
       ?, ?, ?, ?, ?, ?,
@@ -1031,7 +995,6 @@ export function recordStepUsage(
       ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?,
       ?, ?, ?, ?, ?,
-      ?, ?, ?,
       ?, ?, ?, ?
     )
   `).run(
@@ -1063,9 +1026,6 @@ export function recordStepUsage(
     totalTokens,
     usageSource,
     dedupeKey,
-    cost.costUsd,
-    cost.costCny,
-    cost.pricingVersion,
     startedAt,
     endedAt,
     createdAt,
@@ -1079,9 +1039,6 @@ export function recordStepUsage(
     id,
     dedupeKey,
     usageSource,
-    costUsdSnapshot: cost.costUsd,
-    costCnySnapshot: cost.costCny,
-    pricingVersion: cost.pricingVersion,
   };
 }
 
@@ -1089,11 +1046,10 @@ export function recordStepUsage(
 export function safeRecordStepUsage(
   ledger: Pick<Ledger, 'db'>,
   input: StepUsageInput,
-  pricingStore?: PricingStore,
   onError?: (error: unknown) => void,
 ): RecordStepUsageResult | null {
   try {
-    return recordStepUsage(ledger, input, pricingStore);
+    return recordStepUsage(ledger, input);
   } catch (error) {
     onError?.(error);
     return null;
@@ -1102,7 +1058,6 @@ export function safeRecordStepUsage(
 
 export interface CollectAndRecordOptions {
   orca?: WorkerObserver;
-  pricingStore?: PricingStore;
   ccSwitchDbPath?: string;
   onError?: (error: unknown) => void;
   readTranscript?: boolean;
@@ -1167,7 +1122,7 @@ export async function collectAndRecordStepUsage(
         : { thinkingIncludedInOutput: resolved.thinkingIncludedInOutput }),
     };
 
-    return safeRecordStepUsage(ledger, input, options.pricingStore, options.onError);
+    return safeRecordStepUsage(ledger, input, options.onError);
   } catch (error) {
     options.onError?.(error);
     return null;
@@ -1230,9 +1185,6 @@ function rowFromDb(raw: Record<string, unknown>): StepUsageRow {
     totalTokens: raw.total_tokens === null ? null : Number(raw.total_tokens),
     usageSource: isUsageSource(raw.usage_source) ? raw.usage_source : 'unavailable',
     dedupeKey: String(raw.dedupe_key),
-    costUsdSnapshot: raw.cost_usd_snapshot === null ? null : Number(raw.cost_usd_snapshot),
-    costCnySnapshot: raw.cost_cny_snapshot === null ? null : Number(raw.cost_cny_snapshot),
-    pricingVersion: raw.pricing_version === null ? null : String(raw.pricing_version),
     startedAt: Number(raw.started_at),
     endedAt: raw.ended_at === null ? null : Number(raw.ended_at),
     createdAt: Number(raw.created_at),
@@ -1240,43 +1192,24 @@ function rowFromDb(raw: Record<string, unknown>): StepUsageRow {
   };
 }
 
-function enrichStepView(row: StepUsageRow, pricing: ModelPricingConfig, recalc: boolean): StepUsageView {
-  if (!recalc) {
+function enrichStepViews(rows: readonly StepUsageRow[]): { totalTokens: number; views: StepUsageView[] } {
+  let totalTokens = 0;
+  for (const row of rows) {
+    if (row.usageSource !== 'unavailable') totalTokens += row.totalTokens ?? 0;
+  }
+  const views: StepUsageView[] = rows.map((row) => {
+    const known = row.usageSource !== 'unavailable';
+    const stepTotal = known ? (row.totalTokens ?? 0) : 0;
+    const cacheHitRate = known
+      ? computeCacheHitRate(row.cacheReadTokens ?? 0, row.uncachedInputTokens ?? 0)
+      : null;
     return {
       ...row,
-      costUsd: row.costUsdSnapshot,
-      costCny: row.costCnySnapshot,
-      effectivePricingVersion: row.pricingVersion,
-      matchedModel: null,
-      costRecalculated: false,
+      cacheHitRate,
+      tokenShare: computeShare(stepTotal, totalTokens),
     };
-  }
-  const thinkingIncluded = typeof row.meta?.thinkingIncludedInOutput === 'boolean'
-    ? row.meta.thinkingIncludedInOutput
-    : undefined;
-  const computed = calculateStepCost(
-    {
-      usageSource: row.usageSource,
-      inputTokens: row.inputTokens,
-      cacheReadTokens: row.cacheReadTokens,
-      cacheWriteTokens: row.cacheWriteTokens,
-      uncachedInputTokens: row.uncachedInputTokens,
-      outputTokens: row.outputTokens,
-      thinkingTokens: row.thinkingTokens,
-      totalTokens: row.totalTokens,
-      ...(thinkingIncluded === undefined ? {} : { thinkingIncludedInOutput: thinkingIncluded }),
-    },
-    row.model,
-    pricing,
-  );
-  return {
-    ...row,
-    costUsd: computed.priced ? computed.costUsd : row.costUsdSnapshot,
-    costCny: computed.priced ? computed.costCny : row.costCnySnapshot,
-    effectivePricingVersion: computed.priced ? computed.pricingVersion : row.pricingVersion,
-    matchedModel: computed.matchedModel,
-    costRecalculated: computed.priced,
-  };
+  });
+  return { totalTokens, views };
 }
 
 function isFailedOutcome(outcome: StepOutcome): boolean {
@@ -1287,12 +1220,64 @@ function isFailedOutcome(outcome: StepOutcome): boolean {
     || outcome === 'insufficient_balance';
 }
 
+function buildStageBreakdown(
+  rows: readonly StepUsageView[],
+  totalRuns: number,
+  totalTokens: number,
+): StageUsageBreakdown[] {
+  type StageAcc = Omit<StageUsageBreakdown, 'avgDurationMs' | 'cacheHitRate' | 'runShare' | 'tokenShare'>;
+  const stageMap = new Map<StepStage, StageAcc>();
+
+  for (const row of rows) {
+    const isSucceeded = row.outcome === 'succeeded';
+    const isRejected = row.outcome === 'rejected';
+    const isFailed = isFailedOutcome(row.outcome);
+    const known = row.usageSource !== 'unavailable';
+
+    let sAcc = stageMap.get(row.stage);
+    if (!sAcc) {
+      sAcc = {
+        stage: row.stage, runs: 0, succeededRuns: 0, failedRuns: 0, rejectedRuns: 0,
+        totalDurationMs: 0, modelCalls: 0, toolCalls: 0, commandCalls: 0,
+        inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, uncachedInputTokens: 0,
+        outputTokens: 0, thinkingTokens: 0, totalTokens: 0,
+      };
+      stageMap.set(row.stage, sAcc);
+    }
+    sAcc.runs += 1;
+    if (isSucceeded) sAcc.succeededRuns += 1;
+    else if (isRejected) sAcc.rejectedRuns += 1;
+    else if (isFailed) sAcc.failedRuns += 1;
+    sAcc.totalDurationMs += row.durationMs ?? 0;
+    sAcc.modelCalls += row.modelCalls ?? 0;
+    sAcc.toolCalls += row.toolCalls ?? 0;
+    sAcc.commandCalls += row.commandCalls ?? 0;
+    if (known) {
+      sAcc.inputTokens += row.inputTokens ?? 0;
+      sAcc.cacheReadTokens += row.cacheReadTokens ?? 0;
+      sAcc.cacheWriteTokens += row.cacheWriteTokens ?? 0;
+      sAcc.uncachedInputTokens += row.uncachedInputTokens ?? 0;
+      sAcc.outputTokens += row.outputTokens ?? 0;
+      sAcc.thinkingTokens += row.thinkingTokens ?? 0;
+      sAcc.totalTokens += row.totalTokens ?? 0;
+    }
+  }
+
+  return [...stageMap.values()]
+    .map((s) => ({
+      ...s,
+      avgDurationMs: s.runs > 0 ? Math.round(s.totalDurationMs / s.runs) : 0,
+      cacheHitRate: computeCacheHitRate(s.cacheReadTokens, s.uncachedInputTokens),
+      runShare: computeShare(s.runs, totalRuns),
+      tokenShare: computeShare(s.totalTokens, totalTokens),
+    }))
+    .sort((a, b) => b.totalTokens - a.totalTokens || b.runs - a.runs || a.stage.localeCompare(b.stage));
+}
+
 function queryFilteredRows(
   ledger: Pick<Ledger, 'db'>,
   filter: UsageAnalyticsFilter,
-  pricing: ModelPricingConfig,
-  recalc: boolean,
-): StepUsageView[] {
+): { totalTokens: number; rows: StepUsageView[] } {
   const clauses: string[] = [];
   const params: (string | number)[] = [];
   if (filter.since !== undefined && filter.since !== null) {
@@ -1323,34 +1308,25 @@ function queryFilteredRows(
   const rawRows = ledger.db
     .prepare(`SELECT * FROM step_token_usage ${where} ORDER BY started_at ASC, created_at ASC, id ASC`)
     .all(...params) as Record<string, unknown>[];
-  return rawRows.map((row) => enrichStepView(rowFromDb(row), pricing, recalc));
+  const enriched = enrichStepViews(rawRows.map((row) => rowFromDb(row)));
+  return { totalTokens: enriched.totalTokens, rows: enriched.views };
 }
 
 export function listStepUsage(
   ledger: Pick<Ledger, 'db'>,
   filter: UsageAnalyticsFilter = {},
-  options: { pricingStore?: PricingStore; recalc?: boolean } = {},
-): { pricingVersion: string; recalculated: boolean; rows: StepUsageView[] } {
-  const recalc = options.recalc ?? true;
-  const pricing = options.pricingStore ? options.pricingStore.get() : DEFAULT_PRICING_CONFIG;
-  return {
-    pricingVersion: pricing.version,
-    recalculated: recalc,
-    rows: queryFilteredRows(ledger, filter, pricing, recalc),
-  };
+): { totalTokens: number; rows: StepUsageView[] } {
+  return queryFilteredRows(ledger, filter);
 }
 
 export function getTaskUsageReport(
   ledger: Pick<Ledger, 'db'>,
   taskId: string,
-  options: { pricingStore?: PricingStore; recalc?: boolean } = {},
 ): TaskUsageReport {
-  const recalc = options.recalc ?? true;
-  const pricing = options.pricingStore ? options.pricingStore.get() : DEFAULT_PRICING_CONFIG;
   const rawRows = ledger.db
     .prepare('SELECT * FROM step_token_usage WHERE task_id = ? ORDER BY started_at ASC, created_at ASC, id ASC')
     .all(taskId) as Record<string, unknown>[];
-  const steps = rawRows.map((row) => enrichStepView(rowFromDb(row), pricing, recalc));
+  const { totalTokens: enrichedTotal, views: steps } = enrichStepViews(rawRows.map((row) => rowFromDb(row)));
 
   let succeededRuns = 0;
   let failedRuns = 0;
@@ -1368,9 +1344,6 @@ export function getTaskUsageReport(
   let totalTokens = 0;
   let knownUsageSteps = 0;
   let unavailableSteps = 0;
-  let costUsd = 0;
-  let costCny = 0;
-  let pricedSteps = 0;
   let reworkRuns = 0;
   let reworkTokens = 0;
   let failoverRuns = 0;
@@ -1398,14 +1371,9 @@ export function getTaskUsageReport(
       unavailableSteps += 1;
     }
 
-    if (step.costUsd !== null && step.costCny !== null) {
-      pricedSteps += 1;
-      costUsd += step.costUsd;
-      costCny += step.costCny;
-    }
     if (step.stage === 'rework') {
       reworkRuns += 1;
-      reworkTokens += step.totalTokens ?? 0;
+      if (step.usageSource !== 'unavailable') reworkTokens += step.totalTokens ?? 0;
     }
     if (step.stage === 'failover') {
       failoverRuns += 1;
@@ -1413,12 +1381,12 @@ export function getTaskUsageReport(
   }
 
   const runs = steps.length;
-  const coverageRate = runs > 0 ? round4(knownUsageSteps / runs) : 0;
-  const cacheDenom = cacheReadTokens + uncachedInputTokens;
-  const cacheHitRate = cacheDenom > 0 ? round4(cacheReadTokens / cacheDenom) : null;
+  const coverageRate = computeShare(knownUsageSteps, runs);
+  const cacheHitRate = computeCacheHitRate(cacheReadTokens, uncachedInputTokens);
+  const byStage = buildStageBreakdown(steps, runs, enrichedTotal);
 
   const anomalies: UsageAnomaly[] = [];
-  const reworkTokenShare = totalTokens > 0 ? round4(reworkTokens / totalTokens) : 0;
+  const reworkTokenShare = computeShare(reworkTokens, totalTokens);
   if (reworkRuns >= 2 || (reworkRuns >= 1 && reworkTokenShare >= 0.35)) {
     anomalies.push({
       code: 'high_rework_ratio',
@@ -1462,9 +1430,8 @@ export function getTaskUsageReport(
 
   return {
     taskId,
-    recalculated: recalc,
-    pricingVersion: pricing.version,
     steps,
+    byStage,
     totals: {
       runs,
       succeededRuns,
@@ -1485,9 +1452,6 @@ export function getTaskUsageReport(
       knownUsageSteps,
       unavailableSteps,
       cacheHitRate,
-      costUsd: round6(costUsd),
-      costCny: round6(costCny),
-      pricedSteps,
     },
     anomalies,
   };
@@ -1496,12 +1460,10 @@ export function getTaskUsageReport(
 export function getUsageAnalytics(
   ledger: Pick<Ledger, 'db'>,
   filter: UsageAnalyticsFilter = {},
-  options: { pricingStore?: PricingStore; recalc?: boolean; topLimit?: number } = {},
+  options: { topLimit?: number } = {},
 ): UsageAnalyticsReport {
-  const recalc = options.recalc ?? true;
   const topLimit = Math.max(1, Math.min(100, options.topLimit ?? 10));
-  const pricing = options.pricingStore ? options.pricingStore.get() : DEFAULT_PRICING_CONFIG;
-  const rows = queryFilteredRows(ledger, filter, pricing, recalc);
+  const { totalTokens: enrichedTotal, rows } = queryFilteredRows(ledger, filter);
 
   let succeededRuns = 0;
   let failedRuns = 0;
@@ -1519,17 +1481,13 @@ export function getUsageAnalytics(
   let totalTokens = 0;
   let knownUsageRuns = 0;
   let unavailableRuns = 0;
-  let costUsd = 0;
-  let costCny = 0;
   const taskIds = new Set<string>();
 
-  type StageAcc = Omit<StageUsageBreakdown, 'avgDurationMs' | 'runShare' | 'tokenShare' | 'costShare'>;
-  type RoleAcc = Omit<RoleUsageBreakdown, 'avgDurationMs' | 'tokenShare' | 'costShare'>;
-  type ModelAcc = Omit<ModelUsageBreakdown, 'cacheHitRate'>;
-  type ProjectAcc = { projectId: string; runs: number; tasks: Set<string>; totalTokens: number; costUsd: number; costCny: number; knownRuns: number };
-  type TaskAcc = TopTaskUsage;
+  type RoleAcc = Omit<RoleUsageBreakdown, 'avgDurationMs' | 'runShare' | 'tokenShare'>;
+  type ModelAcc = Omit<ModelUsageBreakdown, 'cacheHitRate' | 'runShare' | 'tokenShare'>;
+  type ProjectAcc = { projectId: string; runs: number; tasks: Set<string>; totalTokens: number; knownRuns: number };
+  type TaskAcc = Omit<TopTaskUsage, 'tokenShare'>;
 
-  const stageMap = new Map<StepStage, StageAcc>();
   const roleMap = new Map<StepRole, RoleAcc>();
   const modelMap = new Map<string, ModelAcc>();
   const projectMap = new Map<string, ProjectAcc>();
@@ -1555,8 +1513,6 @@ export function getUsageAnalytics(
     const stepOutput = row.usageSource !== 'unavailable' ? (row.outputTokens ?? 0) : 0;
     const stepThinking = row.usageSource !== 'unavailable' ? (row.thinkingTokens ?? 0) : 0;
     const stepTotal = row.usageSource !== 'unavailable' ? (row.totalTokens ?? 0) : 0;
-    const stepCostUsd = row.costUsd ?? 0;
-    const stepCostCny = row.costCny ?? 0;
 
     durationMs += stepDuration;
     modelCalls += stepModelCalls;
@@ -1574,44 +1530,13 @@ export function getUsageAnalytics(
     } else {
       unavailableRuns += 1;
     }
-    costUsd += stepCostUsd;
-    costCny += stepCostCny;
-
-    // byStage
-    let sAcc = stageMap.get(row.stage);
-    if (!sAcc) {
-      sAcc = {
-        stage: row.stage, runs: 0, succeededRuns: 0, failedRuns: 0, rejectedRuns: 0,
-        totalDurationMs: 0, modelCalls: 0, toolCalls: 0, commandCalls: 0,
-        inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, uncachedInputTokens: 0,
-        outputTokens: 0, thinkingTokens: 0, totalTokens: 0, costUsd: 0, costCny: 0,
-      };
-      stageMap.set(row.stage, sAcc);
-    }
-    sAcc.runs += 1;
-    if (isSucceeded) sAcc.succeededRuns += 1;
-    else if (isRejected) sAcc.rejectedRuns += 1;
-    else if (isFailed) sAcc.failedRuns += 1;
-    sAcc.totalDurationMs += stepDuration;
-    sAcc.modelCalls += stepModelCalls;
-    sAcc.toolCalls += stepToolCalls;
-    sAcc.commandCalls += stepCommandCalls;
-    sAcc.inputTokens += stepInput;
-    sAcc.cacheReadTokens += stepCacheRead;
-    sAcc.cacheWriteTokens += stepCacheWrite;
-    sAcc.uncachedInputTokens += stepUncached;
-    sAcc.outputTokens += stepOutput;
-    sAcc.thinkingTokens += stepThinking;
-    sAcc.totalTokens += stepTotal;
-    sAcc.costUsd += stepCostUsd;
-    sAcc.costCny += stepCostCny;
 
     // byRole
     let rAcc = roleMap.get(row.role);
     if (!rAcc) {
       rAcc = {
         role: row.role, runs: 0, succeededRuns: 0, failedRuns: 0, rejectedRuns: 0,
-        totalDurationMs: 0, totalTokens: 0, costUsd: 0, costCny: 0,
+        totalDurationMs: 0, totalTokens: 0,
       };
       roleMap.set(row.role, rAcc);
     }
@@ -1621,8 +1546,6 @@ export function getUsageAnalytics(
     else if (isFailed) rAcc.failedRuns += 1;
     rAcc.totalDurationMs += stepDuration;
     rAcc.totalTokens += stepTotal;
-    rAcc.costUsd += stepCostUsd;
-    rAcc.costCny += stepCostCny;
 
     // byModel
     const modelName = row.model ?? 'unknown';
@@ -1633,7 +1556,7 @@ export function getUsageAnalytics(
       mAcc = {
         model: modelName, provider: providerName, runs: 0, modelCalls: 0,
         inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, uncachedInputTokens: 0,
-        outputTokens: 0, thinkingTokens: 0, totalTokens: 0, costUsd: 0, costCny: 0,
+        outputTokens: 0, thinkingTokens: 0, totalTokens: 0,
       };
       modelMap.set(mKey, mAcc);
     }
@@ -1646,21 +1569,17 @@ export function getUsageAnalytics(
     mAcc.outputTokens += stepOutput;
     mAcc.thinkingTokens += stepThinking;
     mAcc.totalTokens += stepTotal;
-    mAcc.costUsd += stepCostUsd;
-    mAcc.costCny += stepCostCny;
 
     // byProject
     const projectKey = row.projectId ?? 'unknown';
     let pAcc = projectMap.get(projectKey);
     if (!pAcc) {
-      pAcc = { projectId: projectKey, runs: 0, tasks: new Set(), totalTokens: 0, costUsd: 0, costCny: 0, knownRuns: 0 };
+      pAcc = { projectId: projectKey, runs: 0, tasks: new Set(), totalTokens: 0, knownRuns: 0 };
       projectMap.set(projectKey, pAcc);
     }
     pAcc.runs += 1;
     if (row.taskId) pAcc.tasks.add(row.taskId);
     pAcc.totalTokens += stepTotal;
-    pAcc.costUsd += stepCostUsd;
-    pAcc.costCny += stepCostCny;
     if (row.usageSource !== 'unavailable') pAcc.knownRuns += 1;
 
     // topTasks
@@ -1669,7 +1588,7 @@ export function getUsageAnalytics(
       if (!tAcc) {
         tAcc = {
           taskId: row.taskId, projectId: row.projectId, runs: 0, reworkRuns: 0, failedRuns: 0,
-          durationMs: 0, totalTokens: 0, costUsd: 0, costCny: 0,
+          durationMs: 0, totalTokens: 0,
         };
         taskMap.set(row.taskId, tAcc);
       }
@@ -1678,52 +1597,32 @@ export function getUsageAnalytics(
       if (isFailed || isRejected) tAcc.failedRuns += 1;
       tAcc.durationMs += stepDuration;
       tAcc.totalTokens += stepTotal;
-      tAcc.costUsd += stepCostUsd;
-      tAcc.costCny += stepCostCny;
     }
   }
 
   const totalRuns = rows.length;
-  const totalCostUsd = round6(costUsd);
-  const totalCostCny = round6(costCny);
-  const coverageRate = totalRuns > 0 ? round4(knownUsageRuns / totalRuns) : 0;
-  const globalCacheDenom = cacheReadTokens + uncachedInputTokens;
-  const globalCacheHitRate = globalCacheDenom > 0 ? round4(cacheReadTokens / globalCacheDenom) : null;
+  const coverageRate = computeShare(knownUsageRuns, totalRuns);
+  const globalCacheHitRate = computeCacheHitRate(cacheReadTokens, uncachedInputTokens);
 
-  const byStage: StageUsageBreakdown[] = [...stageMap.values()]
-    .map((s) => ({
-      ...s,
-      avgDurationMs: s.runs > 0 ? Math.round(s.totalDurationMs / s.runs) : 0,
-      costUsd: round6(s.costUsd),
-      costCny: round6(s.costCny),
-      runShare: totalRuns > 0 ? round4(s.runs / totalRuns) : 0,
-      tokenShare: totalTokens > 0 ? round4(s.totalTokens / totalTokens) : 0,
-      costShare: totalCostUsd > 0 ? round4(s.costUsd / totalCostUsd) : 0,
-    }))
-    .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens || b.runs - a.runs || a.stage.localeCompare(b.stage));
+  const byStage = buildStageBreakdown(rows, totalRuns, enrichedTotal);
 
   const byRole: RoleUsageBreakdown[] = [...roleMap.values()]
     .map((r) => ({
       ...r,
       avgDurationMs: r.runs > 0 ? Math.round(r.totalDurationMs / r.runs) : 0,
-      costUsd: round6(r.costUsd),
-      costCny: round6(r.costCny),
-      tokenShare: totalTokens > 0 ? round4(r.totalTokens / totalTokens) : 0,
-      costShare: totalCostUsd > 0 ? round4(r.costUsd / totalCostUsd) : 0,
+      runShare: computeShare(r.runs, totalRuns),
+      tokenShare: computeShare(r.totalTokens, enrichedTotal),
     }))
-    .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens || b.runs - a.runs || a.role.localeCompare(b.role));
+    .sort((a, b) => b.totalTokens - a.totalTokens || b.runs - a.runs || a.role.localeCompare(b.role));
 
   const byModel: ModelUsageBreakdown[] = [...modelMap.values()]
-    .map((m) => {
-      const denom = m.cacheReadTokens + m.uncachedInputTokens;
-      return {
-        ...m,
-        cacheHitRate: denom > 0 ? round4(m.cacheReadTokens / denom) : null,
-        costUsd: round6(m.costUsd),
-        costCny: round6(m.costCny),
-      };
-    })
-    .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens || b.runs - a.runs || a.model.localeCompare(b.model));
+    .map((m) => ({
+      ...m,
+      cacheHitRate: computeCacheHitRate(m.cacheReadTokens, m.uncachedInputTokens),
+      runShare: computeShare(m.runs, totalRuns),
+      tokenShare: computeShare(m.totalTokens, enrichedTotal),
+    }))
+    .sort((a, b) => b.totalTokens - a.totalTokens || b.runs - a.runs || a.model.localeCompare(b.model));
 
   const byProject: ProjectUsageBreakdown[] = [...projectMap.values()]
     .map((p) => ({
@@ -1731,26 +1630,29 @@ export function getUsageAnalytics(
       runs: p.runs,
       taskCount: p.tasks.size,
       totalTokens: p.totalTokens,
-      costUsd: round6(p.costUsd),
-      costCny: round6(p.costCny),
-      coverageRate: p.runs > 0 ? round4(p.knownRuns / p.runs) : 0,
+      coverageRate: computeShare(p.knownRuns, p.runs),
+      runShare: computeShare(p.runs, totalRuns),
+      tokenShare: computeShare(p.totalTokens, enrichedTotal),
     }))
-    .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens || b.runs - a.runs || a.projectId.localeCompare(b.projectId));
+    .sort((a, b) => b.totalTokens - a.totalTokens || b.runs - a.runs || a.projectId.localeCompare(b.projectId));
 
   const topTasks: TopTaskUsage[] = [...taskMap.values()]
-    .map((t) => ({ ...t, costUsd: round6(t.costUsd), costCny: round6(t.costCny) }))
-    .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens || b.runs - a.runs || a.taskId.localeCompare(b.taskId))
+    .map((t) => ({
+      ...t,
+      tokenShare: computeShare(t.totalTokens, enrichedTotal),
+    }))
+    .sort((a, b) => b.totalTokens - a.totalTokens || b.runs - a.runs || a.taskId.localeCompare(b.taskId))
     .slice(0, topLimit);
 
   // Detect optimization anomalies across the window.
   const anomalies: UsageAnomaly[] = [];
   const reworkStage = byStage.find((s) => s.stage === 'rework');
-  if (reworkStage && (reworkStage.tokenShare >= 0.3 || reworkStage.costShare >= 0.3)) {
+  if (reworkStage && reworkStage.tokenShare >= 0.3) {
     anomalies.push({
       code: 'high_rework_ratio',
       severity: reworkStage.tokenShare >= 0.45 ? 'critical' : 'warning',
-      message: `返工消耗占比过高：返工 ${reworkStage.runs} 次，占总 Token ${(reworkStage.tokenShare * 100).toFixed(1)}%、总费用 ${(reworkStage.costShare * 100).toFixed(1)}%`,
-      details: { runs: reworkStage.runs, tokenShare: reworkStage.tokenShare, costShare: reworkStage.costShare },
+      message: `返工消耗占比过高：返工 ${reworkStage.runs} 次，占总 Token ${(reworkStage.tokenShare * 100).toFixed(1)}%`,
+      details: { runs: reworkStage.runs, tokenShare: reworkStage.tokenShare },
     });
   }
   if (globalCacheHitRate !== null && globalCacheHitRate < 0.4 && uncachedInputTokens >= 100_000) {
@@ -1767,7 +1669,7 @@ export function getUsageAnalytics(
       code: 'frequent_failovers',
       severity: 'warning',
       message: `容灾换家频次较高：累计 ${failoverStage.runs} 次`,
-      details: { runs: failoverStage.runs, costUsd: failoverStage.costUsd },
+      details: { runs: failoverStage.runs, tokenShare: failoverStage.tokenShare },
     });
   }
   if (totalRuns > 0 && unavailableRuns > 0 && coverageRate < 0.8) {
@@ -1800,8 +1702,6 @@ export function getUsageAnalytics(
       role: filter.role ?? null,
       model: filter.model ?? null,
     },
-    recalculated: recalc,
-    pricingVersion: pricing.version,
     summary: {
       totalRuns,
       taskCount: taskIds.size,
@@ -1824,8 +1724,6 @@ export function getUsageAnalytics(
       knownUsageRuns,
       unavailableRuns,
       cacheHitRate: globalCacheHitRate,
-      costUsd: totalCostUsd,
-      costCny: totalCostCny,
     },
     byStage,
     byRole,
@@ -1848,11 +1746,10 @@ function csvCell(value: unknown): string {
 const CSV_COLUMNS = [
   'id', 'task_id', 'project_id', 'run_id', 'dispatch_id', 'session_id',
   'stage', 'role', 'attempt', 'provider', 'model', 'effort', 'workflow_mode',
-  'outcome', 'exit_code', 'duration_ms', 'model_calls', 'tool_calls', 'command_calls',
+  'outcome', 'exit_code', 'duration_ms', 'runs', 'model_calls', 'tool_calls', 'command_calls',
   'input_tokens', 'cache_read_tokens', 'cache_write_tokens', 'uncached_input_tokens',
-  'output_tokens', 'thinking_tokens', 'total_tokens', 'usage_source', 'dedupe_key',
-  'cost_usd', 'cost_cny', 'cost_usd_snapshot', 'cost_cny_snapshot',
-  'pricing_version', 'effective_pricing_version',
+  'output_tokens', 'thinking_tokens', 'total_tokens', 'cache_hit_rate', 'token_share',
+  'usage_source', 'dedupe_key',
   'started_at', 'ended_at', 'created_at', 'meta_json',
 ] as const;
 
@@ -1863,11 +1760,10 @@ export function exportStepUsageCsv(rows: readonly StepUsageView[]): string {
     lines.push([
       row.id, row.taskId, row.projectId, row.runId, row.dispatchId, row.sessionId,
       row.stage, row.role, row.attempt, row.provider, row.model, row.effort, row.workflowMode,
-      row.outcome, row.exitCode, row.durationMs, row.modelCalls, row.toolCalls, row.commandCalls,
+      row.outcome, row.exitCode, row.durationMs, 1, row.modelCalls, row.toolCalls, row.commandCalls,
       row.inputTokens, row.cacheReadTokens, row.cacheWriteTokens, row.uncachedInputTokens,
-      row.outputTokens, row.thinkingTokens, row.totalTokens, row.usageSource, row.dedupeKey,
-      row.costUsd, row.costCny, row.costUsdSnapshot, row.costCnySnapshot,
-      row.pricingVersion, row.effectivePricingVersion,
+      row.outputTokens, row.thinkingTokens, row.totalTokens, row.cacheHitRate, row.tokenShare,
+      row.usageSource, row.dedupeKey,
       row.startedAt, row.endedAt, row.createdAt, row.meta ? JSON.stringify(row.meta) : null,
     ].map(csvCell).join(','));
   }
@@ -1876,14 +1772,6 @@ export function exportStepUsageCsv(rows: readonly StepUsageView[]): string {
 
 function fmtInt(n: number): string {
   return Math.round(n).toLocaleString('en-US');
-}
-
-function fmtUsd(n: number): string {
-  return `$${n.toFixed(4)}`;
-}
-
-function fmtCny(n: number): string {
-  return `¥${n.toFixed(4)}`;
 }
 
 function fmtPct(ratio: number | null): string {
@@ -1906,27 +1794,47 @@ function renderAsciiTable(headers: readonly string[], rows: readonly (readonly s
 export function formatUsageReportTable(report: UsageAnalyticsReport): string {
   const s = report.summary;
   const lines: string[] = [
-    `=== Agent Kernel 分步用量账本报告 (pricing: ${report.pricingVersion}) ===`,
+    '=== Agent Kernel 分步用量账本报告 ===',
     `窗口: ${report.window.since ? new Date(report.window.since).toISOString() : '不限'} ~ ${report.window.until ? new Date(report.window.until).toISOString() : '至今'}`
       + (report.filters.projectId ? ` | 项目: ${report.filters.projectId}` : ''),
     `总步数: ${s.totalRuns} (任务 ${s.taskCount}) | 成功 ${s.succeededRuns} / 失败 ${s.failedRuns} / 驳回 ${s.rejectedRuns} | 覆盖率 ${fmtPct(s.coverageRate)}`,
     `总 Token: ${fmtInt(s.totalTokens)} (未缓存输入 ${fmtInt(s.uncachedInputTokens)} / 缓存读 ${fmtInt(s.cacheReadTokens)} / 缓存写 ${fmtInt(s.cacheWriteTokens)} / 输出 ${fmtInt(s.outputTokens)} / 思考 ${fmtInt(s.thinkingTokens)})`,
-    `缓存命中率: ${fmtPct(s.cacheHitRate)} | 总耗时: ${fmtDuration(s.durationMs)} (均 ${fmtDuration(s.avgDurationMs)}) | 总费用: ${fmtUsd(s.costUsd)} / ${fmtCny(s.costCny)}`,
+    `缓存命中率: ${fmtPct(s.cacheHitRate)} | 总耗时: ${fmtDuration(s.durationMs)} (均 ${fmtDuration(s.avgDurationMs)})`,
   ];
 
   if (report.byStage.length > 0) {
     lines.push('', '[按环节汇总 byStage]');
     lines.push(renderAsciiTable(
-      ['Stage', 'Runs', 'Fail/Rej', 'AvgDur', 'Tokens', 'USD', 'CNY', 'Cost%'],
+      ['Stage', 'Runs', 'Fail/Rej', 'AvgDur', 'Uncached', 'CacheR', 'CacheW', 'Out', 'Think', 'Tokens', 'CacheHit', 'Token%'],
       report.byStage.map((item) => [
         item.stage,
         String(item.runs),
         `${item.failedRuns}/${item.rejectedRuns}`,
         fmtDuration(item.avgDurationMs),
+        fmtInt(item.uncachedInputTokens),
+        fmtInt(item.cacheReadTokens),
+        fmtInt(item.cacheWriteTokens),
+        fmtInt(item.outputTokens),
+        fmtInt(item.thinkingTokens),
         fmtInt(item.totalTokens),
-        fmtUsd(item.costUsd),
-        fmtCny(item.costCny),
-        fmtPct(item.costShare),
+        fmtPct(item.cacheHitRate),
+        fmtPct(item.tokenShare),
+      ]),
+    ));
+  }
+
+  if (report.byRole.length > 0) {
+    lines.push('', '[按角色汇总 byRole]');
+    lines.push(renderAsciiTable(
+      ['Role', 'Runs', 'Fail/Rej', 'AvgDur', 'Tokens', 'Run%', 'Token%'],
+      report.byRole.map((item) => [
+        item.role,
+        String(item.runs),
+        `${item.failedRuns}/${item.rejectedRuns}`,
+        fmtDuration(item.avgDurationMs),
+        fmtInt(item.totalTokens),
+        fmtPct(item.runShare),
+        fmtPct(item.tokenShare),
       ]),
     ));
   }
@@ -1934,16 +1842,18 @@ export function formatUsageReportTable(report: UsageAnalyticsReport): string {
   if (report.byModel.length > 0) {
     lines.push('', '[按模型汇总 byModel]');
     lines.push(renderAsciiTable(
-      ['Provider', 'Model', 'Runs', 'Calls', 'Tokens', 'CacheHit', 'USD', 'CNY'],
+      ['Provider', 'Model', 'Runs', 'Calls', 'Uncached', 'CacheR', 'Out', 'Tokens', 'CacheHit', 'Token%'],
       report.byModel.map((item) => [
         item.provider,
         item.model,
         String(item.runs),
         String(item.modelCalls),
+        fmtInt(item.uncachedInputTokens),
+        fmtInt(item.cacheReadTokens),
+        fmtInt(item.outputTokens),
         fmtInt(item.totalTokens),
         fmtPct(item.cacheHitRate),
-        fmtUsd(item.costUsd),
-        fmtCny(item.costCny),
+        fmtPct(item.tokenShare),
       ]),
     ));
   }

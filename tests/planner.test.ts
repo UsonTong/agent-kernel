@@ -81,7 +81,7 @@ test('planner migration is repeatable on v2 databases and preserves data and mig
   const reopened = new Ledger(ledger.path, ledger.docsDir);
   try {
     assert.deepEqual(new KernelApiService(reopened).getRequest(id), api.getRequest(id));
-    assert.deepEqual(reopened.db.prepare('SELECT version FROM schema_migrations').all().map(r => r.version), [1,2,3,4,5,6]);
+    assert.deepEqual(reopened.db.prepare('SELECT version FROM schema_migrations').all().map(r => r.version), [1,2,3,4,5,6,7]);
     assert.deepEqual(reopened.db.prepare('PRAGMA foreign_key_check').all(), []);
   } finally { reopened.close(); }
 });

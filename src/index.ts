@@ -159,13 +159,6 @@ export type { ProviderAvailability, Route, RouteChoice, RouteDecision, RouterOpt
 export { clearProviderCooldown, providerCooldownUntil, recordProviderCooldown } from './routing/budget.js';
 export type { DecisionCardInput } from './state/state-machine.js';
 export {
-  calculateStepCost, createDefaultPricingConfig, DEFAULT_PRICING_CONFIG, defaultPricingPath,
-  ModelPriceEntrySchema, ModelPricingConfigSchema, parsePricingConfig, PricingStore, resolveModelPrice,
-} from './telemetry/pricing.js';
-export type {
-  CostTokenBreakdown, MatchedModelPrice, ModelPriceEntry, ModelPricingConfig, StepCostResult,
-} from './telemetry/pricing.js';
-export {
   collectAndRecordStepUsage, defaultCcSwitchDbPath, exportStepUsageCsv, extractNativeUsage,
   formatUsageReportTable, getTaskUsageReport, getUsageAnalytics, isStepOutcome, isStepRole,
   isStepStage, isUsageSource, listStepUsage, mapFailureToOutcome, queryCcSwitchSessionUsage,

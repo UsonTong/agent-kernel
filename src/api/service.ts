@@ -10,7 +10,6 @@ import { flushMemory, readMemory } from '../planner/memory.js';
 import { requestEvent, requestFields, requestRow, resumeRequest, statuses } from '../planner/requests.js';
 import { migratePlanner } from '../planner/schema.js';
 import { PolicyStore, type KernelPolicy } from '../policy/policy.js';
-import { PricingStore, type ModelPricingConfig } from '../telemetry/pricing.js';
 import {
   exportStepUsageCsv, getTaskUsageReport, getUsageAnalytics, isStepRole, isStepStage, listStepUsage,
   type StepRole, type StepStage, type UsageAnalyticsFilter,
@@ -338,7 +337,6 @@ export interface KernelApiHooks {
   /** Optional provider of live scheduler occupancy and backpressure limits (e.g. from Autopilot's scheduler). */
   getSchedulerLimits?: () => SchedulerLimitsSnapshot;
   policyUpdated?: (policy: KernelPolicy) => void;
-  pricingUpdated?: (pricing: ModelPricingConfig) => void;
   deliverSteer?: (request: SteerDispatchRequest) => Promise<{ delivered: boolean; detail?: string }>;
   cancelDispatch?: (request: CancelDispatchRequest) => Promise<void>;
 }
@@ -347,19 +345,17 @@ export class KernelApiService {
   private readonly state: TaskStateMachine;
   private readonly autopilotProjects: ReadonlySet<string>;
   readonly policyStore: PolicyStore;
-  readonly pricingStore: PricingStore;
   readonly processRegistry: ProcessRegistry;
   private readonly runtimeMode: KernelRuntimeMode;
 
   constructor(private readonly ledger: Ledger, private readonly scheduler = new Scheduler(ledger),
     private readonly notify: () => void = () => {}, private readonly hooks: KernelApiHooks = {},
     autopilotProjects: readonly string[] = [], policyStore = new PolicyStore(), processRegistry = new ProcessRegistry(),
-    runtimeMode: KernelRuntimeMode = detectRuntimeMode(), pricingStore = new PricingStore()) {
+    runtimeMode: KernelRuntimeMode = detectRuntimeMode()) {
     migratePlanner(ledger);
     this.state = new TaskStateMachine(ledger);
     this.autopilotProjects = new Set(autopilotProjects);
     this.policyStore = policyStore;
-    this.pricingStore = pricingStore;
     this.processRegistry = processRegistry;
     this.runtimeMode = runtimeMode;
   }
@@ -978,33 +974,7 @@ export class KernelApiService {
     return next;
   }
 
-  getPricing(): ModelPricingConfig {
-    return this.pricingStore.get();
-  }
-
-  updatePricing(data: Record<string, unknown>): ModelPricingConfig {
-    const reason = data.reason === undefined ? undefined : stringField(data, 'reason', 4000).trim();
-    const rawPricing = data.pricing !== undefined ? object(data.pricing) : Object.fromEntries(
-      Object.entries(data).filter(([key]) => key !== 'reason'),
-    );
-    const { previous, next } = this.pricingStore.update(rawPricing);
-    this.ledger.appendEvent({
-      ts: Date.now(),
-      entityType: 'pricing',
-      entityId: 'global',
-      eventType: 'pricing.updated',
-      payload: {
-        previous: previous as unknown as JsonValue,
-        next: next as unknown as JsonValue,
-        ...(reason ? { reason } : {}),
-      },
-    });
-    this.notify();
-    this.hooks.pricingUpdated?.(next);
-    return next;
-  }
-
-  private parseUsageFilter(query: Record<string, unknown>): { filter: UsageAnalyticsFilter; recalc: boolean } {
+  private parseUsageFilter(query: Record<string, unknown>): UsageAnalyticsFilter {
     const since = parseOptionalTimestamp(query.since, 'since');
     const until = parseOptionalTimestamp(query.until, 'until');
     if (since !== null && until !== null && since >= until) {
@@ -1026,28 +996,21 @@ export class KernelApiService {
     }
     const model = query.model === undefined || query.model === ''
       ? null : stringField(query, 'model', 200).trim();
-    const recalc = query.recalc === undefined || query.recalc === ''
-      ? true : booleanFlag(query.recalc, 'recalc');
-    return {
-      filter: { since, until, projectId, stage, role, model },
-      recalc,
-    };
+    return { since, until, projectId, stage, role, model };
   }
 
-  getTaskUsage(taskId: string, query: Record<string, unknown> = {}) {
+  getTaskUsage(taskId: string) {
     const hasTask = Boolean(this.ledger.db.prepare('SELECT 1 FROM tasks WHERE id = ?').get(taskId));
     const hasUsage = Boolean(this.ledger.db.prepare('SELECT 1 FROM step_token_usage WHERE task_id = ? LIMIT 1').get(taskId));
     if (!hasTask && !hasUsage) throw new ApiError(404, 'Task not found');
-    const recalc = query.recalc === undefined || query.recalc === ''
-      ? true : booleanFlag(query.recalc, 'recalc');
-    return getTaskUsageReport(this.ledger, taskId, { pricingStore: this.pricingStore, recalc });
+    return getTaskUsageReport(this.ledger, taskId);
   }
 
   getUsageAnalytics(query: Record<string, unknown> = {}) {
-    const { filter, recalc } = this.parseUsageFilter(query);
+    const filter = this.parseUsageFilter(query);
     const topLimit = query.topLimit === undefined || query.topLimit === ''
       ? 10 : integer(query.topLimit, 'topLimit', 1, 100);
-    return getUsageAnalytics(this.ledger, filter, { pricingStore: this.pricingStore, recalc, topLimit });
+    return getUsageAnalytics(this.ledger, filter, { topLimit });
   }
 
   exportUsage(query: Record<string, unknown> = {}) {
@@ -1056,11 +1019,8 @@ export class KernelApiService {
     if (rawFormat !== 'csv' && rawFormat !== 'json') {
       throw new ApiError(400, 'Invalid format: expected csv or json');
     }
-    const { filter, recalc } = this.parseUsageFilter(query);
-    const { pricingVersion, recalculated, rows } = listStepUsage(this.ledger, filter, {
-      pricingStore: this.pricingStore,
-      recalc,
-    });
+    const filter = this.parseUsageFilter(query);
+    const { totalTokens, rows } = listStepUsage(this.ledger, filter);
     if (rawFormat === 'csv') {
       return {
         format: 'csv' as const,
@@ -1075,9 +1035,8 @@ export class KernelApiService {
       filename: 'step-token-usage.json',
       body: {
         exportedAt: new Date().toISOString(),
-        pricingVersion,
-        recalculated,
         count: rows.length,
+        totalTokens,
         rows,
       },
     };
