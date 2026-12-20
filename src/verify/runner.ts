@@ -504,7 +504,6 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
           skippedCommandCount: evidence.commands.length - executedCommands,
         },
       },
-      request.pricingStore,
       request.onTelemetryError,
     );
   };

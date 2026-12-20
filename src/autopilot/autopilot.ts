@@ -13,7 +13,6 @@ import type { OrcaWorkerEvent } from '../orca/adapter.js';
 import { OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError, record, string, type OrcaRecord } from '../orca/runner.js';
 import type { OrcaWorkerHandle, WorkerLookupQuery, WorkerStartRequest } from '../orca/start.js';
 import { PolicyStore } from '../policy/policy.js';
-import { PricingStore } from '../telemetry/pricing.js';
 import {
   collectAndRecordStepUsage, mapFailureToOutcome, type StepOutcome, type StepRole, type StepStage,
 } from '../telemetry/step-usage.js';
@@ -103,7 +102,6 @@ export interface AutopilotOptions {
   /** The Orca selector the mailbox terminal lives in, persisted so a restart can reuse the mailbox. */
   mailboxWorktree?: string;
   policyStore?: PolicyStore;
-  pricingStore?: PricingStore;
   ccSwitchDbPath?: string;
   processRegistry?: ProcessRegistry;
   clock?: () => number;
@@ -235,7 +233,6 @@ export class Autopilot {
   private readonly planner: Planner;
   private readonly scheduler: Scheduler;
   private readonly policyStore: PolicyStore;
-  private readonly pricingStore: PricingStore;
   private readonly processRegistry: ProcessRegistry;
   private readonly clock: () => number;
   private readonly leaseDurationMs: number;
@@ -275,11 +272,9 @@ export class Autopilot {
     }
     this.state = new TaskStateMachine(ledger);
     this.policyStore = options.policyStore ?? new PolicyStore();
-    this.pricingStore = options.pricingStore ?? new PricingStore();
     this.processRegistry = options.processRegistry ?? new ProcessRegistry();
     this.budget = options.budgets ? new ProviderBudget(ledger, options.budgets) : undefined;
-    const plannerOptions: AutopilotOptions = { ...options, pricingStore: this.pricingStore };
-    this.planner = new Planner(ledger, plannerOptions, this.clock, env => this.client(env),
+    this.planner = new Planner(ledger, options, this.clock, env => this.client(env),
       provider => this.availability(provider), env => this.rememberMailbox(env));
     this.scheduler = new Scheduler(ledger, {
       ownerId: this.ownerId, leaseDurationMs: this.leaseDurationMs, projectIds: options.projectIds,
@@ -549,7 +544,6 @@ export class Autopilot {
         },
         {
           ...(orca ? { orca } : {}),
-          pricingStore: this.pricingStore,
           ...(this.options.ccSwitchDbPath ? { ccSwitchDbPath: this.options.ccSwitchDbPath } : {}),
           ...(this.options.onError ? { onError: this.options.onError } : {}),
           ...(extras.readTranscript === undefined ? {} : { readTranscript: extras.readTranscript }),
@@ -1652,7 +1646,6 @@ export class Autopilot {
             { ...(settledInfo?.event ? { event: settledInfo.event } : {}) },
             {
               orca,
-              pricingStore: this.pricingStore,
               ...(this.options.ccSwitchDbPath ? { ccSwitchDbPath: this.options.ccSwitchDbPath } : {}),
               ...(this.options.onError ? { onError: this.options.onError } : {}),
             },
@@ -1701,7 +1694,6 @@ export class Autopilot {
             {},
             {
               orca,
-              pricingStore: this.pricingStore,
               ...(this.options.ccSwitchDbPath ? { ccSwitchDbPath: this.options.ccSwitchDbPath } : {}),
               ...(this.options.onError ? { onError: this.options.onError } : {}),
               readTranscript: false,
@@ -1790,7 +1782,7 @@ export class Autopilot {
         ? undefined : this.reviewerChain(task, candidates, context, headCommit, used, execution.executionEnvironment);
       result = await verifyCommit({ repoPath: host ? task.repoPath : worktreePath, baseCommit, headCommit, contract,
         projectId: task.projectId, policy: activePolicy, processRegistry: this.processRegistry, taskId,
-        ledger: this.ledger, pricingStore: this.pricingStore, executionId: execution.executionId,
+        ledger: this.ledger, executionId: execution.executionId,
         attempt: Math.max(1, (summary.attempt ?? 1) + task.reworkCount),
         ...(this.options.onError ? { onTelemetryError: this.options.onError } : {}),
         ...(spec.workflowMode ? { workflowMode: spec.workflowMode } : {}),

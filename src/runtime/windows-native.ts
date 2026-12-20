@@ -10,7 +10,6 @@ export interface WindowsNativeRuntimeConfig {
   dataDir: string;
   dbPath: string;
   policyPath: string;
-  pricingPath: string;
   worktreesDir: string;
   scratchDir: string;
   modelSettingsPath: string | undefined;
@@ -59,9 +58,6 @@ export function resolveWindowsNativeConfig(env: NodeJS.ProcessEnv = process.env)
   const policyPath = env.KERNEL_POLICY_PATH?.trim()
     ? resolve(env.KERNEL_POLICY_PATH.trim())
     : join(dataDir, 'policy.json');
-  const pricingPath = env.KERNEL_MODEL_PRICING_PATH?.trim()
-    ? resolve(env.KERNEL_MODEL_PRICING_PATH.trim())
-    : join(dataDir, 'model-pricing.json');
   const worktreesDir = env.KERNEL_WORKTREES_DIR?.trim()
     ? resolve(env.KERNEL_WORKTREES_DIR.trim())
     : join(dataDir, 'worktrees');
@@ -90,7 +86,6 @@ export function resolveWindowsNativeConfig(env: NodeJS.ProcessEnv = process.env)
     dataDir,
     dbPath,
     policyPath,
-    pricingPath,
     worktreesDir,
     scratchDir,
     modelSettingsPath,

@@ -4,7 +4,6 @@ import type { AddressInfo } from 'node:net';
 import { ProcessRegistry } from '../control/process-registry.js';
 import type { Ledger } from '../ledger/ledger.js';
 import { PolicyStore } from '../policy/policy.js';
-import { PricingStore } from '../telemetry/pricing.js';
 import type { KernelRuntimeMode } from '../runtime/windows-native.js';
 import type { Scheduler } from '../scheduler/scheduler.js';
 import { CompletionEventHub, type CompletionEventHubOptions } from './event-hub.js';
@@ -24,8 +23,6 @@ export interface KernelApiOptions extends CompletionEventHubOptions {
   autopilotProjects?: readonly string[];
   policyPath?: string;
   policyStore?: PolicyStore;
-  pricingPath?: string;
-  pricingStore?: PricingStore;
   processRegistry?: ProcessRegistry;
   runtimeMode?: KernelRuntimeMode;
 }
@@ -113,7 +110,6 @@ export function createKernelApiServer(options: KernelApiOptions) {
   const sockets = new Set<EventSocket>();
   const hub = new CompletionEventHub(options.ledger, options);
   const policyStore = options.policyStore ?? new PolicyStore(options.policyPath);
-  const pricingStore = options.pricingStore ?? new PricingStore(options.pricingPath);
   const processRegistry = options.processRegistry ?? new ProcessRegistry();
   const service = new KernelApiService(
     options.ledger,
@@ -124,7 +120,6 @@ export function createKernelApiServer(options: KernelApiOptions) {
     policyStore,
     processRegistry,
     options.runtimeMode,
-    pricingStore,
   );
   const mcp = createMcpHandler(service);
   const server = createServer({ headersTimeout: 15_000, requestTimeout: 15_000, keepAliveTimeout: 5000, maxHeaderSize: 16_384 }, handle);
@@ -191,7 +186,7 @@ export function createKernelApiServer(options: KernelApiOptions) {
       const taskArtifacts = /^\/api\/tasks\/([^/]+)\/artifacts$/.exec(path);
       if (taskArtifacts) { json(response, 200, service.listTaskArtifacts(idFromPath(taskArtifacts[1]!))); return; }
       const taskUsage = /^\/api\/tasks\/([^/]+)\/usage$/.exec(path);
-      if (taskUsage) { json(response, 200, service.getTaskUsage(idFromPath(taskUsage[1]!), query)); return; }
+      if (taskUsage) { json(response, 200, service.getTaskUsage(idFromPath(taskUsage[1]!))); return; }
       const task = /^\/api\/tasks\/([^/]+)$/.exec(path);
       if (task) { json(response, 200, service.getTask(idFromPath(task[1]!))); return; }
       switch (path) {
@@ -209,7 +204,6 @@ export function createKernelApiServer(options: KernelApiOptions) {
           }
           return;
         }
-        case '/api/pricing': json(response, 200, service.getPricing()); return;
         case '/api/collisions': json(response, 200, await service.listFileCollisions(query)); return;
         case '/api/policy': json(response, 200, service.getPolicy()); return;
         case '/api/requests': json(response, 200, service.listRequests(query)); return;
@@ -222,10 +216,6 @@ export function createKernelApiServer(options: KernelApiOptions) {
     }
     if (method === 'PUT' && path === '/api/policy') {
       json(response, 200, service.updatePolicy(object(await readBody(request))));
-      return;
-    }
-    if (method === 'PUT' && path === '/api/pricing') {
-      json(response, 200, service.updatePricing(object(await readBody(request))));
       return;
     }
     const projectTarget = method === 'PUT' ? /^\/api\/projects\/([^/]+)\/target$/.exec(path) : null;
@@ -314,7 +304,7 @@ export function createKernelApiServer(options: KernelApiOptions) {
   });
 
   return {
-    server, hub, policyStore, pricingStore, processRegistry,
+    server, hub, policyStore, processRegistry,
     listen(): Promise<AddressInfo> {
       return new Promise((resolve, reject) => {
         server.once('error', reject);

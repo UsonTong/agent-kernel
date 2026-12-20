@@ -1,19 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { once } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
-import { connect, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
-import { setTimeout as delay } from 'node:timers/promises';
 import { KernelApiService } from '../src/api/service.js';
 import { runUsageReportCli } from '../src/cli.js';
 import {
-  Autopilot, calculateStepCost, collectAndRecordStepUsage, createKernelApiServer, DEFAULT_PRICING_CONFIG,
-  extractNativeUsage, getTaskUsageReport, getUsageAnalytics, Ledger, ObservableLedger, parsePricingConfig,
-  PricingStore, queryCcSwitchSessionUsage, recordProviderCooldown, recordStepUsage, resolveModelPrice,
+  Autopilot, collectAndRecordStepUsage, createKernelApiServer,
+  extractNativeUsage, getTaskUsageReport, getUsageAnalytics, Ledger, ObservableLedger,
+  queryCcSwitchSessionUsage, recordProviderCooldown, recordStepUsage,
   resolveStepUsage, safeRecordStepUsage, TaskStateMachine, verifyCommit,
   type AutopilotOrca, type OrcaWorkerEvent, type WorkerStartRequest,
 } from '../src/index.js';
@@ -80,68 +77,7 @@ async function httpJson(
   return { status: res.status, headers: res.headers, body: res.text ? JSON.parse(res.text) : null };
 }
 
-async function openWsEventReader(port: number): Promise<{ nextEvent: () => Promise<{ eventType: string; payload: any }>; close: () => void }> {
-  const socket: Socket = connect(port, '127.0.0.1');
-  await once(socket, 'connect');
-  let buffer: Buffer<ArrayBufferLike> = Buffer.alloc(0);
-  socket.on('data', (chunk: Buffer) => { buffer = Buffer.concat([buffer, chunk]); });
-  socket.on('error', () => {});
-
-  const key = Buffer.from('telemetry-ws-key').toString('base64');
-  socket.write([
-    'GET /ws HTTP/1.1',
-    `Host: 127.0.0.1:${port}`,
-    'Upgrade: websocket',
-    'Connection: Upgrade',
-    `Authorization: Bearer ${TOKEN}`,
-    `Sec-WebSocket-Key: ${key}`,
-    'Sec-WebSocket-Version: 13',
-    '',
-    '',
-  ].join('\r\n'));
-
-  const waitFor = async <T>(reader: () => T | undefined): Promise<T> => {
-    const signal = AbortSignal.timeout(6000);
-    for (;;) {
-      const value = reader();
-      if (value !== undefined) return value;
-      if (socket.destroyed) throw new Error('WebSocket closed early');
-      await once(socket, 'data', { signal });
-    }
-  };
-
-  await waitFor(() => {
-    const end = buffer.indexOf('\r\n\r\n');
-    if (end === -1) return undefined;
-    const head = buffer.subarray(0, end).toString('ascii');
-    buffer = buffer.subarray(end + 4);
-    assert.ok(head.includes('101 Switching Protocols'), `Unexpected WS handshake: ${head}`);
-    return head;
-  });
-
-  const nextEvent = async () => waitFor(() => {
-    if (buffer.length < 2) return undefined;
-    let length = buffer[1]! & 0x7f;
-    let offset = 2;
-    if (length === 126) {
-      if (buffer.length < 4) return undefined;
-      length = buffer.readUInt16BE(2);
-      offset = 4;
-    } else if (length === 127) {
-      if (buffer.length < 10) return undefined;
-      length = Number(buffer.readBigUInt64BE(2));
-      offset = 10;
-    }
-    if (buffer.length < offset + length) return undefined;
-    const payload = buffer.subarray(offset, offset + length);
-    buffer = buffer.subarray(offset + length);
-    return JSON.parse(payload.toString('utf8')) as { eventType: string; payload: any };
-  });
-
-  return { nextEvent, close: () => socket.destroy() };
-}
-
-test('SQLite migration v6 creates step_token_usage with all 35 columns, 5 indexes, idempotency, and dedupe_key uniqueness', (t) => {
+test('SQLite migration v7 keeps step_token_usage clean (32 columns, 5 indexes), upgrades v6 smoothly, and enforces dedupe_key uniqueness', (t) => {
   const { dir, defer } = createTempScope(t);
   const dbPath = join(dir, 'ledger.sqlite');
   const ledger = new Ledger(dbPath);
@@ -154,7 +90,6 @@ test('SQLite migration v6 creates step_token_usage with all 35 columns, 5 indexe
     'outcome', 'exit_code', 'duration_ms', 'model_calls', 'tool_calls', 'command_calls',
     'input_tokens', 'cache_read_tokens', 'cache_write_tokens', 'uncached_input_tokens',
     'output_tokens', 'thinking_tokens', 'total_tokens', 'usage_source', 'dedupe_key',
-    'cost_usd_snapshot', 'cost_cny_snapshot', 'pricing_version',
     'started_at', 'ended_at', 'created_at', 'meta_json',
   ];
   assert.deepEqual(columns, expectedColumns);
@@ -202,7 +137,8 @@ test('SQLite migration v6 creates step_token_usage with all 35 columns, 5 indexe
   });
   assert.equal(first.recorded, true);
   assert.equal(first.duplicate, false);
-  assert.ok(first.costUsdSnapshot !== null && first.costUsdSnapshot > 0);
+  assert.equal('costUsdSnapshot' in first, false);
+  assert.equal('costCnySnapshot' in first, false);
 
   const second = recordStepUsage(ledger, {
     taskId: 'task-dedupe',
@@ -237,7 +173,6 @@ test('SQLite migration v6 creates step_token_usage with all 35 columns, 5 indexe
       dedupeKey: '   ', // triggers non-empty dedupeKey validation error
       startedAt: Date.now(),
     },
-    undefined,
     (err) => caught.push(err),
   );
   assert.equal(failed, null);
@@ -250,13 +185,112 @@ test('SQLite migration v6 creates step_token_usage with all 35 columns, 5 indexe
     INSERT INTO projects (id, name, repo_path, default_branch, verify_command, created_at, updated_at)
     VALUES ('p-old', 'Legacy', '/old', 'main', 'test', 1000, 1000);
     DROP TABLE step_token_usage;
-    DELETE FROM schema_migrations WHERE version = 6;
+    DELETE FROM schema_migrations WHERE version IN (6, 7);
   `);
   legacyInit.close();
   const upgraded = new Ledger(v5Path);
   defer(() => upgraded.close());
   assert.equal(upgraded.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='step_token_usage'").get()?.name, 'step_token_usage');
   assert.equal(upgraded.db.prepare("SELECT name FROM projects WHERE id='p-old'").get()?.name, 'Legacy');
+  assert.deepEqual(
+    upgraded.db.prepare('PRAGMA table_info(step_token_usage)').all().map((c) => String(c.name)),
+    expectedColumns,
+  );
+
+  // Smooth upgrade from an existing v6 database (both 0-row and populated with legacy cost columns)
+  for (const [label, seedRow] of [['v6-empty.sqlite', false], ['v6-with-row.sqlite', true]] as const) {
+    const v6Path = join(dir, label);
+    const v6Db = new Ledger(v6Path);
+    v6Db.db.exec(`
+      DROP TABLE step_token_usage;
+      DELETE FROM schema_migrations WHERE version = 7;
+      CREATE TABLE step_token_usage (
+        id TEXT PRIMARY KEY,
+        task_id TEXT,
+        project_id TEXT,
+        run_id TEXT,
+        dispatch_id TEXT,
+        session_id TEXT,
+        stage TEXT NOT NULL CHECK (stage IN ('planning', 'coding', 'rework', 'review', 'verify', 'failover', 'other')),
+        role TEXT NOT NULL CHECK (role IN ('planner', 'backend', 'frontend', 'reviewer', 'council_chair', 'council_coder', 'council_redteam', 'other')),
+        attempt INTEGER NOT NULL DEFAULT 1 CHECK (attempt >= 0),
+        provider TEXT,
+        model TEXT,
+        effort TEXT,
+        workflow_mode TEXT,
+        outcome TEXT NOT NULL DEFAULT 'unknown' CHECK (outcome IN ('succeeded', 'failed', 'rejected', 'timed_out', 'canceled', 'rate_limited', 'insufficient_balance', 'unknown')),
+        exit_code INTEGER,
+        duration_ms INTEGER CHECK (duration_ms IS NULL OR duration_ms >= 0),
+        model_calls INTEGER CHECK (model_calls IS NULL OR model_calls >= 0),
+        tool_calls INTEGER CHECK (tool_calls IS NULL OR tool_calls >= 0),
+        command_calls INTEGER CHECK (command_calls IS NULL OR command_calls >= 0),
+        input_tokens INTEGER CHECK (input_tokens IS NULL OR input_tokens >= 0),
+        cache_read_tokens INTEGER CHECK (cache_read_tokens IS NULL OR cache_read_tokens >= 0),
+        cache_write_tokens INTEGER CHECK (cache_write_tokens IS NULL OR cache_write_tokens >= 0),
+        uncached_input_tokens INTEGER CHECK (uncached_input_tokens IS NULL OR uncached_input_tokens >= 0),
+        output_tokens INTEGER CHECK (output_tokens IS NULL OR output_tokens >= 0),
+        thinking_tokens INTEGER CHECK (thinking_tokens IS NULL OR thinking_tokens >= 0),
+        total_tokens INTEGER CHECK (total_tokens IS NULL OR total_tokens >= 0),
+        usage_source TEXT NOT NULL DEFAULT 'unavailable' CHECK (usage_source IN ('native_usage', 'cc_switch_session', 'unavailable')),
+        dedupe_key TEXT NOT NULL UNIQUE,
+        cost_usd_snapshot REAL,
+        cost_cny_snapshot REAL,
+        pricing_version TEXT,
+        started_at INTEGER NOT NULL,
+        ended_at INTEGER,
+        created_at INTEGER NOT NULL,
+        meta_json TEXT CHECK (meta_json IS NULL OR json_valid(meta_json))
+      ) STRICT;
+      CREATE INDEX step_token_usage_task_started ON step_token_usage(task_id, started_at);
+      CREATE INDEX step_token_usage_project_started ON step_token_usage(project_id, started_at);
+      CREATE INDEX step_token_usage_stage_role_model ON step_token_usage(stage, role, model);
+      CREATE INDEX step_token_usage_session ON step_token_usage(session_id);
+      CREATE INDEX step_token_usage_started ON step_token_usage(started_at);
+    `);
+    if (seedRow) {
+      v6Db.db.exec(`
+        INSERT INTO step_token_usage (
+          id, task_id, project_id, stage, role, outcome, input_tokens, output_tokens, total_tokens,
+          usage_source, dedupe_key, cost_usd_snapshot, cost_cny_snapshot, pricing_version, started_at, created_at
+        ) VALUES (
+          'legacy-1', 't-legacy', 'p-legacy', 'coding', 'backend', 'succeeded', 1000, 200, 1200,
+          'native_usage', 'legacy-dedupe-1', 1.23, 8.91, 'old-v1', ${Date.now() - 1000}, ${Date.now() - 1000}
+        );
+      `);
+    }
+    v6Db.close();
+
+    // Read-only CLI works even before v7 migration runs
+    const preMigrationJson = JSON.parse(runUsageReportCli(['--db', v6Path, '--days', '7', '--format', 'json']));
+    assert.equal(preMigrationJson.summary.totalRuns, seedRow ? 1 : 0);
+    assert.equal('costUsd' in preMigrationJson.summary, false);
+    assert.equal('pricingVersion' in preMigrationJson, false);
+
+    // Opening via Ledger applies v7 migration cleanly, dropping legacy cost columns and preserving rows/indexes
+    const migratedV6 = new Ledger(v6Path);
+    defer(() => migratedV6.close());
+    assert.deepEqual(
+      migratedV6.db.prepare('PRAGMA table_info(step_token_usage)').all().map((c) => String(c.name)),
+      expectedColumns,
+    );
+    const v6Indexes = migratedV6.db.prepare(`
+      SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'step_token_usage' AND name NOT LIKE 'sqlite_%' ORDER BY name
+    `).all().map((row) => String(row.name));
+    assert.deepEqual(v6Indexes, [
+      'step_token_usage_project_started',
+      'step_token_usage_session',
+      'step_token_usage_stage_role_model',
+      'step_token_usage_started',
+      'step_token_usage_task_started',
+    ]);
+    if (seedRow) {
+      const report = getTaskUsageReport(migratedV6, 't-legacy');
+      assert.equal(report.totals.totalTokens, 1200);
+      assert.equal(report.steps[0]!.tokenShare, 1);
+      assert.equal(report.byStage[0]!.stage, 'coding');
+      assert.equal(report.byStage[0]!.tokenShare, 1);
+    }
+  }
 });
 
 test('usage extraction obeys strict 3-tier priority: native_usage -> cc_switch_session -> unavailable (never fakes estimates)', (t) => {
@@ -451,7 +485,7 @@ test('usage extraction obeys strict 3-tier priority: native_usage -> cc_switch_s
   assert.equal(unavailable.thinkingTokens, null);
   assert.equal(unavailable.totalTokens, null);
 
-  // Persisting unavailable row enforces null tokens & null cost snapshot
+  // Persisting unavailable row enforces null tokens
   const ledger = new Ledger(join(dir, 'unavailable.sqlite'));
   defer(() => ledger.close());
   const rec = recordStepUsage(ledger, {
@@ -466,118 +500,32 @@ test('usage extraction obeys strict 3-tier priority: native_usage -> cc_switch_s
     dedupeKey: 'unavail-1',
     startedAt: Date.now(),
   });
-  assert.equal(rec.costUsdSnapshot, null);
-  assert.equal(rec.costCnySnapshot, null);
-  const stored = ledger.db.prepare('SELECT input_tokens, total_tokens, cost_usd_snapshot FROM step_token_usage WHERE dedupe_key = ?').get('unavail-1');
+  assert.equal(rec.recorded, true);
+  const stored = ledger.db.prepare('SELECT input_tokens, total_tokens FROM step_token_usage WHERE dedupe_key = ?').get('unavail-1');
   assert.equal(stored?.input_tokens, null);
   assert.equal(stored?.total_tokens, null);
-  assert.equal(stored?.cost_usd_snapshot, null);
 });
 
-test('PricingStore hot-reloads by mtime+size, matches model aliases/prefixes, and recalculates historical step costs', async (t) => {
-  const { dir, defer } = createTempScope(t);
-  const pricingPath = join(dir, 'model-pricing.json');
-  const store = new PricingStore(pricingPath);
-
-  assert.equal(store.get().usdToCny, 7.25);
-  assert.equal(store.get().multiplier, 1.0);
-  assert.ok(resolveModelPrice('claude-sonnet-4-5-20250929', store.get()));
-  assert.ok(resolveModelPrice('anthropic/claude-opus-4.6', store.get()));
-  assert.ok(resolveModelPrice('gpt-5.3-codex', store.get()));
-
-  // OpenAI thinkingIncludedInOutput avoids double-counting reasoning tokens
-  const openaiCost = calculateStepCost(
-    {
-      usageSource: 'native_usage',
-      inputTokens: 1_000_000,
-      cacheReadTokens: 0,
-      cacheWriteTokens: 0,
-      uncachedInputTokens: 1_000_000,
-      outputTokens: 1_000_000,
-      thinkingTokens: 400_000,
-      totalTokens: 2_000_000,
-      thinkingIncludedInOutput: true,
-    },
-    'gpt-5.3-codex',
-    DEFAULT_PRICING_CONFIG,
-  );
-  // 1M input ($1.75) + 1M output ($14) = $15.75 (NOT $15.75 + 0.4M*$14)
-  assert.equal(openaiCost.costUsd, 15.75);
-
-  const ledger = new Ledger(join(dir, 'pricing.sqlite'));
-  defer(() => ledger.close());
-
-  // Record a historical step with default pricing (claude-sonnet-4-5: $3/M in, $15/M out, usdToCny=7.25)
-  recordStepUsage(ledger, {
-    taskId: 'task-recalc',
-    projectId: 'proj-p',
-    stage: 'coding',
-    role: 'backend',
-    model: 'claude-sonnet-4-5',
-    outcome: 'succeeded',
-    inputTokens: 1_000_000,
-    uncachedInputTokens: 1_000_000,
-    cacheReadTokens: 0,
-    cacheWriteTokens: 0,
-    outputTokens: 1_000_000,
-    thinkingTokens: 0,
-    totalTokens: 2_000_000,
-    usageSource: 'native_usage',
-    dedupeKey: 'recalc-1',
-    startedAt: 1_700_000_000_000,
-  }, store);
-
-  // Snapshot should be $18.00 / ¥130.50
-  const before = getTaskUsageReport(ledger, 'task-recalc', { pricingStore: store, recalc: true });
-  assert.equal(before.totals.costUsd, 18);
-  assert.equal(before.totals.costCny, 130.5);
-
-  // Persist initial file, then mutate externally on disk to verify mtime+size hot reload
-  store.update({ version: 'v2-disk', usdToCny: 8.0, multiplier: 1.0 });
-  assert.equal(existsSync(pricingPath), true);
-  await delay(30);
-  const disk = parsePricingConfig(JSON.parse(readFileSync(pricingPath, 'utf8')));
-  writeFileSync(pricingPath, `${JSON.stringify({ ...disk, version: 'v3-hot', usdToCny: 7.5, multiplier: 2.0 }, null, 2)}\n`, 'utf8');
-
-  assert.equal(store.get().version, 'v3-hot');
-  assert.equal(store.get().multiplier, 2.0);
-
-  // Recalc=true reflects v3-hot ($18 * 2 = $36, ¥36 * 7.5 = ¥270), while snapshot stays $18 / ¥130.5
-  const afterRecalc = getTaskUsageReport(ledger, 'task-recalc', { pricingStore: store, recalc: true });
-  assert.equal(afterRecalc.pricingVersion, 'v3-hot');
-  assert.equal(afterRecalc.totals.costUsd, 36);
-  assert.equal(afterRecalc.totals.costCny, 270);
-  assert.equal(afterRecalc.steps[0]!.costUsdSnapshot, 18);
-  assert.equal(afterRecalc.steps[0]!.costCnySnapshot, 130.5);
-
-  // Recalc=false returns historical snapshot
-  const snapshotOnly = getTaskUsageReport(ledger, 'task-recalc', { pricingStore: store, recalc: false });
-  assert.equal(snapshotOnly.totals.costUsd, 18);
-  assert.equal(snapshotOnly.totals.costCny, 130.5);
-});
-
-test('REST API endpoints enforce Bearer auth, return waterfall/analytics/CSV-BOM export, and hot-update pricing with WebSocket broadcast', async (t) => {
+test('REST API endpoints enforce Bearer auth, expose tokenShare across all breakdowns, export BOM CSV/JSON without pricing, and remove /api/pricing', async (t) => {
   const { dir, defer } = createTempScope(t);
   const ledger = new ObservableLedger(join(dir, 'api.sqlite'));
   defer(() => ledger.close());
-  const pricingPath = join(dir, 'model-pricing.json');
-  const pricingUpdates: string[] = [];
   const api = createKernelApiServer({
     ledger,
     token: TOKEN,
-    pricingPath,
     pollIntervalMs: 10,
-    hooks: { pricingUpdated: (p) => { pricingUpdates.push(p.version); } },
   });
   const { port } = await api.listen();
   defer(() => api.close());
 
-  // 1. Bearer auth enforced across all new endpoints
-  for (const path of ['/api/tasks/t1/usage', '/api/analytics/usage', '/api/analytics/usage/export?format=csv', '/api/pricing']) {
+  // 1. Bearer auth enforced across usage endpoints; /api/pricing is removed (404)
+  for (const path of ['/api/tasks/t1/usage', '/api/analytics/usage', '/api/analytics/usage/export?format=csv']) {
     const unauth = await httpRaw(port, path);
     assert.equal(unauth.status, 401, `Expected 401 on ${path}`);
   }
   assert.equal((await httpJson(port, '/api/tasks/does-not-exist/usage', { headers: AUTH })).status, 404);
+  assert.equal((await httpJson(port, '/api/pricing', { headers: AUTH })).status, 404);
+  assert.equal((await httpJson(port, '/api/pricing', { method: 'PUT', headers: AUTH, body: { version: 'x' } })).status, 404);
 
   // Seed project + task + multi-stage steps
   const proj = await httpJson(port, '/api/projects', {
@@ -600,14 +548,14 @@ test('REST API endpoints enforce Bearer auth, return waterfall/analytics/CSV-BOM
     outputTokens: 4_000, thinkingTokens: 0, totalTokens: 84_000,
     usageSource: 'native_usage', dedupeKey: 't1-coding-1', startedAt: baseTs, endedAt: baseTs + 10_000,
     meta: { note: '中文备注,含逗号' },
-  }, api.pricingStore);
+  });
   recordStepUsage(ledger, {
     taskId: 'task-1', projectId: 'proj-alpha', stage: 'verify', role: 'other', attempt: 1,
     outcome: 'succeeded', exitCode: 0, durationMs: 2_500, modelCalls: 0, toolCalls: 0, commandCalls: 2,
     inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, uncachedInputTokens: 0,
     outputTokens: 0, thinkingTokens: 0, totalTokens: 0,
     usageSource: 'native_usage', dedupeKey: 't1-verify-1', startedAt: baseTs + 11_000, endedAt: baseTs + 13_500,
-  }, api.pricingStore);
+  });
   recordStepUsage(ledger, {
     taskId: 'task-1', projectId: 'proj-alpha', stage: 'review', role: 'reviewer', attempt: 1,
     provider: 'codex', model: 'gpt-5.3-codex', outcome: 'rejected', exitCode: 0,
@@ -615,7 +563,7 @@ test('REST API endpoints enforce Bearer auth, return waterfall/analytics/CSV-BOM
     inputTokens: 20_000, cacheReadTokens: 16_000, cacheWriteTokens: 0, uncachedInputTokens: 4_000,
     outputTokens: 1_000, thinkingTokens: 200, totalTokens: 21_000, thinkingIncludedInOutput: true,
     usageSource: 'native_usage', dedupeKey: 't1-review-1', startedAt: baseTs + 14_000, endedAt: baseTs + 19_000,
-  }, api.pricingStore);
+  });
   recordStepUsage(ledger, {
     taskId: 'task-1', projectId: 'proj-alpha', stage: 'rework', role: 'backend', attempt: 1,
     provider: 'claude', model: 'claude-sonnet-4-5', outcome: 'succeeded', exitCode: 0,
@@ -623,17 +571,54 @@ test('REST API endpoints enforce Bearer auth, return waterfall/analytics/CSV-BOM
     inputTokens: 90_000, cacheReadTokens: 10_000, cacheWriteTokens: 5_000, uncachedInputTokens: 75_000,
     outputTokens: 5_000, thinkingTokens: 0, totalTokens: 95_000,
     usageSource: 'native_usage', dedupeKey: 't1-rework-1', startedAt: baseTs + 20_000, endedAt: baseTs + 32_000,
-  }, api.pricingStore);
+  });
   recordStepUsage(ledger, {
     taskId: 'task-1', projectId: 'proj-alpha', stage: 'failover', role: 'backend', attempt: 2,
     provider: 'antigravity', model: 'gemini-4-neon', outcome: 'rate_limited', exitCode: null,
     durationMs: 3_000, usageSource: 'unavailable', dedupeKey: 't1-failover-1', startedAt: baseTs + 33_000, endedAt: baseTs + 36_000,
-  }, api.pricingStore);
+  });
 
-  // 2. GET /api/tasks/:id/usage waterfall + anomalies
+  // Zero-token task edge case: tokenShare must safely return 0 (never NaN/Infinity)
+  recordStepUsage(ledger, {
+    taskId: 'task-zero', projectId: 'proj-zero', stage: 'verify', role: 'other', attempt: 1,
+    outcome: 'succeeded', exitCode: 0, durationMs: 500, modelCalls: 0, toolCalls: 0, commandCalls: 1,
+    inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, uncachedInputTokens: 0,
+    outputTokens: 0, thinkingTokens: 0, totalTokens: 0,
+    usageSource: 'native_usage', dedupeKey: 'tzero-verify-1', startedAt: baseTs + 200_000, endedAt: baseTs + 200_500,
+  });
+
+  const zeroTaskUsage = await httpJson(port, '/api/tasks/task-zero/usage', { headers: AUTH });
+  assert.equal(zeroTaskUsage.status, 200);
+  assert.equal(zeroTaskUsage.body.steps[0].tokenShare, 0);
+  assert.equal(zeroTaskUsage.body.byStage[0].tokenShare, 0);
+  assert.equal(zeroTaskUsage.body.totals.totalTokens, 0);
+
+  const zeroAnalytics = await httpJson(port, '/api/analytics/usage?projectId=proj-zero', { headers: AUTH });
+  assert.equal(zeroAnalytics.status, 200);
+  assert.equal(zeroAnalytics.body.byStage[0].tokenShare, 0);
+  assert.equal(zeroAnalytics.body.byRole[0].tokenShare, 0);
+  assert.equal(zeroAnalytics.body.byModel[0].tokenShare, 0);
+  assert.equal(zeroAnalytics.body.byProject[0].tokenShare, 0);
+  assert.equal(zeroAnalytics.body.topTasks[0].tokenShare, 0);
+
+  // 2. GET /api/tasks/:id/usage waterfall + byStage + tokenShare + anomalies (no pricing fields)
   const taskUsage = await httpJson(port, '/api/tasks/task-1/usage', { headers: AUTH });
   assert.equal(taskUsage.status, 200);
+  assert.equal('pricingVersion' in taskUsage.body, false);
+  assert.equal('recalculated' in taskUsage.body, false);
+  assert.equal('costUsd' in taskUsage.body.totals, false);
+  assert.equal('costCny' in taskUsage.body.totals, false);
   assert.deepEqual(taskUsage.body.steps.map((s: any) => s.stage), ['coding', 'verify', 'review', 'rework', 'failover']);
+  assert.deepEqual(taskUsage.body.steps.map((s: any) => s.tokenShare), [0.42, 0, 0.105, 0.475, 0]);
+  assert.equal(taskUsage.body.steps[2].cacheHitRate, 0.8);
+  assert.equal(taskUsage.body.steps[4].cacheHitRate, null);
+  assert.equal(taskUsage.body.byStage.length, 5);
+  assert.equal(taskUsage.body.byStage[0].stage, 'rework');
+  assert.equal(taskUsage.body.byStage[0].runs, 1);
+  assert.equal(taskUsage.body.byStage[0].totalTokens, 95_000);
+  assert.equal(taskUsage.body.byStage[0].tokenShare, 0.475);
+  assert.equal(taskUsage.body.byStage[1].stage, 'coding');
+  assert.equal(taskUsage.body.byStage[1].tokenShare, 0.42);
   assert.equal(taskUsage.body.totals.runs, 5);
   assert.equal(taskUsage.body.totals.rejectedRuns, 1);
   assert.equal(taskUsage.body.totals.failedRuns, 1);
@@ -646,84 +631,76 @@ test('REST API endpoints enforce Bearer auth, return waterfall/analytics/CSV-BOM
   assert.ok(anomalyCodes.has('high_uncached_input'));
   assert.ok(anomalyCodes.has('missing_usage_coverage'));
 
-  // 3. GET /api/analytics/usage
+  // 3. GET /api/analytics/usage (tokenShare across all 5 breakdowns, zero pricing fields)
   const analytics = await httpJson(
     port,
-    `/api/analytics/usage?since=${baseTs - 1000}&until=${baseTs + 100_000}&projectId=proj-alpha&recalc=1`,
+    `/api/analytics/usage?since=${baseTs - 1000}&until=${baseTs + 100_000}&projectId=proj-alpha`,
     { headers: AUTH },
   );
   assert.equal(analytics.status, 200);
+  assert.equal('pricingVersion' in analytics.body, false);
+  assert.equal('costUsd' in analytics.body.summary, false);
+  assert.equal('costCny' in analytics.body.summary, false);
   assert.equal(analytics.body.summary.totalRuns, 5);
   assert.equal(analytics.body.summary.taskCount, 1);
   assert.equal(analytics.body.summary.coverageRate, 0.8);
   assert.equal(analytics.body.byStage.length, 5);
+  assert.equal(analytics.body.byStage[0].stage, 'rework');
+  assert.equal(analytics.body.byStage[0].tokenShare, 0.475);
+  assert.equal('costUsd' in analytics.body.byStage[0], false);
+  assert.equal('costShare' in analytics.body.byStage[0], false);
+  assert.equal(analytics.body.byRole[0].role, 'backend');
+  assert.equal(analytics.body.byRole[0].tokenShare, 0.895); // (84000 + 95000) / 200000
   assert.equal(analytics.body.byProject[0].projectId, 'proj-alpha');
+  assert.equal(analytics.body.byProject[0].tokenShare, 1);
   assert.equal(analytics.body.topTasks[0].taskId, 'task-1');
+  assert.equal(analytics.body.topTasks[0].tokenShare, 1);
   const codexModel = analytics.body.byModel.find((m: any) => m.model === 'gpt-5.3-codex');
   assert.ok(codexModel);
   assert.equal(codexModel.cacheHitRate, 0.8); // 16000 / (16000 + 4000)
+  assert.equal(codexModel.tokenShare, 0.105);
+  const claudeModel = analytics.body.byModel.find((m: any) => m.model === 'claude-sonnet-4-5');
+  assert.ok(claudeModel);
+  assert.equal(claudeModel.tokenShare, 0.895);
 
   // Filter by stage & invalid stage returns 400
   const reviewOnly = await httpJson(port, '/api/analytics/usage?stage=review', { headers: AUTH });
   assert.equal(reviewOnly.status, 200);
   assert.equal(reviewOnly.body.summary.totalRuns, 1);
+  assert.equal(reviewOnly.body.byStage[0].tokenShare, 1);
   assert.equal((await httpJson(port, '/api/analytics/usage?stage=bogus', { headers: AUTH })).status, 400);
 
-  // 4. Export CSV with UTF-8 BOM + JSON export
+  // 4. Export CSV with UTF-8 BOM + JSON export (no pricing columns, includes runs/tokens/cacheHitRate/tokenShare)
   const csvRes = await httpRaw(port, '/api/analytics/usage/export?format=csv&projectId=proj-alpha', { headers: AUTH });
   assert.equal(csvRes.status, 200);
   assert.ok(String(csvRes.headers['content-type']).startsWith('text/csv'));
   assert.equal(csvRes.buffer[0], 0xef);
   assert.equal(csvRes.buffer[1], 0xbb);
   assert.equal(csvRes.buffer[2], 0xbf);
+  const csvHeader = csvRes.text.replace(/^\uFEFF/, '').split(/\r?\n/)[0]!;
+  assert.ok(csvHeader.includes('runs'));
+  assert.ok(csvHeader.includes('cache_hit_rate'));
+  assert.ok(csvHeader.includes('token_share'));
+  assert.ok(!csvHeader.includes('cost_'));
+  assert.ok(!csvHeader.includes('pricing_'));
   assert.ok(csvRes.text.includes('"{\"\"note\"\":\"\"中文备注,含逗号\"\"}"') || csvRes.text.includes('中文备注,含逗号'));
 
   const jsonExport = await httpJson(port, '/api/analytics/usage/export?format=json&projectId=proj-alpha', { headers: AUTH });
   assert.equal(jsonExport.status, 200);
   assert.equal(jsonExport.body.count, 5);
+  assert.equal(jsonExport.body.totalTokens, 200_000);
+  assert.equal('pricingVersion' in jsonExport.body, false);
+  assert.equal(jsonExport.body.rows[0].tokenShare, 0.42);
+  assert.equal('costUsd' in jsonExport.body.rows[0], false);
 
-  // 5. GET & PUT /api/pricing with strict validation + WS broadcast + real-time recalc
-  const initialPricing = await httpJson(port, '/api/pricing', { headers: AUTH });
-  assert.equal(initialPricing.status, 200);
-  assert.equal(initialPricing.body.usdToCny, 7.25);
-
-  // Invalid pricing rejected with 400
-  assert.equal((await httpJson(port, '/api/pricing', { method: 'PUT', headers: AUTH, body: { usdToCny: -5 } })).status, 400);
-  assert.equal((await httpJson(port, '/api/pricing', { method: 'PUT', headers: AUTH, body: { unknownField: 123 } })).status, 400);
-
-  const ws = await openWsEventReader(port);
-  defer(() => ws.close());
-  // Drain existing project/task events until queue is quiet, or just wait for pricing.updated
-  const oldCostUsd = analytics.body.summary.costUsd;
-  const putPricing = await httpJson(port, '/api/pricing', {
-    method: 'PUT',
-    headers: AUTH,
-    body: { version: '2026-04-double', multiplier: 2.0, usdToCny: 8.0, reason: 'promo adjustment' },
-  });
-  assert.equal(putPricing.status, 200);
-  assert.equal(putPricing.body.version, '2026-04-double');
-  assert.deepEqual(pricingUpdates, ['2026-04-double']);
-
-  let sawPricingEvent = false;
-  for (let i = 0; i < 20; i += 1) {
-    const evt = await ws.nextEvent();
-    if (evt.eventType === 'pricing.updated') {
-      sawPricingEvent = true;
-      assert.equal(evt.payload.reason, 'promo adjustment');
-      break;
-    }
-  }
-  assert.equal(sawPricingEvent, true);
-
-  const recalcAnalytics = await httpJson(port, '/api/analytics/usage?projectId=proj-alpha&recalc=1', { headers: AUTH });
-  assert.equal(recalcAnalytics.body.pricingVersion, '2026-04-double');
-  assert.ok(Math.abs(recalcAnalytics.body.summary.costUsd - oldCostUsd * 2) < 1e-4);
+  // Verify no residual pricing text in serialized analytics or export payloads
+  const combinedJson = JSON.stringify({ taskUsage: taskUsage.body, analytics: analytics.body, jsonExport: jsonExport.body });
+  assert.equal(/costUsd|costCny|costShare|pricingVersion|effectivePricingVersion/.test(combinedJson), false);
 });
 
-test('CLI usage-report outputs table, json, and UTF-8 BOM csv accurately', (t) => {
+test('CLI usage-report outputs table, json, and UTF-8 BOM csv accurately without pricing columns', (t) => {
   const { dir } = createTempScope(t);
   const dbPath = join(dir, 'cli.sqlite');
-  const pricingPath = join(dir, 'model-pricing.json');
   const ledger = new Ledger(dbPath);
   const now = Date.now();
   recordStepUsage(ledger, {
@@ -750,19 +727,29 @@ test('CLI usage-report outputs table, json, and UTF-8 BOM csv accurately', (t) =
   });
   ledger.close();
 
-  const tableOut = runUsageReportCli(['--db', dbPath, '--pricing', pricingPath, '--days', '7', '--project', 'proj-cli', '--format', 'table']);
+  const tableOut = runUsageReportCli(['--db', dbPath, '--days', '7', '--project', 'proj-cli', '--format', 'table']);
   assert.ok(tableOut.includes('Agent Kernel 分步用量账本报告'));
   assert.ok(tableOut.includes('planning'));
   assert.ok(tableOut.includes('claude-sonnet-4-5'));
+  assert.ok(tableOut.includes('Token%'));
+  assert.ok(tableOut.includes('CacheHit'));
+  assert.ok(!tableOut.includes('pricing'));
+  assert.ok(!tableOut.includes('总费用'));
+  assert.ok(!tableOut.includes('Cost%'));
 
-  const jsonOut = runUsageReportCli(['--db', dbPath, '--pricing', pricingPath, '--days', '7', '--format', 'json']);
+  const jsonOut = runUsageReportCli(['--db', dbPath, '--days', '7', '--format', 'json']);
   const parsed = JSON.parse(jsonOut);
   assert.equal(parsed.summary.totalRuns, 1);
   assert.equal(parsed.summary.totalTokens, 11_000);
+  assert.equal(parsed.byStage[0].tokenShare, 1);
+  assert.equal('pricingVersion' in parsed, false);
 
-  const csvOut = runUsageReportCli(['--db', dbPath, '--pricing', pricingPath, '--days', '7', '--format', 'csv']);
+  const csvOut = runUsageReportCli(['--db', dbPath, '--days', '7', '--format', 'csv']);
   assert.equal(csvOut.charCodeAt(0), 0xfeff);
   assert.ok(csvOut.includes('cli-task-1'));
+  assert.ok(csvOut.includes('token_share'));
+  assert.ok(!csvOut.includes('cost_usd'));
+  assert.ok(!csvOut.includes('pricing_version'));
 });
 
 test('main-flow hooks record verify, planning, coding, review, rework, and failover steps automatically', async (t) => {

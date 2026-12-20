@@ -115,7 +115,6 @@ export class Planner {
       },
       {
         ...(orca ? { orca } : {}),
-        ...(this.options.pricingStore ? { pricingStore: this.options.pricingStore } : {}),
         ...(this.options.ccSwitchDbPath ? { ccSwitchDbPath: this.options.ccSwitchDbPath } : {}),
         ...(this.options.onError ? { onError: this.options.onError } : {}),
       },
