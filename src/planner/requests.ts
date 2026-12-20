@@ -38,7 +38,7 @@ export function resumeRequest(ledger: Ledger, cardId: string, answer: string, no
 }
 
 export type RequestLease = { id: string; projectId: string; token: number; owner: string; round: number; maxRounds: number;
-  mode: string; prompt: string; provider: string; environment: string; dispatch: string | null; run: string | null;
+  mode: string; prompt: string; provider: string; model?: string | null; environment: string; dispatch: string | null; run: string | null;
   workspace: string | null; base: string | null; updatedAt: number };
 
 export function fenced<T>(ledger: Ledger, request: RequestLease, now: number, operation: () => T) {

@@ -158,3 +158,24 @@ export { baseRoute, chooseRoute } from './routing/router.js';
 export type { ProviderAvailability, Route, RouteChoice, RouteDecision, RouterOptions } from './routing/router.js';
 export { clearProviderCooldown, providerCooldownUntil, recordProviderCooldown } from './routing/budget.js';
 export type { DecisionCardInput } from './state/state-machine.js';
+export {
+  calculateStepCost, createDefaultPricingConfig, DEFAULT_PRICING_CONFIG, defaultPricingPath,
+  ModelPriceEntrySchema, ModelPricingConfigSchema, parsePricingConfig, PricingStore, resolveModelPrice,
+} from './telemetry/pricing.js';
+export type {
+  CostTokenBreakdown, MatchedModelPrice, ModelPriceEntry, ModelPricingConfig, StepCostResult,
+} from './telemetry/pricing.js';
+export {
+  collectAndRecordStepUsage, defaultCcSwitchDbPath, exportStepUsageCsv, extractNativeUsage,
+  formatUsageReportTable, getTaskUsageReport, getUsageAnalytics, isStepOutcome, isStepRole,
+  isStepStage, isUsageSource, listStepUsage, mapFailureToOutcome, queryCcSwitchSessionUsage,
+  recordStepUsage, resolveStepUsage, safeRecordStepUsage, STEP_OUTCOMES, STEP_ROLES, STEP_STAGES,
+  USAGE_SOURCES,
+} from './telemetry/step-usage.js';
+export type {
+  CollectAndRecordOptions, ModelUsageBreakdown, NativeUsageSources, ProjectUsageBreakdown,
+  RecordStepUsageResult, ResolvedUsageMetrics, ResolveStepUsageOptions, RoleUsageBreakdown,
+  StageUsageBreakdown, StepOutcome, StepRole, StepStage, StepUsageInput, StepUsageRow,
+  StepUsageView, TaskUsageReport, TaskUsageTotals, TopTaskUsage, UsageAnalyticsFilter,
+  UsageAnalyticsReport, UsageAnalyticsSummary, UsageAnomaly, UsageSource,
+} from './telemetry/step-usage.js';

@@ -10,6 +10,11 @@ import { flushMemory, readMemory } from '../planner/memory.js';
 import { requestEvent, requestFields, requestRow, resumeRequest, statuses } from '../planner/requests.js';
 import { migratePlanner } from '../planner/schema.js';
 import { PolicyStore, type KernelPolicy } from '../policy/policy.js';
+import { PricingStore, type ModelPricingConfig } from '../telemetry/pricing.js';
+import {
+  exportStepUsageCsv, getTaskUsageReport, getUsageAnalytics, isStepRole, isStepStage, listStepUsage,
+  type StepRole, type StepStage, type UsageAnalyticsFilter,
+} from '../telemetry/step-usage.js';
 import { detectRuntimeMode, type KernelRuntimeMode } from '../runtime/windows-native.js';
 import { Scheduler, TaskNotDeferrableError, type SchedulerLimitsSnapshot } from '../scheduler/scheduler.js';
 import { choiceDecisionKinds, parseDecisionOption, recordUnparsedDecision } from '../state/decision-options.js';
@@ -78,6 +83,27 @@ function booleanFlag(value: unknown, field: string): boolean {
   if (typeof value === 'boolean') return value;
   if (value === 'true' || value === '1') return true;
   if (value === 'false' || value === '0') return false;
+  throw new ApiError(400, `Invalid ${field}`);
+}
+
+function parseOptionalTimestamp(value: unknown, field: string): number | null {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || Math.abs(value) > 8.64e15) throw new ApiError(400, `Invalid ${field}`);
+    return value;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (/^-?\d+$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (!Number.isSafeInteger(parsed) || Math.abs(parsed) > 8.64e15) throw new ApiError(400, `Invalid ${field}`);
+      return parsed;
+    }
+    const parsed = Date.parse(trimmed);
+    if (!Number.isFinite(parsed)) throw new ApiError(400, `Invalid ${field}`);
+    return Math.trunc(parsed);
+  }
   throw new ApiError(400, `Invalid ${field}`);
 }
 
@@ -312,6 +338,7 @@ export interface KernelApiHooks {
   /** Optional provider of live scheduler occupancy and backpressure limits (e.g. from Autopilot's scheduler). */
   getSchedulerLimits?: () => SchedulerLimitsSnapshot;
   policyUpdated?: (policy: KernelPolicy) => void;
+  pricingUpdated?: (pricing: ModelPricingConfig) => void;
   deliverSteer?: (request: SteerDispatchRequest) => Promise<{ delivered: boolean; detail?: string }>;
   cancelDispatch?: (request: CancelDispatchRequest) => Promise<void>;
 }
@@ -320,17 +347,19 @@ export class KernelApiService {
   private readonly state: TaskStateMachine;
   private readonly autopilotProjects: ReadonlySet<string>;
   readonly policyStore: PolicyStore;
+  readonly pricingStore: PricingStore;
   readonly processRegistry: ProcessRegistry;
   private readonly runtimeMode: KernelRuntimeMode;
 
   constructor(private readonly ledger: Ledger, private readonly scheduler = new Scheduler(ledger),
     private readonly notify: () => void = () => {}, private readonly hooks: KernelApiHooks = {},
     autopilotProjects: readonly string[] = [], policyStore = new PolicyStore(), processRegistry = new ProcessRegistry(),
-    runtimeMode: KernelRuntimeMode = detectRuntimeMode()) {
+    runtimeMode: KernelRuntimeMode = detectRuntimeMode(), pricingStore = new PricingStore()) {
     migratePlanner(ledger);
     this.state = new TaskStateMachine(ledger);
     this.autopilotProjects = new Set(autopilotProjects);
     this.policyStore = policyStore;
+    this.pricingStore = pricingStore;
     this.processRegistry = processRegistry;
     this.runtimeMode = runtimeMode;
   }
@@ -947,6 +976,111 @@ export class KernelApiService {
     this.notify();
     this.hooks.policyUpdated?.(next);
     return next;
+  }
+
+  getPricing(): ModelPricingConfig {
+    return this.pricingStore.get();
+  }
+
+  updatePricing(data: Record<string, unknown>): ModelPricingConfig {
+    const reason = data.reason === undefined ? undefined : stringField(data, 'reason', 4000).trim();
+    const rawPricing = data.pricing !== undefined ? object(data.pricing) : Object.fromEntries(
+      Object.entries(data).filter(([key]) => key !== 'reason'),
+    );
+    const { previous, next } = this.pricingStore.update(rawPricing);
+    this.ledger.appendEvent({
+      ts: Date.now(),
+      entityType: 'pricing',
+      entityId: 'global',
+      eventType: 'pricing.updated',
+      payload: {
+        previous: previous as unknown as JsonValue,
+        next: next as unknown as JsonValue,
+        ...(reason ? { reason } : {}),
+      },
+    });
+    this.notify();
+    this.hooks.pricingUpdated?.(next);
+    return next;
+  }
+
+  private parseUsageFilter(query: Record<string, unknown>): { filter: UsageAnalyticsFilter; recalc: boolean } {
+    const since = parseOptionalTimestamp(query.since, 'since');
+    const until = parseOptionalTimestamp(query.until, 'until');
+    if (since !== null && until !== null && since >= until) {
+      throw new ApiError(400, 'since must be earlier than until');
+    }
+    const projectId = query.projectId === undefined || query.projectId === ''
+      ? null : stringField(query, 'projectId', 200).trim();
+    let stage: StepStage | null = null;
+    if (query.stage !== undefined && query.stage !== '') {
+      const rawStage = stringField(query, 'stage', 64).trim();
+      if (!isStepStage(rawStage)) throw new ApiError(400, 'Invalid stage');
+      stage = rawStage;
+    }
+    let role: StepRole | null = null;
+    if (query.role !== undefined && query.role !== '') {
+      const rawRole = stringField(query, 'role', 64).trim();
+      if (!isStepRole(rawRole)) throw new ApiError(400, 'Invalid role');
+      role = rawRole;
+    }
+    const model = query.model === undefined || query.model === ''
+      ? null : stringField(query, 'model', 200).trim();
+    const recalc = query.recalc === undefined || query.recalc === ''
+      ? true : booleanFlag(query.recalc, 'recalc');
+    return {
+      filter: { since, until, projectId, stage, role, model },
+      recalc,
+    };
+  }
+
+  getTaskUsage(taskId: string, query: Record<string, unknown> = {}) {
+    const hasTask = Boolean(this.ledger.db.prepare('SELECT 1 FROM tasks WHERE id = ?').get(taskId));
+    const hasUsage = Boolean(this.ledger.db.prepare('SELECT 1 FROM step_token_usage WHERE task_id = ? LIMIT 1').get(taskId));
+    if (!hasTask && !hasUsage) throw new ApiError(404, 'Task not found');
+    const recalc = query.recalc === undefined || query.recalc === ''
+      ? true : booleanFlag(query.recalc, 'recalc');
+    return getTaskUsageReport(this.ledger, taskId, { pricingStore: this.pricingStore, recalc });
+  }
+
+  getUsageAnalytics(query: Record<string, unknown> = {}) {
+    const { filter, recalc } = this.parseUsageFilter(query);
+    const topLimit = query.topLimit === undefined || query.topLimit === ''
+      ? 10 : integer(query.topLimit, 'topLimit', 1, 100);
+    return getUsageAnalytics(this.ledger, filter, { pricingStore: this.pricingStore, recalc, topLimit });
+  }
+
+  exportUsage(query: Record<string, unknown> = {}) {
+    const rawFormat = query.format === undefined || query.format === ''
+      ? 'json' : stringField(query, 'format', 16).trim().toLowerCase();
+    if (rawFormat !== 'csv' && rawFormat !== 'json') {
+      throw new ApiError(400, 'Invalid format: expected csv or json');
+    }
+    const { filter, recalc } = this.parseUsageFilter(query);
+    const { pricingVersion, recalculated, rows } = listStepUsage(this.ledger, filter, {
+      pricingStore: this.pricingStore,
+      recalc,
+    });
+    if (rawFormat === 'csv') {
+      return {
+        format: 'csv' as const,
+        contentType: 'text/csv; charset=utf-8',
+        filename: 'step-token-usage.csv',
+        body: exportStepUsageCsv(rows),
+      };
+    }
+    return {
+      format: 'json' as const,
+      contentType: 'application/json; charset=utf-8',
+      filename: 'step-token-usage.json',
+      body: {
+        exportedAt: new Date().toISOString(),
+        pricingVersion,
+        recalculated,
+        count: rows.length,
+        rows,
+      },
+    };
   }
 
   listTaskSignals(id: string) {

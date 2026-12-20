@@ -13,6 +13,10 @@ import type { OrcaWorkerEvent } from '../orca/adapter.js';
 import { OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError, record, string, type OrcaRecord } from '../orca/runner.js';
 import type { OrcaWorkerHandle, WorkerLookupQuery, WorkerStartRequest } from '../orca/start.js';
 import { PolicyStore } from '../policy/policy.js';
+import { PricingStore } from '../telemetry/pricing.js';
+import {
+  collectAndRecordStepUsage, mapFailureToOutcome, type StepOutcome, type StepRole, type StepStage,
+} from '../telemetry/step-usage.js';
 import { listProjectRules, loadWorkflowMd } from '../v2/workflow-md.js';
 import { ProviderBudget, providerCooldownUntil, recordProviderCooldown, type BudgetOptions } from '../routing/budget.js';
 import { classifyFailure, type FailureClassification } from '../routing/failures.js';
@@ -32,7 +36,7 @@ import { projectModels, readModelSettings } from './model-settings.js';
 import { BranchDeliveryError, deliverVerifiedBranch, importHostBranch, syncProjectBaseline, type ProjectOrigin } from './origin.js';
 import { DEFAULT_REVIEWER_EXCLUDE, DEFAULT_WORKER_START_TIMEOUT_MS } from './config.js';
 import { resolveProjectList, type AutopilotProjectList } from './projects.js';
-import { applySameProviderNotice, createOrcaReviewer, type ReviewContext } from './reviewer.js';
+import { applySameProviderNotice, createOrcaReviewer, type ReviewContext, type ReviewSettlementInfo } from './reviewer.js';
 import { parseTaskSpec, type TaskSpec } from './spec.js';
 
 export interface AutopilotOrca extends WorkerObserver {
@@ -99,6 +103,8 @@ export interface AutopilotOptions {
   /** The Orca selector the mailbox terminal lives in, persisted so a restart can reuse the mailbox. */
   mailboxWorktree?: string;
   policyStore?: PolicyStore;
+  pricingStore?: PricingStore;
+  ccSwitchDbPath?: string;
   processRegistry?: ProcessRegistry;
   clock?: () => number;
   tempRoot?: string;
@@ -126,7 +132,7 @@ type ExecutionRow = {
 };
 
 type ExecutionSummary = { branch: string; worktreeSelector: string; baseBranch: string; effort: string | null; attempt: number;
-  expectedCommit?: string; verificationOnly?: boolean };
+  expectedCommit?: string; verificationOnly?: boolean; fallbackFrom?: string };
 
 type SubmissionEvidence = VerificationEvidence & { branch: string; dispatchId: string | null };
 type RecordedVerdict = { verdict: VerificationResult['verdict']; evidence: SubmissionEvidence };
@@ -229,6 +235,7 @@ export class Autopilot {
   private readonly planner: Planner;
   private readonly scheduler: Scheduler;
   private readonly policyStore: PolicyStore;
+  private readonly pricingStore: PricingStore;
   private readonly processRegistry: ProcessRegistry;
   private readonly clock: () => number;
   private readonly leaseDurationMs: number;
@@ -240,6 +247,7 @@ export class Autopilot {
   private readonly repoIds = new Map<string, string>();
   private readonly routeNotes = new Map<string, RouteChoice & { blocked?: { provider: string; reason: string }[] }>();
   private readonly blockedNotes = new Map<string, string>();
+  private readonly turnStartedAt = new Map<string, number>();
   private timer: NodeJS.Timeout | undefined;
   private modelSettingsWatcher: FSWatcher | undefined;
   private modelSettingsDebounce: NodeJS.Timeout | undefined;
@@ -267,9 +275,11 @@ export class Autopilot {
     }
     this.state = new TaskStateMachine(ledger);
     this.policyStore = options.policyStore ?? new PolicyStore();
+    this.pricingStore = options.pricingStore ?? new PricingStore();
     this.processRegistry = options.processRegistry ?? new ProcessRegistry();
     this.budget = options.budgets ? new ProviderBudget(ledger, options.budgets) : undefined;
-    this.planner = new Planner(ledger, options, this.clock, env => this.client(env),
+    const plannerOptions: AutopilotOptions = { ...options, pricingStore: this.pricingStore };
+    this.planner = new Planner(ledger, plannerOptions, this.clock, env => this.client(env),
       provider => this.availability(provider), env => this.rememberMailbox(env));
     this.scheduler = new Scheduler(ledger, {
       ownerId: this.ownerId, leaseDurationMs: this.leaseDurationMs, projectIds: options.projectIds,
@@ -452,6 +462,102 @@ export class Autopilot {
       worktreePath: row.worktreePath, baseCommit: row.baseCommit, status: row.executionStatus, startedAt: row.startedAt,
       summary: row.summaryJson === null ? null : JSON.parse(row.summaryJson) as JsonValue, ...patch,
     };
+  }
+
+  private parseExecutionSummary(summaryJson: string | null): Partial<ExecutionSummary> {
+    if (!summaryJson) return {};
+    try {
+      const parsed = JSON.parse(summaryJson) as unknown;
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? parsed as Partial<ExecutionSummary>
+        : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private codingRole(spec: TaskSpec): StepRole {
+    if (spec.kind === 'frontend') return 'frontend';
+    if (spec.kind === 'research') return 'other';
+    return 'backend';
+  }
+
+  private codingStageAndAttempt(task: Pick<TaskRow, 'reworkCount'>, summary: Partial<ExecutionSummary>): { stage: StepStage; attempt: number } {
+    if (summary.fallbackFrom) {
+      return { stage: 'failover', attempt: Math.max(1, summary.attempt ?? 1) };
+    }
+    if (task.reworkCount > 0) {
+      return { stage: 'rework', attempt: task.reworkCount };
+    }
+    return { stage: 'coding', attempt: Math.max(1, summary.attempt ?? 1) };
+  }
+
+  private async recordCodingTelemetry(
+    task: TaskRow,
+    execution: Pick<ExecutionRow, 'executionId' | 'executionEnvironment' | 'provider' | 'model' | 'dispatchId' | 'runId' | 'startedAt' | 'summaryJson'>,
+    outcome: StepOutcome,
+    extras: {
+      event?: OrcaWorkerEvent | null;
+      workerRow?: OrcaRecord | null;
+      dedupeSuffix?: string;
+      meta?: Record<string, unknown>;
+      readTranscript?: boolean;
+    } = {},
+  ): Promise<void> {
+    try {
+      const spec = parseTaskSpec(JSON.parse(task.specJson) as JsonValue, task.title);
+      const summary = this.parseExecutionSummary(execution.summaryJson);
+      const { stage, attempt } = this.codingStageAndAttempt(task, summary);
+      const role = this.codingRole(spec);
+      const endedAt = this.clock();
+      const startedAt = this.turnStartedAt.get(execution.executionId) ?? execution.startedAt;
+      const orca = (() => {
+        try { return this.client(execution.executionEnvironment); } catch { return undefined; }
+      })();
+      const dedupeKey = `${stage}:${task.taskId}:${execution.executionId}:${attempt}:${extras.dedupeSuffix ?? extras.event?.id ?? outcome}`;
+      await collectAndRecordStepUsage(
+        this.ledger,
+        {
+          taskId: task.taskId,
+          projectId: task.projectId,
+          runId: execution.runId,
+          dispatchId: execution.dispatchId,
+          stage,
+          role,
+          attempt,
+          provider: execution.provider,
+          model: execution.model,
+          effort: summary.effort ?? spec.effort ?? null,
+          workflowMode: spec.workflowMode ?? null,
+          outcome,
+          exitCode: outcome === 'succeeded' ? 0 : null,
+          startedAt,
+          endedAt,
+          durationMs: Math.max(0, endedAt - startedAt),
+          dedupeKey,
+          meta: {
+            executionId: execution.executionId,
+            reworkCount: task.reworkCount,
+            ...(summary.branch ? { branch: summary.branch } : {}),
+            ...(summary.fallbackFrom ? { fallbackFrom: summary.fallbackFrom } : {}),
+            ...(extras.meta ?? {}),
+          },
+        },
+        {
+          ...(extras.event ? { event: extras.event } : {}),
+          ...(extras.workerRow ? { workerRow: extras.workerRow } : {}),
+        },
+        {
+          ...(orca ? { orca } : {}),
+          pricingStore: this.pricingStore,
+          ...(this.options.ccSwitchDbPath ? { ccSwitchDbPath: this.options.ccSwitchDbPath } : {}),
+          ...(this.options.onError ? { onError: this.options.onError } : {}),
+          ...(extras.readTranscript === undefined ? {} : { readTranscript: extras.readTranscript }),
+        },
+      );
+    } catch (error) {
+      this.options.onError?.(error);
+    }
   }
 
   private isLocalEnvironment(environment?: string): boolean {
@@ -908,7 +1014,10 @@ export class Autopilot {
       if (!worktreePath.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(worktreePath)) throw new Error('Orca did not report the worker worktree path');
       const branch = remote ? await orca.worktreeBranch!('id:' + workspace) : await withKernelGit(this.options.tempRoot, async (git) =>
         (await git.run(worktreePath, ['symbolic-ref', '--short', 'HEAD'])).trim()).catch(() => fallbackBranchName);
-      const summary: ExecutionSummary = { branch, worktreeSelector: `id:${workspace}`, baseBranch: effectiveBaseBranch, effort: plan.effort ?? null, attempt };
+      const summary: ExecutionSummary = {
+        branch, worktreeSelector: `id:${workspace}`, baseBranch: effectiveBaseBranch, effort: plan.effort ?? null, attempt,
+        ...(route.fallbackFrom ? { fallbackFrom: route.fallbackFrom } : {}),
+      };
       writeTransaction(this.ledger.db, () => {
         const nowMs = this.clock();
         const nextExecution: ExecutionInput = {
@@ -1005,6 +1114,21 @@ export class Autopilot {
     const classification = error instanceof OrcaWorkerBlockedError
       ? { category: 'auth_invalid', action: 'trip_circuit' } as const
       : classifyFailure({ provider: plan.provider, message: message(error), nowMs: credentials.nowMs });
+    await this.recordCodingTelemetry(
+      task,
+      {
+        executionId: execution.id,
+        executionEnvironment: execution.executionEnvironment ?? task.executionEnvironment,
+        provider: execution.provider,
+        model: execution.model ?? null,
+        dispatchId: blockedDispatch,
+        runId: execution.orcaRunId ?? null,
+        startedAt: execution.startedAt,
+        summaryJson: JSON.stringify(execution.summary ?? {}),
+      },
+      mapFailureToOutcome(classification.category, errDetail),
+      { dedupeSuffix: 'start_failed', readTranscript: false, meta: { phase: 'start', failureClass: classification.category } },
+    );
     if (classification.category === 'unknown' || classification.category === 'model_failure') {
       this.state.escalateTask(task.taskId, this.card(task, 'dispatch_failed', `派活失败：${task.title}`,
         `内核无法经 Orca 启动 worker（${plan.provider}）。\n\n错误：${message(error)}`, '修正后重新派活，还是结案为失败？'), credentials,
@@ -1228,7 +1352,7 @@ export class Autopilot {
             const task = this.task(taskId);
             if (this.inflight.has(taskId) || task.status !== 'running' || task.fencingToken !== executionToken
               || task.leaseOwner !== this.ownerId) break;
-            await this.handleMessage(task, execution, event);
+            await this.handleMessage(task, execution, event, worker);
             handled += 1;
           }
         }
@@ -1282,6 +1406,12 @@ export class Autopilot {
     await orca.releaseWorker(dispatchId).catch((error: unknown) => this.options.onError?.(error));
     const credentials = this.credentials(task);
     const failure = classifyFailure(sample.rateLimited ? { provider, httpStatus: 429 } : { provider, watchdog: 'stalled' });
+    await this.recordCodingTelemetry(
+      task,
+      execution,
+      sample.rateLimited ? 'rate_limited' : 'timed_out',
+      { workerRow: latest, dedupeSuffix: sample.rateLimited ? 'rate_limited' : 'stalled', meta: { failureClass: failure.category, idleMs: idle } },
+    );
     await this.applyFailure(task, this.executionInput(execution, { status: 'failed', failureClass: failure.category,
       finishedAt: credentials.nowMs! }), provider, failure, credentials, null,
       sample.rateLimited ? 'Worker reported HTTP 429' : `No worker progress for ${idle} ms`);
@@ -1294,7 +1424,7 @@ export class Autopilot {
         outcome: typeof event.payload.outcome === 'string' ? event.payload.outcome : null, stopReason: event.stopReason ?? null } }).ts;
   }
 
-  private async handleMessage(task: TaskRow, execution: ExecutionRow, event: OrcaWorkerEvent): Promise<void> {
+  private async handleMessage(task: TaskRow, execution: ExecutionRow, event: OrcaWorkerEvent, workerRow?: OrcaRecord): Promise<void> {
     const credentials = this.credentials(task);
     const text = [event.subject, event.body].filter(Boolean).join('\n');
     if (event.type === 'question' || (event.type === 'escalation' && !event.stopReason
@@ -1311,6 +1441,11 @@ export class Autopilot {
       return;
     }
     if (event.type === 'worker_done' && event.payload.outcome !== 'failed') {
+      await this.recordCodingTelemetry(task, execution, 'succeeded', {
+        event,
+        ...(workerRow ? { workerRow } : {}),
+        meta: { messageId: event.id },
+      });
       writeTransaction(this.ledger.db, () => {
         this.receive(task, event);
         this.state.transitionTask(task.taskId, 'verifying', credentials);
@@ -1324,6 +1459,11 @@ export class Autopilot {
       ? { category: 'model_failure', action: 'fail_or_rework' } as const : classification;
     const pending = this.ledger.db.prepare(`SELECT question FROM decision_cards WHERE task_id = ? AND status = 'open'
       AND kind IN ('worker_question', 'worker_escalation') ORDER BY created_at`).all(task.taskId) as { question: string }[];
+    await this.recordCodingTelemetry(task, execution, mapFailureToOutcome(effective.category, text), {
+      event,
+      ...(workerRow ? { workerRow } : {}),
+      meta: { messageId: event.id, failureClass: effective.category, stopReason: event.stopReason ?? null },
+    });
     // The receipt closes this attempt. The lease snapshot can precede it by a clock tick.
     if (effective.category === 'model_failure' && pending.length) {
       // The worker gave up on something it already asked the owner about; another attempt would hit the same question.
@@ -1455,16 +1595,69 @@ export class Autopilot {
       const blocked: string[] = [];
       for (let index = 0; index < candidates.length; index += 1) {
         const { provider: candidate, model, effort, sameProviderFallback = false } = candidates[index]!;
+        const reviewStartedAt = this.clock();
+        let dispatchedWorker: OrcaWorkerHandle | undefined;
+        let settledInfo: ReviewSettlementInfo | undefined;
         const reviewer = make({ ...base, ...(model ? { model } : {}), ...(effort ? { effort } : {}),
           ...(sameProviderFallback ? { sameProviderFallback: true } : {}),
-          onDispatched: (worker) => this.ledger.appendEvent({ ts: this.clock(), entityType: 'task',
-          entityId: task.taskId, taskId: task.taskId, fencingToken: task.fencingToken, eventType: 'verify.review_dispatched',
-          payload: { reviewer: candidate, environment, model: model ?? null, effort: effort ?? null, dispatchId: worker.dispatchId, runId: worker.runId ?? null, headCommit, sameProviderFallback } }) });
+          onDispatched: (worker) => {
+            dispatchedWorker = worker;
+            this.ledger.appendEvent({ ts: this.clock(), entityType: 'task',
+              entityId: task.taskId, taskId: task.taskId, fencingToken: task.fencingToken, eventType: 'verify.review_dispatched',
+              payload: { reviewer: candidate, environment, model: model ?? null, effort: effort ?? null, dispatchId: worker.dispatchId, runId: worker.runId ?? null, headCommit, sameProviderFallback } });
+          },
+          onSettled: (info) => { settledInfo = info; } });
         try {
           const raw = await reviewer({ ...request, reviewerProvider: candidate });
           const result = sameProviderFallback ? applySameProviderNotice(raw, candidate) : raw;
+          let cooldown: { category: string; until: number; consecutive?: number } | undefined;
           if (result.decision === 'unavailable') {
-            const cooldown = this.recordReviewerUnavailableCooldown(candidate, result.summary, task.taskId);
+            cooldown = this.recordReviewerUnavailableCooldown(candidate, result.summary, task.taskId);
+          }
+          const reviewOutcome: StepOutcome = result.decision === 'approve'
+            ? 'succeeded'
+            : result.decision === 'reject'
+              ? 'rejected'
+              : settledInfo?.timedOut
+                ? 'timed_out'
+                : mapFailureToOutcome(cooldown?.category, result.summary);
+          const reviewEndedAt = this.clock();
+          await collectAndRecordStepUsage(
+            this.ledger,
+            {
+              taskId: task.taskId,
+              projectId: task.projectId,
+              runId: settledInfo?.runId ?? dispatchedWorker?.runId ?? null,
+              dispatchId: settledInfo?.dispatchId ?? dispatchedWorker?.dispatchId ?? null,
+              stage: 'review',
+              role: 'reviewer',
+              attempt: index + 1,
+              provider: candidate,
+              model: model ?? null,
+              effort: effort ?? null,
+              workflowMode: base.spec.workflowMode ?? null,
+              outcome: reviewOutcome,
+              exitCode: result.decision === 'approve' || result.decision === 'reject' ? 0 : null,
+              startedAt: reviewStartedAt,
+              endedAt: reviewEndedAt,
+              durationMs: Math.max(0, reviewEndedAt - reviewStartedAt),
+              dedupeKey: `review:${task.taskId}:${task.fencingToken}:${headCommit}:${candidate}:${index + 1}`,
+              meta: {
+                headCommit,
+                sameProviderFallback,
+                decision: result.decision,
+                ...(index > 0 ? { failoverFrom: candidates[index - 1]?.provider ?? null } : {}),
+              },
+            },
+            { ...(settledInfo?.event ? { event: settledInfo.event } : {}) },
+            {
+              orca,
+              pricingStore: this.pricingStore,
+              ...(this.options.ccSwitchDbPath ? { ccSwitchDbPath: this.options.ccSwitchDbPath } : {}),
+              ...(this.options.onError ? { onError: this.options.onError } : {}),
+            },
+          );
+          if (result.decision === 'unavailable') {
             if (index < candidates.length - 1) {
               this.ledger.appendEvent({ ts: this.clock(), entityType: 'task', entityId: task.taskId, taskId: task.taskId,
                 fencingToken: task.fencingToken, eventType: 'verify.reviewer_unavailable',
@@ -1482,6 +1675,38 @@ export class Autopilot {
           return result;
         } catch (error) {
           if (!(error instanceof OrcaWorkerBlockedError)) throw error;
+          const blockedEndedAt = this.clock();
+          await collectAndRecordStepUsage(
+            this.ledger,
+            {
+              taskId: task.taskId,
+              projectId: task.projectId,
+              runId: settledInfo?.runId ?? dispatchedWorker?.runId ?? null,
+              dispatchId: error.dispatchId ?? dispatchedWorker?.dispatchId ?? null,
+              stage: 'review',
+              role: 'reviewer',
+              attempt: index + 1,
+              provider: candidate,
+              model: model ?? null,
+              effort: effort ?? null,
+              workflowMode: base.spec.workflowMode ?? null,
+              outcome: 'failed',
+              exitCode: null,
+              startedAt: reviewStartedAt,
+              endedAt: blockedEndedAt,
+              durationMs: Math.max(0, blockedEndedAt - reviewStartedAt),
+              dedupeKey: `review:${task.taskId}:${task.fencingToken}:${headCommit}:${candidate}:${index + 1}`,
+              meta: { headCommit, sameProviderFallback, blockedReason: error.blockedReason },
+            },
+            {},
+            {
+              orca,
+              pricingStore: this.pricingStore,
+              ...(this.options.ccSwitchDbPath ? { ccSwitchDbPath: this.options.ccSwitchDbPath } : {}),
+              ...(this.options.onError ? { onError: this.options.onError } : {}),
+              readTranscript: false,
+            },
+          );
           blocked.push(`${candidate}: ${error.blockedReason}`);
           if (error.dispatchId) {
             await orca.stopWorker(error.dispatchId).catch(() => undefined);
@@ -1565,6 +1790,9 @@ export class Autopilot {
         ? undefined : this.reviewerChain(task, candidates, context, headCommit, used, execution.executionEnvironment);
       result = await verifyCommit({ repoPath: host ? task.repoPath : worktreePath, baseCommit, headCommit, contract,
         projectId: task.projectId, policy: activePolicy, processRegistry: this.processRegistry, taskId,
+        ledger: this.ledger, pricingStore: this.pricingStore, executionId: execution.executionId,
+        attempt: Math.max(1, (summary.attempt ?? 1) + task.reworkCount),
+        ...(this.options.onError ? { onTelemetryError: this.options.onError } : {}),
         ...(spec.workflowMode ? { workflowMode: spec.workflowMode } : {}),
         ...(host ? { executeClean: async (commit, commands, tests) => {
           try { return await host.accept(worktreePath, commit, commands, tests); }
@@ -1667,6 +1895,7 @@ export class Autopilot {
             context: { taskId, baseCommit: execution.baseCommit, headCommit, spec: parseTaskSpec(JSON.parse(current.specJson) as JsonValue, current.title),
               contract: projectContract(this.ledger, current.projectId) ?? { commands: [] } } }));
         this.state.requestRework(taskId, { verdict: result.verdict, reasons, headCommit, attempt }, this.credentials(current));
+        this.turnStartedAt.set(execution.executionId, this.clock());
         // A successful send can start a successor. Transient show errors are retried by collect.
         await this.followAuthor(execution).catch((error: unknown) => this.options.onError?.(error));
         return;

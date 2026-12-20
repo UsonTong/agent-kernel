@@ -21,6 +21,16 @@ export interface ReviewOrca extends WorkerObserver {
   releaseWorker(dispatchId: string): Promise<unknown>;
 }
 
+export interface ReviewSettlementInfo {
+  dispatchId: string;
+  runId: string | null;
+  worker: OrcaWorkerHandle;
+  event: OrcaWorkerEvent | null;
+  timedOut: boolean;
+  startedAt: number;
+  endedAt: number;
+}
+
 export interface ReviewContext {
   taskId: string;
   fencingToken: number;
@@ -38,6 +48,7 @@ export interface ReviewContext {
   /** Interval between non-blocking mailbox peeks while waiting for the reviewer. */
   pollIntervalMs?: number;
   onDispatched?: (worker: OrcaWorkerHandle) => void;
+  onSettled?: (info: ReviewSettlementInfo) => void;
 }
 
 /**
@@ -176,6 +187,7 @@ export function createOrcaReviewer(orca: ReviewOrca, context: ReviewContext): Cr
     const taskId = context.sameProviderFallback
       ? `${context.taskId}#review#${request.evidence.headCommit}#${request.reviewerProvider}#same-provider-fallback`
       : `${context.taskId}#review#${request.evidence.headCommit}#${request.reviewerProvider}`;
+    const startedAt = Date.now();
     const worker = await orca.startWorker({
       // One start key per reviewer: the adapter refuses a second, different start under the same key.
       taskId, fencingToken: context.fencingToken,
@@ -186,9 +198,25 @@ export function createOrcaReviewer(orca: ReviewOrca, context: ReviewContext): Cr
     let target = worker.dispatchId;
     try {
       context.onDispatched?.(worker);
-      if (!worker.runId) return { decision: 'unavailable', summary: 'Orca did not return the reviewer run ID' };
+      if (!worker.runId) {
+        try {
+          context.onSettled?.({ dispatchId: target, runId: null, worker, event: null, timedOut: false, startedAt, endedAt: Date.now() });
+        } catch { /* ignore telemetry hook errors */ }
+        return { decision: 'unavailable', summary: 'Orca did not return the reviewer run ID' };
+      }
       const reply = await waitForDispatchSettlement(orca, worker.runId, worker.dispatchId, context.timeoutMs, context.pollIntervalMs,
         (id) => { target = id; });
+      try {
+        context.onSettled?.({
+          dispatchId: target,
+          runId: worker.runId,
+          worker,
+          event: reply,
+          timedOut: reply === null,
+          startedAt,
+          endedAt: Date.now(),
+        });
+      } catch { /* ignore telemetry hook errors */ }
       // Orca can accept the start and then report that the agent waits at a startup screen.
       if (reply && startBlocked(reply)) throw new OrcaWorkerBlockedError(target, 'start-blocked', reply.body);
       const parsed = parseReviewReply(reply);

@@ -202,6 +202,54 @@ const migrations = [
       CREATE INDEX IF NOT EXISTS project_rules_project ON project_rules(project_id, enabled, created_at, id);
     `,
   },
+  {
+    version: 6,
+    sql: `
+      CREATE TABLE IF NOT EXISTS step_token_usage (
+        id TEXT PRIMARY KEY,
+        task_id TEXT,
+        project_id TEXT,
+        run_id TEXT,
+        dispatch_id TEXT,
+        session_id TEXT,
+        stage TEXT NOT NULL CHECK (stage IN ('planning', 'coding', 'rework', 'review', 'verify', 'failover', 'other')),
+        role TEXT NOT NULL CHECK (role IN ('planner', 'backend', 'frontend', 'reviewer', 'council_chair', 'council_coder', 'council_redteam', 'other')),
+        attempt INTEGER NOT NULL DEFAULT 1 CHECK (attempt >= 0),
+        provider TEXT,
+        model TEXT,
+        effort TEXT,
+        workflow_mode TEXT,
+        outcome TEXT NOT NULL DEFAULT 'unknown' CHECK (outcome IN ('succeeded', 'failed', 'rejected', 'timed_out', 'canceled', 'rate_limited', 'insufficient_balance', 'unknown')),
+        exit_code INTEGER,
+        duration_ms INTEGER CHECK (duration_ms IS NULL OR duration_ms >= 0),
+        model_calls INTEGER CHECK (model_calls IS NULL OR model_calls >= 0),
+        tool_calls INTEGER CHECK (tool_calls IS NULL OR tool_calls >= 0),
+        command_calls INTEGER CHECK (command_calls IS NULL OR command_calls >= 0),
+        input_tokens INTEGER CHECK (input_tokens IS NULL OR input_tokens >= 0),
+        cache_read_tokens INTEGER CHECK (cache_read_tokens IS NULL OR cache_read_tokens >= 0),
+        cache_write_tokens INTEGER CHECK (cache_write_tokens IS NULL OR cache_write_tokens >= 0),
+        uncached_input_tokens INTEGER CHECK (uncached_input_tokens IS NULL OR uncached_input_tokens >= 0),
+        output_tokens INTEGER CHECK (output_tokens IS NULL OR output_tokens >= 0),
+        thinking_tokens INTEGER CHECK (thinking_tokens IS NULL OR thinking_tokens >= 0),
+        total_tokens INTEGER CHECK (total_tokens IS NULL OR total_tokens >= 0),
+        usage_source TEXT NOT NULL DEFAULT 'unavailable' CHECK (usage_source IN ('native_usage', 'cc_switch_session', 'unavailable')),
+        dedupe_key TEXT NOT NULL UNIQUE,
+        cost_usd_snapshot REAL,
+        cost_cny_snapshot REAL,
+        pricing_version TEXT,
+        started_at INTEGER NOT NULL,
+        ended_at INTEGER,
+        created_at INTEGER NOT NULL,
+        meta_json TEXT CHECK (meta_json IS NULL OR json_valid(meta_json))
+      ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS step_token_usage_task_started ON step_token_usage(task_id, started_at);
+      CREATE INDEX IF NOT EXISTS step_token_usage_project_started ON step_token_usage(project_id, started_at);
+      CREATE INDEX IF NOT EXISTS step_token_usage_stage_role_model ON step_token_usage(stage, role, model);
+      CREATE INDEX IF NOT EXISTS step_token_usage_session ON step_token_usage(session_id);
+      CREATE INDEX IF NOT EXISTS step_token_usage_started ON step_token_usage(started_at);
+    `,
+  },
 ] as const;
 
 export function migrate(database: DatabaseSync): void {
