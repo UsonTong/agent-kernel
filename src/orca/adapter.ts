@@ -4,7 +4,7 @@ import {
   ExecFileOrcaCommandRunner, OrcaCommandError, OrcaUnavailableError, OrcaVersionMismatchError,
   record, string, type OrcaCommandRunner, type OrcaRecord,
 } from './runner.js';
-import { findWorker, startWithRecovery, terminalHandle, type OrcaWorkerHandle, type StartRequestMode, type WorkerLookupQuery, type WorkerStartRequest } from './start.js';
+import { OrcaEffortRejectedError, findWorker, startWithRecovery, terminalHandle, type OrcaWorkerHandle, type StartRequestMode, type WorkerLookupQuery, type WorkerStartRequest } from './start.js';
 
 export interface OrcaAdapterOptions {
   runner?: OrcaCommandRunner;
@@ -213,8 +213,15 @@ export class OrcaAdapter {
       // Give Orca time to report its own readiness timeout and dispatch receipt before killing its client.
       const runStartCommand = (command: readonly string[], timeoutMs?: number) => this.command(command,
         timeoutMs ?? (command[1] === 'worker-start' && request.startTimeoutMs !== undefined ? request.startTimeoutMs + 5000 : undefined));
-      const promise = startWithRecovery(runStartCommand, [...args, '--from', handle], capturedRequest, {
+      const recovery = {
         mode: this.startMode, requestKey, maxAttempts: this.maxStartAttempts, retryDelayMs: this.retryDelayMs,
+      };
+      const promise = startWithRecovery(runStartCommand, [...args, '--from', handle], capturedRequest, recovery).catch((error: unknown) => {
+        if (!(error instanceof OrcaEffortRejectedError) || capturedRequest.effort?.toLowerCase() !== 'xhigh') throw error;
+        const fallback = { ...capturedRequest, effort: 'high' };
+        capturedRequest.onEffortFallback?.('high', error);
+        const fallbackKey = `kernel-${createHash('sha256').update(JSON.stringify([requestKey, 'effort', 'high'])).digest('hex')}`;
+        return startWithRecovery(runStartCommand, [...startArgs(fallback), '--from', handle], fallback, { ...recovery, requestKey: fallbackKey });
       }).then((worker) => {
         if (worker.terminalHandle) this.workerTerminals.set(worker.dispatchId, worker.terminalHandle);
         return worker;

@@ -2067,6 +2067,45 @@ test('fs.watch on modelSettingsPath debounces updates to wake Autopilot immediat
   assert.equal(f.orca.starts.filter((s) => s.taskId === 'after-stop').length, 0);
 });
 
+test('records the Orca effort fallback before retry and stores the effective effort on dispatch', async (t) => {
+  const f = fixture(t);
+  const modelSettingsPath = join(f.root, 'model-config.json');
+  const route = { agent: 'antigravity', model: 'gemini-helium', effort: 'xhigh' };
+  writeFileSync(modelSettingsPath, JSON.stringify({ version: 1, roles: { backend: route, frontend: route, council: [] } }));
+  const efforts: string[] = [];
+  const runner: OrcaCommandRunner = {
+    async run(args) {
+      switch (args.slice(0, 2).join(' ')) {
+        case 'repo list': return { repos: [{ id: 'repo-1', path: f.repo }] };
+        case 'terminal create': return { terminal: { handle: 'term_mailbox' } };
+        case 'orchestration worker-start': {
+          const effort = args[args.indexOf('--effort') + 1]!;
+          assert.equal(args[args.indexOf('--model') + 1], route.model);
+          efforts.push(effort);
+          if (effort === 'xhigh') throw new OrcaCommandError('invalid_argument', 'Agent antigravity model gemini-helium does not support effort xhigh');
+          assert.deepEqual(f.ledger.queryEvents({ taskId: 'effort-fallback' })
+            .filter((event) => event.eventType === 'task.effort_downgraded').map((event) => event.payload), [{
+            stage: 'dispatch', provider: 'antigravity', model: 'gemini-helium', from: 'xhigh', to: 'high',
+            reason: 'Agent antigravity model gemini-helium does not support effort xhigh',
+          }]);
+          return { dispatchId: 'ctx_fallback', runId: 'run_fallback', workspace: `repo-1::${f.repo}`, state: 'ready' };
+        }
+        case 'orchestration check': return { messages: [] };
+        default: throw new Error(`Unexpected Orca command: ${args.slice(0, 2).join(' ')}`);
+      }
+    },
+  };
+  f.enqueue('effort-fallback');
+  await pass(f.make(new OrcaAdapter({ runner, mailboxWorktree: 'current' }), { modelSettingsPath }));
+  assert.deepEqual(efforts, ['xhigh', 'high']);
+  assert.equal(f.status('effort-fallback').status, 'running');
+  const execution = f.ledger.db.prepare("SELECT json_extract(summary_json, '$.effort') AS effort FROM executions WHERE task_id = ?")
+    .get('effort-fallback');
+  assert.equal(execution?.effort, 'high');
+  const dispatched = f.ledger.queryEvents({ taskId: 'effort-fallback' }).find((event) => event.eventType === 'task.dispatched');
+  assert.equal((dispatched?.payload as { effort?: string })?.effort, 'high');
+});
+
 test('diagnoses worker-start --effort rejection with clear Chinese message and invalid_effort failure class', async (t) => {
   assert.equal(isInvalidEffortError("error: invalid value 'xhigh' for '--effort <EFFORT>'", 'xhigh'), true);
   assert.equal(isInvalidEffortError('Model does not support xhigh', 'xhigh'), true);

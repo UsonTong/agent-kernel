@@ -96,8 +96,8 @@ export class ExecFileOrcaCommandRunner implements OrcaCommandRunner {
     return new Promise((resolve, reject) => {
       execFile(this.executable, [...args], {
         env, windowsHide: true, timeout: options.timeoutMs ?? this.timeoutMs, maxBuffer: 8 * 1024 * 1024,
-      }, (error, stdout) => {
-        const response = parseEnvelope(stdout);
+      }, (error, stdout, stderr) => {
+        const response = parseEnvelope(stdout) ?? (error ? parseEnvelope(stderr) : undefined);
         const result = record(response?.result);
         if (!error && response?.ok === true && result) {
           resolve(result);
@@ -115,8 +115,12 @@ export class ExecFileOrcaCommandRunner implements OrcaCommandRunner {
           reject(new OrcaUnavailableError(string(details?.message) ?? `Orca is unavailable (${error?.code ?? 'runtime'})`, failure));
           return;
         }
-        const code = string(details?.code) ?? (timedOut ? 'command_timeout' : error ? 'command_failed' : 'invalid_response');
-        reject(new OrcaCommandError(code, string(details?.message) ?? `Orca ${args.slice(0, 2).join(' ')} failed (${code})`, failure));
+        const plainError = error && !timedOut && !response ? stderr.trim() || stdout.trim() : '';
+        const validation = /^error: invalid_argument: (.+)$/im.exec(plainError)?.[1];
+        const unsupportedEffort = /^(?:error:\s*)?((?:agent .+ model .+|model.*) does not support effort .+)$/im.exec(plainError)?.[1];
+        const code = string(details?.code) ?? (validation ? 'invalid_argument' : timedOut ? 'command_timeout' : error ? 'command_failed' : 'invalid_response');
+        reject(new OrcaCommandError(code, string(details?.message) ?? validation ?? unsupportedEffort
+          ?? `Orca ${args.slice(0, 2).join(' ')} failed (${code})`, failure));
       });
     });
   }

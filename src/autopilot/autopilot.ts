@@ -965,6 +965,7 @@ export class Autopilot {
       let worker: OrcaWorkerHandle;
       let effectiveProvider = plan.provider;
       let effectiveModel = plan.model ?? null;
+      let effectiveEffort = plan.effort ?? null;
       let effectiveBaseBranch = baseBranch;
       let effectiveBaseCommit = baseCommit;
       let fallbackBranchName = name;
@@ -972,6 +973,7 @@ export class Autopilot {
         worker = adopted.worker;
         effectiveProvider = adopted.previous.provider;
         effectiveModel = adopted.previous.model;
+        effectiveEffort = this.parseExecutionSummary(adopted.previous.summaryJson).effort ?? effectiveEffort;
         effectiveBaseBranch = adopted.baseBranch ?? baseBranch;
         effectiveBaseCommit = adopted.previous.baseCommit ?? baseCommit;
         fallbackBranchName = adopted.worktreeName;
@@ -995,6 +997,14 @@ export class Autopilot {
           repo, worktree: 'new-top-level', name, baseBranch, setup: 'skip',
           startTimeoutMs: this.workerStartTimeoutMs,
           taskTitle: `${task.title} [${task.taskId}]`.slice(0, 200), spec: brief, keepOpen: true,
+          onEffortFallback: (effort, rejection) => {
+            this.state.recordLeasedTaskEvent(task.taskId, 'task.effort_downgraded', {
+              stage: 'dispatch', provider: plan.provider, model: effectiveModel,
+              from: effectiveEffort, to: effort, reason: message(rejection),
+            }, this.credentials(task));
+            effectiveEffort = effort;
+            plan = { ...plan, effort };
+          },
         });
       }
       await this.rememberMailbox(task.executionEnvironment).catch((error: unknown) => this.options.onError?.(error));
@@ -1009,7 +1019,7 @@ export class Autopilot {
       const branch = remote ? await orca.worktreeBranch!('id:' + workspace) : await withKernelGit(this.options.tempRoot, async (git) =>
         (await git.run(worktreePath, ['symbolic-ref', '--short', 'HEAD'])).trim()).catch(() => fallbackBranchName);
       const summary: ExecutionSummary = {
-        branch, worktreeSelector: `id:${workspace}`, baseBranch: effectiveBaseBranch, effort: plan.effort ?? null, attempt,
+        branch, worktreeSelector: `id:${workspace}`, baseBranch: effectiveBaseBranch, effort: effectiveEffort, attempt,
         ...(route.fallbackFrom ? { fallbackFrom: route.fallbackFrom } : {}),
       };
       writeTransaction(this.ledger.db, () => {
@@ -1037,7 +1047,7 @@ export class Autopilot {
           })();
         this.ledger.appendEvent({ ts: nowMs, entityType: 'task', entityId: task.taskId, taskId: task.taskId, fencingToken: running.fencingToken,
           eventType: 'task.dispatched', payload: { dispatchId: worker.dispatchId, runId: worker.runId ?? null, provider: effectiveProvider,
-            model: effectiveModel, effort: plan.effort ?? null, routeSource: route.source, fallbackFrom: route.fallbackFrom ?? null,
+            model: effectiveModel, effort: effectiveEffort, routeSource: route.source, fallbackFrom: route.fallbackFrom ?? null,
             executionEnvironment: task.executionEnvironment, kind: spec.kind, branch, worktreePath, baseBranch: effectiveBaseBranch,
             baseCommit: effectiveBaseCommit, attempt, ...(baseline ? { baseline } : {}),
             ...(adopted ? { adopted: true, adoptedFromExecutionId: adopted.previous.executionId, adoptedFromFencingToken: adopted.previous.executionToken } : {}) } });
@@ -1078,6 +1088,7 @@ export class Autopilot {
         summary: {
           startError: message(error),
           outcomeUnknown: true,
+          effort: plan.effort ?? null,
           worktreeName: `ak-${slug(task.taskId)}-${plan.task.fencingToken}`,
         } }, credentials);
       return;
@@ -1592,13 +1603,21 @@ export class Autopilot {
         const reviewStartedAt = this.clock();
         let dispatchedWorker: OrcaWorkerHandle | undefined;
         let settledInfo: ReviewSettlementInfo | undefined;
+        let effectiveEffort = effort ?? null;
         const reviewer = make({ ...base, ...(model ? { model } : {}), ...(effort ? { effort } : {}),
           ...(sameProviderFallback ? { sameProviderFallback: true } : {}),
+          onEffortFallback: (fallback, rejection) => {
+            this.state.recordLeasedTaskEvent(task.taskId, 'task.effort_downgraded', {
+              stage: 'review', provider: candidate, model: model ?? null,
+              from: effectiveEffort, to: fallback, reason: message(rejection),
+            }, this.credentials(task));
+            effectiveEffort = fallback;
+          },
           onDispatched: (worker) => {
             dispatchedWorker = worker;
             this.ledger.appendEvent({ ts: this.clock(), entityType: 'task',
               entityId: task.taskId, taskId: task.taskId, fencingToken: task.fencingToken, eventType: 'verify.review_dispatched',
-              payload: { reviewer: candidate, environment, model: model ?? null, effort: effort ?? null, dispatchId: worker.dispatchId, runId: worker.runId ?? null, headCommit, sameProviderFallback } });
+              payload: { reviewer: candidate, environment, model: model ?? null, effort: effectiveEffort, dispatchId: worker.dispatchId, runId: worker.runId ?? null, headCommit, sameProviderFallback } });
           },
           onSettled: (info) => { settledInfo = info; } });
         try {
@@ -1628,7 +1647,7 @@ export class Autopilot {
               attempt: index + 1,
               provider: candidate,
               model: model ?? null,
-              effort: effort ?? null,
+              effort: effectiveEffort,
               workflowMode: base.spec.workflowMode ?? null,
               outcome: reviewOutcome,
               exitCode: result.decision === 'approve' || result.decision === 'reject' ? 0 : null,
@@ -1681,7 +1700,7 @@ export class Autopilot {
               attempt: index + 1,
               provider: candidate,
               model: model ?? null,
-              effort: effort ?? null,
+              effort: effectiveEffort,
               workflowMode: base.spec.workflowMode ?? null,
               outcome: 'failed',
               exitCode: null,

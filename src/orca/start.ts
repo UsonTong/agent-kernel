@@ -19,6 +19,7 @@ export type WorkerStartRequest = {
   taskTitle?: string;
   model?: string;
   effort?: string;
+  onEffortFallback?: (effort: 'high', rejection: OrcaCommandError) => void;
   startTimeoutMs?: number;
   setup?: 'run' | 'skip' | 'inherit';
   keepOpen?: boolean;
@@ -212,6 +213,19 @@ export interface StartRecoveryOptions {
   retryDelayMs: number;
 }
 
+export class OrcaEffortRejectedError extends OrcaCommandError {}
+
+function rejectedEffort(error: unknown, effort: string | undefined, receipts: readonly OrcaRecord[]): error is OrcaCommandError {
+  if (!effort || !(error instanceof OrcaCommandError) || error.failure.timedOut) return false;
+  if (receipts.some((row) => row.dispatchId || row.failedStage || row.applied === true || row.requestId
+    || row.state === 'pending' || row.state === 'completed')) return false;
+  const value = effort.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (new RegExp(`\\bdoes not support effort\\s+["']?${value}(?=$|[\\s"'.,;:)\\]])`, 'i').test(error.message)) return true;
+  return error.code === 'invalid_argument' && new RegExp(
+    `\\b(?:invalid|unsupported|unknown|unrecognized)\\s+(?:--)?effort\\b|\\b(?:--)?effort\\b(?:\\s+["']?${value}["']?)?\\s+(?:is\\s+)?(?:invalid|unsupported|not supported|must be one of)\\b|\\binvalid value\\s+["']?${value}["']?\\s+for\\s+["']?--effort\\b`, 'i',
+  ).test(error.message);
+}
+
 export async function startWithRecovery(
   run: RunOrca, args: readonly string[], request: WorkerStartRequest, options: StartRecoveryOptions,
 ): Promise<OrcaWorkerHandle> {
@@ -231,6 +245,10 @@ export async function startWithRecovery(
     } catch (error) {
       if (error instanceof OrcaWorkerBlockedError) throw error;
       if (error instanceof OrcaCommandError) receipts = evidence(error.failure.response);
+      // A validation rejection on the first call is definitive. Preserve recovery for any mutation evidence.
+      if (attempt === 1 && rejectedEffort(error, request.effort, receipts)) {
+        throw new OrcaEffortRejectedError(error.code, error.message, error.failure);
+      }
       const code = error instanceof OrcaUnavailableError ? record(error.cause)?.code : undefined;
       if (receipts.length === 0 && (code === 'ENOENT' || code === 'EACCES')) throw error;
       failure = error;
