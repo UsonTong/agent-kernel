@@ -193,18 +193,30 @@ export class Planner {
         AND event_type='request.clarification_answered' ORDER BY seq`).all(r.id).map(row => JSON.parse(String(row.payload_json)));
       const spec = plannerBrief(r, readMemory(docsDir, project.id), history);
       if (!fenced(this.ledger, r, this.now(), () => true)) return;
-      this.runMeta.set(this.runKey(r), {
+      const runMeta = {
         startedAt: this.now(),
         model: choice.model ?? null,
         effort: choice.effort ?? null,
         fallbackFrom: choice.fallbackFrom ?? null,
-      });
+      };
+      this.runMeta.set(this.runKey(r), runMeta);
       starting = true;
       const worker = await orca.startWorker({
         taskId: 'planner:' + r.id, fencingToken: r.token, agent: choice.provider,
         ...(choice.model ? { model: choice.model } : {}), ...(choice.effort ? { effort: choice.effort } : {}),
         worktree: 'new-top-level', repo: 'id:' + repo, baseBranch: base, name,
         taskTitle: 'Planner ' + r.id, spec, setup: 'skip', startTimeoutMs: 90_000, keepOpen: true,
+        onEffortFallback: (effort, rejection) => {
+          const now = this.now();
+          const recorded = fenced(this.ledger, r, now, () => {
+            requestEvent(this.ledger, r.id, now, 'request.effort_downgraded', {
+              provider: choice.provider, model: runMeta.model, from: runMeta.effort, to: effort, reason: rejection.message.slice(0, 2000),
+            });
+            return true;
+          });
+          if (!recorded) throw new Unavailable('Planner lease expired before effort fallback');
+          runMeta.effort = effort;
+        },
       });
       starting = false;
       r.dispatch = worker.dispatchId;

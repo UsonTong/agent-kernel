@@ -303,6 +303,15 @@ export class TaskStateMachine {
     });
   }
 
+  recordLeasedTaskEvent(taskId: string, eventType: string, payload: JsonValue, opts: LeaseWriteOptions): void {
+    writeTransaction(this.ledger.db, () => {
+      const nowMs = timestamp(opts.nowMs);
+      const task = this.getTask(taskId);
+      assertLease(task, opts, nowMs);
+      this.appendTaskEvent({ ...task, updatedAt: nowMs }, eventType, payload);
+    });
+  }
+
   /** Settles a prior outcome-unknown starting execution and adopts its live worker under the current lease. */
   adoptExecution(
     taskId: string,

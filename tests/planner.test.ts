@@ -4,7 +4,7 @@ import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { KernelApiService } from '../src/api/service.js';
-import { Autopilot, createKernelApiServer, Ledger, recordProviderCooldown, TaskStateMachine,
+import { Autopilot, createKernelApiServer, Ledger, OrcaCommandError, recordProviderCooldown, TaskStateMachine,
   type AutopilotOrca, type WorkerStartRequest, type OrcaWorkerEvent } from '../src/index.js';
 import { writeDoc, readMemory, flushMemory } from '../src/planner/memory.js';
 import { migratePlanner } from '../src/planner/schema.js';
@@ -317,6 +317,28 @@ test('pending memory survives a failed write and replay after rename is idempote
   save();
   flushMemory(f.ledger);
   assert.equal(f.api.getProjectMemory('test').state.split('replay note').length,2);
+});
+
+test('planner records an effort downgrade against the active request', async t => {
+  const f = fixture(t);
+  writeFileSync(join(f.root, 'settings.json'), JSON.stringify({ roles: {
+    planner: { agent: 'antigravity', model: 'gemini-helium', effort: 'xhigh' },
+  } }));
+  const start = f.orca.startWorker;
+  const rejection = new OrcaCommandError('invalid_argument', 'Model does not support effort xhigh');
+  f.orca.startWorker = async (request) => {
+    assert.equal(request.effort, 'xhigh');
+    assert.ok(request.onEffortFallback);
+    request.onEffortFallback('high', rejection);
+    return start({ ...request, effort: 'high' });
+  };
+  const id = f.submit();
+  await f.tick();
+  assert.equal(f.starts[0]?.effort, 'high');
+  const event = f.ledger.db.prepare("SELECT payload_json AS payload FROM events WHERE entity_id = ? AND event_type = 'request.effort_downgraded'").get(id);
+  assert.deepEqual(JSON.parse(String(event?.payload)), {
+    provider: 'antigravity', model: 'gemini-helium', from: 'xhigh', to: 'high', reason: rejection.message,
+  });
 });
 
 test('planner fallback resolves model and effort from council when backend and frontend use the cooling provider', async t => {

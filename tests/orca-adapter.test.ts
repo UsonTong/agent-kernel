@@ -100,6 +100,14 @@ test('execFile runner removes inherited ORCA variables and parses warned JSON an
       console.log(JSON.stringify({ ok: false, error: { code: 'fixture_error', message: 'recorded failure' } }));
       process.exitCode = 7;
     `]), (error) => error instanceof OrcaCommandError && error.code === 'fixture_error' && error.failure.exitCode === 7);
+    await assert.rejects(runner.run(['-e', `
+      console.error('error: invalid_argument: Agent antigravity model gemini-helium does not support effort xhigh');
+      process.exitCode = 1;
+    `]), { code: 'invalid_argument', message: 'Agent antigravity model gemini-helium does not support effort xhigh' });
+    await assert.rejects(runner.run(['-e', `
+      console.error('Agent antigravity model gemini-helium does not support effort xhigh');
+      process.exitCode = 1;
+    `]), { code: 'command_failed', message: 'Agent antigravity model gemini-helium does not support effort xhigh' });
   } finally {
     for (const [name, value] of previous) {
       if (value === undefined) delete process.env[name];
@@ -146,6 +154,65 @@ test('uses the already-created dispatch after a failed first call and coalesces 
   assert.equal((await adapter.startWorker(requestedWorker)).dispatchId, 'ctx_target');
   await assert.rejects(adapter.startWorker({ ...requestedWorker, agent: 'claude' }), { code: 'start_request_changed' });
   runner.assertFinished();
+});
+
+test('passes xhigh through and coalesces the one high fallback under a different request ID', async () => {
+  const request = { ...requestedWorker, agent: 'antigravity', model: 'gemini-helium', effort: 'xhigh' };
+  const rejection = new OrcaCommandError('invalid_argument', 'Agent antigravity model gemini-helium does not support effort xhigh');
+  let firstArgs: readonly string[] = [];
+  const { adapter, runner } = adapterFor([mailbox,
+    { command: 'orchestration worker-start', reply: rejection, inspect: (args) => { firstArgs = args; } },
+    { command: 'orchestration worker-start', reply: worker, inspect: (args) => {
+      assert.equal(argument(firstArgs, '--effort'), 'xhigh');
+      assert.equal(argument(firstArgs, '--model'), 'gemini-helium');
+      assert.ok(argument(firstArgs, '--retry-request'));
+      assert.notEqual(argument(args, '--retry-request'), argument(firstArgs, '--retry-request'));
+      const expected = [...firstArgs];
+      expected[expected.indexOf('--effort') + 1] = 'high';
+      expected[expected.indexOf('--retry-request') + 1] = argument(args, '--retry-request')!;
+      assert.deepEqual(args, expected);
+    } },
+  ], { startRequestMode: 'caller-id' });
+  const fallbacks: string[] = [];
+  const start = { ...request, onEffortFallback: (effort: string) => { fallbacks.push(effort); } };
+  const pair = await Promise.all([adapter.startWorker(start), adapter.startWorker(start)]);
+  assert.equal(pair[0].dispatchId, worker.dispatchId);
+  assert.deepEqual(pair[0], pair[1]);
+  assert.deepEqual(fallbacks, ['high']);
+  runner.assertFinished();
+});
+
+test('keeps accepted xhigh, surfaces a rejected high, and does not fall back after an ambiguous start', async () => {
+  const request = { ...requestedWorker, effort: 'xhigh', onEffortFallback: () => assert.fail('Unexpected fallback') };
+  const accepted = adapterFor([mailbox, { command: 'orchestration worker-start', reply: worker,
+    inspect: (args) => assert.equal(argument(args, '--effort'), 'xhigh') }]);
+  await accepted.adapter.startWorker(request);
+  accepted.runner.assertFinished();
+
+  const rejected = adapterFor([mailbox,
+    { command: 'orchestration worker-start', reply: new OrcaCommandError('invalid_argument', "invalid value 'xhigh' for '--effort <EFFORT>'") },
+    { command: 'orchestration worker-start', reply: new OrcaCommandError('invalid_argument', 'Model does not support effort high') },
+  ]);
+  const fallbacks: string[] = [];
+  await assert.rejects(rejected.adapter.startWorker({ ...request, onEffortFallback: (effort) => { fallbacks.push(effort); } }),
+    { code: 'invalid_argument', message: 'Model does not support effort high' });
+  assert.deepEqual(fallbacks, ['high']);
+  rejected.runner.assertFinished();
+
+  for (const error of [
+    new OrcaCommandError('invalid_argument', 'Invalid model for this agent'),
+    new OrcaCommandError('invalid_argument', 'Model does not support effort xhigh', { timedOut: true }),
+    new OrcaCommandError('invalid_argument', 'Model does not support effort xhigh', {
+      response: { error: { data: { requestId: 'orca-pending' } } },
+    }),
+  ]) {
+    const ambiguous = adapterFor([mailbox, { command: 'orchestration worker-start', reply: error },
+      ...(error.failure.response ? [{ command: 'orchestration request-show', reply: { state: 'completed', receipt: worker } }] : []),
+    ]);
+    if (error.failure.response) assert.equal((await ambiguous.adapter.startWorker(request)).dispatchId, worker.dispatchId);
+    else await assert.rejects(ambiguous.adapter.startWorker(request), OrcaStartOutcomeUnknownError);
+    ambiguous.runner.assertFinished();
+  }
 });
 
 test('replays a pending receipt with the exact Orca-generated request ID', async () => {

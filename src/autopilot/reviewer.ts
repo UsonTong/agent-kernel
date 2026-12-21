@@ -43,6 +43,7 @@ export interface ReviewContext {
   branch: string;
   model?: string;
   effort?: string;
+  onEffortFallback?: WorkerStartRequest['onEffortFallback'];
   sameProviderFallback?: boolean;
   timeoutMs: number;
   /** Interval between non-blocking mailbox peeks while waiting for the reviewer. */
@@ -193,6 +194,7 @@ export function createOrcaReviewer(orca: ReviewOrca, context: ReviewContext): Cr
       taskId, fencingToken: context.fencingToken,
       agent: request.reviewerProvider, worktree: context.worktreeSelector,
       ...(context.model ? { model: context.model, ...(context.effort ? { effort: context.effort } : {}) } : {}),
+      ...(context.onEffortFallback ? { onEffortFallback: context.onEffortFallback } : {}),
       startTimeoutMs: 90_000, taskTitle: `Review ${context.taskId}`, spec,
     });
     let target = worker.dispatchId;
