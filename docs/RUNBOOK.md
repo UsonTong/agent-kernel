@@ -1,0 +1,58 @@
+# Windows V2 运维急救卡
+
+## 前台掉线、派活卡住
+
+1. 在本机运行 `Test-NetConnection 127.0.0.1 -Port 7420`，再通过 `project-queue` 调用 MCP `kernel_status`。端口可达而 MCP 失败时，核对 MCP Bridge 的环回地址及凭据配置。排障输出一律脱敏。
+2. 若本机正常而厂商请求超时，检查 FlClash TUN 虚拟网卡状态、默认路由、DNS 和分流。用 `Resolve-DnsName` 和 `Test-NetConnection -Port 443` 检查受影响厂商的域名和端口。确保本机环回由本地处理，再区分代理连通性、厂商故障和身份验证问题。
+3. 若环回不通，用 `Get-ScheduledTask -TaskName AgentKernelWinV2` 和 `Get-ScheduledTaskInfo -TaskName AgentKernelWinV2` 检查状态、上次结果和下次触发时间。启动脚本在进程退出后等待 3 秒再拉起。计划任务每 5 分钟执行保活巡检，两者均在生产部署侧。对照 `%LOCALAPPDATA%\agent-kernel\logs\kernel-win-v2.log` 和任务计划程序历史定位反复退出。
+4. 若服务正常而队列不动，先看项目开关、依赖、路径锁、资源锁、并发配额和待决卡，再核对 provider 冷却及运行环境。手动停启生产服务属于授权维护操作。
+
+## SQLite 备份、恢复和补采
+
+生产账本默认位于 `%LOCALAPPDATA%\agent-kernel\ledger.sqlite`。变更 schema 前先用 SQLite 一致性快照备份。运行中的账本使用 WAL，直接复制主文件可能漏掉已提交事务。构建后从仓库根目录执行，先为备份和恢复目标准备独立目录。
+
+```powershell
+$ledger = Join-Path $env:LOCALAPPDATA 'agent-kernel\ledger.sqlite'
+$snapshot = 'D:/backups/agent-kernel/ledger-before-change.sqlite'
+$restored = 'D:/backups/agent-kernel/restore-check.sqlite'
+@'
+import { restoreFromBackup, verifyBackup } from './dist/src/index.js';
+const [, , ledger, snapshot, restored] = process.argv;
+console.log(restoreFromBackup(ledger, snapshot));
+const result = verifyBackup(snapshot);
+if (result.integrityCheck.join(',') !== 'ok') throw new Error('Backup integrity check failed');
+console.log(restoreFromBackup(snapshot, restored));
+'@ | node --input-type=module - "$ledger" "$snapshot" "$restored"
+```
+
+备份和恢复命令均要求目标文件尚不存在，并对产物做 `PRAGMA integrity_check`。验证结果应只有 `ok`。只读基线可用于复核恢复副本。实际切换安排在授权维护窗口，先停止写入并保留故障库及其 WAL/SHM，再切换到验证后的账本，复核健康和任务状态。
+
+需补采时用能读取本机 Orca 与厂商会话记录的 Windows 用户执行。命令会更新匹配到真实记录的 `unavailable` 行，先备份再运行。CC Switch 导入延迟时可在导入后重跑。
+
+```powershell
+node dist/src/cli.js backfill-usage --db "$ledger"
+node dist/src/cli.js usage-report --db "$ledger" --format json
+```
+
+PowerShell 使用 `npm.cmd`，避免命中受执行策略限制的 `npm.ps1`。依赖安装使用 `pnpm install --ignore-scripts`。
+
+## 四项只读基线
+
+```powershell
+npm.cmd run baseline
+npm.cmd run baseline -- --db "$restored" --limit 20 --json
+```
+
+默认读取本机生产账本最近 10 条已结束任务，按 `tasks.updated_at` 倒序，时间相同按 ID 倒序。样本包含 `done`、`failed` 和 `cancelled`。脚本打开只读连接并在同一读事务中取样。
+
+1. 一次通过率以 `done` 且 `rework_count = 0` 的任务数除以已结束样本数。
+2. 平均返工是全部样本的 `rework_count` 均值。失败率是 `failed` 占样本的比例，取消独立计数。
+3. 耗时从任务最早的 `executions.started_at` 到终态 `tasks.updated_at`，包含执行之间的等待，排除首次派发前的排队。缺执行记录或时间无效时标为缺失，均值只用可用样本。
+4. `coding`、`rework`、`verify`、`review` 分别对已采集且有 `total_tokens` 的步骤求均值。占比除以四环节的已知 Token 总量。逐环节核对可用、`unavailable` 和总量字段缺失的样本数。无分母的指标用 `null` 或“无可用数据”。
+
+## 每两周只读瘦身审计
+
+- 固定样本口径并保存四项快照，对比一次通过率、返工与失败、耗时、Token 占比和用量覆盖率。
+- 检查新增规则是否关联真实事故和 ADR，记录受影响路径、实际触发与误伤。核对 Prose 是否先记录了适用边界、验收及回滚，再进入 Code。
+- 检查已满 14 天的试用规则。按收益和误伤提出保留、缩小或回滚建议。
+- 检查重复门禁、空转步骤、过期兼容配置和高耗低收益环节，列出证据与候选改动。审计仅产出报告，处置走独立变更。

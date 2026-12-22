@@ -466,7 +466,7 @@ test('independent temp Windows-native daemon starts cleanly and serves /health, 
 test('cutover-to-windows-v2.ps1 -DryRun and rollback-to-wsl-v1.ps1 -DryRun parse and pass without touching live system', async (t) => {
   const cutoverScript = join(process.cwd(), 'scripts', 'cutover-to-windows-v2.ps1');
   const rollbackScript = join(process.cwd(), 'scripts', 'rollback-to-wsl-v1.ps1');
-  const soulDoc = join(process.cwd(), 'docs', 'cutover-bot3-soul-patch.md');
+  const soulDoc = join(process.cwd(), 'docs', 'archive', 'cutover-bot3-soul-patch.md');
   assert.equal(existsSync(cutoverScript), true);
   assert.equal(existsSync(rollbackScript), true);
   assert.equal(existsSync(soulDoc), true);

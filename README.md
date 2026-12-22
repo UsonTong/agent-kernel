@@ -1,8 +1,15 @@
 # agent-kernel
 
-无头编排内核：自写薄调度员 + SQLite 账本，执行交给 Orca，运行于 WSL2。
+Windows 原生无头多 Agent 编排内核 V2。内核用 SQLite 记账，由 Orca 执行任务。
 
-方案与任务计划：C:\Users\SC990785\Documents\UT\研究报告\2026-12-11_无头编排内核_最终方案与任务计划.md
+## 文档导航
+
+- [AGENTS.md](AGENTS.md) 接手地图、源码入口与提交前验货
+- [ARCHITECTURE.md](docs/ARCHITECTURE.md) Windows V2 现行架构
+- [DECISIONS.md](docs/DECISIONS.md) 核心决策及回滚方式
+- [RUNBOOK.md](docs/RUNBOOK.md) 排障、备份与基线对账
+
+下文章节保留接口说明和兼容实现细节。涉及 WSL 试点的部署示例供历史回溯，现行操作见运维急救卡。
 
 ## 无头规划与项目档案
 
@@ -92,7 +99,7 @@ Linux 测试需要可用的 `unshare -Urn` 和 Python 3。将 Vitest CLI 和装�
 
 跨模型审查只在 `--spec` 发送短指令、提交号和文件路径。完整材料在审查收尾时清理。Linux 的 `kernel` 服务账号通过 `setfacl` 向 `agent`（可用 `KERNEL_REVIEW_READER` 指定）开放 `/dev/shm` 下单个临时文件的只读权限，兼容 systemd 的 `PrivateTmp`。Windows 目标复用 `KERNEL_WINDOWS_TARGETS` 中的交换目录及其默认 ACL，经 `\\wsl.localhost` 读取。
 
-验收命令无法启动或超时时，内核记录 `task.verification_environment_failed` 并开决策卡。修好环境后可选“重跑审查”，对原提交重跑验收和审查，返工次数保持原值。项目契约可用 `externalVerification` 列出由项目经理补验的项目，审查员能看到该清单。Halo 的分工和原 Windows 命令见 [试点记录](docs/phase3-pilot.md#halo-的-wsl-验收与-windows-补验)。
+验收命令无法启动或超时时，内核记录 `task.verification_environment_failed` 并开决策卡。修好环境后可选“重跑审查”，对原提交重跑验收和审查，返工次数保持原值。项目契约可用 `externalVerification` 列出由项目经理补验的项目，审查员能看到该清单。Halo 的分工和原 Windows 命令见 [试点记录](docs/archive/phase3-pilot.md#halo-的-wsl-验收与-windows-补验)。
 
 契约可用 `externalTestDirectories` 指定只由项目经理补验的测试源码目录。WSL 检查、指纹校验和源码审查全部通过后，内核为新增但尚未执行的外部测试开卡。选择“交付到原仓库，标注待项目经理在 Windows 补验”后，`task.completed` 标注 `deliveryStatus=pending_external_verification` 并列出 `pendingExternalTests`。任务的验收判决仍为未验证。
 

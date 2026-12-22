@@ -49,7 +49,7 @@ cd ~/wt && claude -p "Reply with exactly: OK"
 
 如果报 TLS 或证书错误（中转用的是 IP 加 https），先看 Windows 端是怎么信任这张证书的。不要直接关掉证书校验；需要时把 CA 证书放进 `/usr/local/share/ca-certificates/` 并执行 `sudo update-ca-certificates`（这一步要在 sc 用户下用 sudo），或者在 agent-env 里加一行 `NODE_EXTRA_CA_CERTS=/path/ca.pem`。
 
-> 失败分类器的备注：这里 Claude 用的是 API key，限流时返回 HTTP 429 / `rate_limit_error`，不会出现订阅那种 "usage limit reached"。详见 `docs/notes-for-kernel.md`。
+> 失败分类器的备注：这里 Claude 用的是 API key，限流时返回 HTTP 429 / `rate_limit_error`，不会出现订阅那种 "usage limit reached"。详见 [历史试点记录](../docs/archive/notes-for-kernel.md)。
 
 ## 2. Codex（ChatGPT 账号，设备码登录）
 
