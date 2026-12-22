@@ -545,7 +545,7 @@ test('cutover-to-windows-v2.ps1 -DryRun and rollback-to-wsl-v1.ps1 -DryRun parse
   assert.equal(cutoverReport.launcherPreviewEnv.KERNEL_AUTOPILOT_REVIEWERS, 'claude,antigravity,codex');
   assert.equal(cutoverReport.launcherPreviewEnv.KERNEL_AUTOPILOT_FALLBACK_PROVIDERS, 'codex,claude,antigravity');
   assert.equal(cutoverReport.launcherPreviewEnv.KERNEL_AUTOPILOT_ALLOW_SAME_PROVIDER_REVIEW_FALLBACK, '1');
-  assert.equal(cutoverReport.launcherPreviewEnv.KERNEL_AUTOPILOT_MAX_PER_PROVIDER, '3');
+  assert.equal(cutoverReport.launcherPreviewEnv.KERNEL_AUTOPILOT_MAX_PER_PROVIDER, '10');
   assert.equal(cutoverReport.runtimeSyncCheck.ok, true);
   assert.ok(cutoverReport.runtimeSyncCheck.syncedDeps.includes('zod'));
 

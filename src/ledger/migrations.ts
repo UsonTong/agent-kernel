@@ -361,5 +361,15 @@ export function migrate(database: DatabaseSync): void {
         database.exec('ALTER TABLE projects ADD COLUMN autopilot_enabled INTEGER NOT NULL DEFAULT 0 CHECK (autopilot_enabled IN (0, 1))');
       }
     }
+    const taskColumns = database.prepare('PRAGMA table_info(tasks)').all().map((column) => column.name);
+    if (!taskColumns.length) return;
+    if (!taskColumns.includes('fanout_parent_id')) {
+      database.exec('ALTER TABLE tasks ADD COLUMN fanout_parent_id TEXT REFERENCES tasks(id)');
+    }
+    if (!taskColumns.includes('fanout_depth')) {
+      database.exec(`ALTER TABLE tasks ADD COLUMN fanout_depth INTEGER NOT NULL DEFAULT 0
+        CHECK ((fanout_depth = 0 AND fanout_parent_id IS NULL) OR (fanout_depth = 1 AND fanout_parent_id IS NOT NULL))`);
+    }
+    database.exec('CREATE INDEX IF NOT EXISTS tasks_fanout_parent ON tasks(fanout_parent_id)');
   });
 }

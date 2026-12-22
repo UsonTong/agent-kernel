@@ -60,11 +60,14 @@ export function parseTaskSpec(spec: JsonValue, title: string): TaskSpec {
   const verifyProfile: VerifyProfile = workflowMode
     ? (workflowMode === 'v0_direct' ? 'fast' : 'standard')
     : (data.verifyProfile === 'fast' ? 'fast' : 'standard');
+  const constraints = list(data.constraints);
+  const ownedPaths = list(data.ownedPaths);
+  if (ownedPaths.length) constraints.push(`Write only within these owned paths: ${ownedPaths.join(', ')}.`);
   return {
     kind: kind(data.kind) ?? kind(data.category) ?? 'backend',
     goal: text(data.goal) ?? text(data.description) ?? title,
     acceptance: list(data.acceptance),
-    constraints: list(data.constraints),
+    constraints,
     ...(provider ? { provider } : {}),
     ...(model ? { model } : {}),
     ...(effort ? { effort } : {}),

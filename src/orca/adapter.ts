@@ -12,6 +12,7 @@ export interface OrcaAdapterOptions {
   environment?: string;
   expectedVersion?: string;
   mailboxWorktree?: string;
+  mailboxFolder?: string;
   mailboxTitle?: string;
   startRequestMode?: StartRequestMode;
   maxStartAttempts?: number;
@@ -57,6 +58,10 @@ export interface OrcaWorkerOutput {
 
 const replayOnlyCapability = 'orchestration.replay-only-retry.v1';
 const watchedTypes = 'worker_done,escalation,question';
+
+function comparableRepoPath(path: string): string {
+  return /^[A-Za-z]:[\\/]|^\\\\/.test(path) ? path.replaceAll('\\', '/').toLowerCase() : path;
+}
 
 function validInteger(value: number, name: string, min = 1): number {
   if (!Number.isSafeInteger(value) || value < min) throw new RangeError(`${name} must be an integer >= ${min}`);
@@ -155,7 +160,9 @@ export class OrcaAdapter {
       }
       return this.mailbox.handle;
     }
-    const handle = this.command(['terminal', 'create', '--worktree', worktreeSelector, '--title', this.options.mailboxTitle ?? 'kernel-mailbox'])
+    const folder = this.options.mailboxFolder;
+    const ready = folder && worktreeSelector === `path:${folder}` ? this.registerFolder(folder) : Promise.resolve();
+    const handle = ready.then(() => this.command(['terminal', 'create', '--worktree', worktreeSelector, '--title', this.options.mailboxTitle ?? 'kernel-mailbox']))
       .then((result) => {
         const value = string(record(result.terminal)?.handle);
         if (!value) throw new OrcaCommandError('invalid_response', 'Orca terminal create did not return a terminal handle');
@@ -288,10 +295,18 @@ export class OrcaAdapter {
     const repos = Array.isArray(result.repos) ? result.repos : [];
     for (const row of repos) {
       const repo = record(row);
-      if (repo?.path === repoPath && string(repo.id)
-        && (!selector || selector === 'id:' + repo.id || selector === 'name:' + (repo.displayName ?? repo.name))) return string(repo.id);
+      if (!repo) continue;
+      const path = string(repo.path);
+      const id = string(repo.id);
+      if (path && id && comparableRepoPath(path) === comparableRepoPath(repoPath)
+        && (!selector || selector === 'id:' + id || selector === 'name:' + (repo.displayName ?? repo.name))) return id;
     }
     return undefined;
+  }
+
+  async registerFolder(path: string): Promise<void> {
+    if (await this.findRepoId(path)) return;
+    await this.command(['repo', 'add', '--kind', 'folder', '--path', path]);
   }
 
   /** Reuses a mailbox terminal from an earlier kernel process when Orca still knows it. */

@@ -52,6 +52,7 @@ class FakeOrca implements AutopilotOrca {
   readonly stopped: string[] = [];
   readonly released: string[] = [];
   readonly worktrees = new Map<string, string>();
+  readonly folders: string[] = [];
   reviewDecision: 'APPROVE' | 'REJECT' = 'APPROVE';
   readonly reviewReplies = new Map<string, { type?: OrcaWorkerEvent['type']; subject?: string; body: string; outcome?: string }>();
   readonly blockedAgents = new Set<string>();
@@ -63,6 +64,7 @@ class FakeOrca implements AutopilotOrca {
   constructor(readonly repo: string, readonly root: string) {}
 
   async findRepoId(): Promise<string> { return 'repo-1'; }
+  async registerFolder(path: string): Promise<void> { this.folders.push(path); }
 
   async startWorker(request: WorkerStartRequest): Promise<OrcaWorkerHandle> {
     // Mirrors OrcaAdapter: one start request per [taskId, fencingToken] key.
@@ -96,6 +98,14 @@ class FakeOrca implements AutopilotOrca {
           body: `${REVIEW_MARKER}${this.reviewDecision}\nChecked the diff.`, payload: { dispatchId, outcome: 'succeeded' } });
       }
       return { dispatchId, runId: 'run_1', requestId: undefined, terminalHandle: undefined, worktree: request.worktree, state: 'ready' };
+    }
+    if (request.worktree?.startsWith('path:')) {
+      const path = request.worktree.slice(5);
+      assert.ok(this.folders.includes(path));
+      assert.ok(!existsSync(join(path, '.git')));
+      assert.equal(request.repo, undefined);
+      assert.equal(request.baseBranch, undefined);
+      return { dispatchId, runId: 'run_scratch', requestId: undefined, terminalHandle: undefined, worktree: path, state: 'ready' };
     }
     const path = join(this.root, 'wt', request.name!);
     git(this.repo, 'worktree', 'add', '--quiet', '-b', request.name!, path, request.baseBranch!);
@@ -172,6 +182,52 @@ async function waitUntil(done: () => boolean, description: string): Promise<void
     assert.ok(Date.now() < deadline, description);
     await delay(10);
   }
+}
+
+test('autopilot runs adhoc scratch without a Git repository or verify commands', async (t) => {
+  const f = fixture(t);
+  f.service.enqueueTask({ id: 'scratch', title: 'Prepare a report', workspaceKind: 'scratch', workflowMode: 'v0_direct' });
+  f.ledger.db.prepare("UPDATE projects SET repo_path=? WHERE id='adhoc'").run(join(f.root, 'scratch-root'));
+  const environment = process.platform === 'win32' ? 'win-native' : 'wsl-local';
+  const autopilot = f.make(f.orca, { projectIds: ['adhoc'], localEnvironment: environment });
+  assert.deepEqual((await pass(autopilot)).dispatched, ['scratch']);
+  assert.equal(f.status('scratch').status, 'running');
+  f.orca.post('ctx_1', 'worker_done', 'Report saved in report.md');
+  await pass(autopilot);
+  assert.equal(f.status('scratch').status, 'done');
+  assert.deepEqual(f.orca.released, ['ctx_1']);
+  assert.equal(f.ledger.db.prepare("SELECT status FROM executions WHERE task_id='scratch'").get()?.status, 'completed');
+  assert.equal(f.ledger.db.prepare("SELECT count(*) AS n FROM step_token_usage WHERE task_id='scratch'").get()?.n, 1);
+});
+
+for (const command of ['check', 'worker-show']) {
+  test(`a pending Orca ${command} timeout does not hold new claims`, async (t) => {
+    const f = fixture(t);
+    let enter!: () => void;
+    let expire!: () => void;
+    const entered = new Promise<void>((resolve) => { enter = resolve; });
+    const timedOut = new Promise<void>((resolve) => { expire = resolve; });
+    const timeout = async () => {
+      enter();
+      await timedOut;
+      throw new OrcaCommandError('command_timeout', command);
+    };
+    const orca = Object.assign(f.orca, command === 'check' ? { peekRunMessages: timeout } : { showWorker: timeout });
+    const autopilot = f.make(orca);
+    f.enqueue('first', 'p1');
+    await pass(autopilot);
+    const maintenance = autopilot.tick();
+    try {
+      await entered;
+      f.enqueue('other', 'p2');
+      assert.deepEqual((await autopilot.tick()).dispatched, ['other']);
+    } finally {
+      expire();
+      await maintenance;
+      await autopilot.idle();
+    }
+    assert.equal(f.status('other').status, 'running');
+  });
 }
 
 test('dispatches other projects in one pass during clean acceptance and cross-model review', async (t) => {
@@ -993,7 +1049,7 @@ test('waits for a reviewer with spaced non-blocking peeks and parses its decisio
   assert.equal(parseReviewReply({ ...reply, body: 'example REVIEW_DECISION=APPROVE' }).decision, 'unavailable');
 });
 
-test('reads the autopilot switch with proj-e2e-sandbox as the default', () => {
+test('reads the autopilot switch with scratch and sandbox projects enabled by default', () => {
   assert.deepEqual(readAutopilotConfig({}).projectIds, [...DEFAULT_AUTOPILOT_PROJECTS]);
   assert.deepEqual(readAutopilotConfig({ KERNEL_AUTOPILOT_PROJECTS: 'off' }).projectIds, []);
   assert.deepEqual(readAutopilotConfig({ KERNEL_AUTOPILOT_PROJECTS: '' }).projectIds, []);

@@ -22,7 +22,7 @@ grill 首轮必须澄清。用 `list_decisions` 查询 `plan_clarification`，�
 
 ## 在线调整项目并发
 
-向 `POST /api/projects/:id/concurrency` 提交 `{"maxConcurrency":3}`，或调用 MCP 工具 `set_project_concurrency`，传入 `{"projectId":"aigc-canvas-studio","maxConcurrency":3}`。CLI 通过同一服务调整，使用 MCP 客户端配置。
+向 `PATCH /api/projects/:id` 提交 `{"maxConcurrency":6}`，也可同时提交 `autopilotEnabled` 更新项目的持久开关。已有的 `POST /api/projects/:id/concurrency` 和 MCP `set_project_concurrency` 仍可用。CLI 通过同一服务调整，使用 MCP 客户端配置。
 
 ```sh
 AGENT_KERNEL_CLIENT_CONFIG=/srv/kernel/client.json node dist/src/cli.js set-project-concurrency --project aigc-canvas-studio --max-concurrency 1
@@ -30,20 +30,38 @@ AGENT_KERNEL_CLIENT_CONFIG=/srv/kernel/client.json node dist/src/cli.js set-proj
 
 项目上限可设为 1 至 8 的整数。更新会写入 `project.concurrency_updated` 并唤醒调度器，保留既有租约和验收基线。调低上限后，调度器等待在途任务释放名额。实际派发仍受全局、provider 和待审积压限制。
 
+## 动态拆单
+
+向 `POST /api/tasks/:id/spawn-subtasks` 提交下列结构，或调用 MCP `spawn_subtasks` 并额外传入 `taskId`。
+
+```json
+{
+  "tasks": [
+    {"title": "整理访谈记录", "ownedPaths": ["reports/interviews.md"]},
+    {"title": "整理浏览器资料", "ownedPaths": ["reports/sources.md"], "resourceLock": "browser:jimeng"}
+  ],
+  "joinTask": {"title": "汇总两份报告"}
+}
+```
+
+拥有有效租约的运行中根任务可在同项目原子提交一批 1 至 8 个子任务。可选的 `joinTask` 等待全部子任务成功。返回 `taskIds`、`joinTaskId`、`edges` 和父任务谱系。子任务与汇总任务的 `fanoutDepth` 都为 1，再拆单返回 HTTP 400。根任务已有拆单批次时返回 HTTP 409。
+
+`ownedPaths` 接受相对路径，同项目的相同路径或父子目录会互斥。`resourceLock` 使用 `namespace:name`，同名资源跨项目互斥。通过父任务的取消接口可一并取消尚未结案的子任务与汇总任务。
+
 ## 自动派活（autopilot）
 
 常驻服务（`serve`）除 API 和对账循环外还启动自动派活循环：定时（默认 20 秒）跑一轮，`enqueue_task` / `POST /api/tasks` 入队和 `answer_decision` 答卡时立即再跑一轮。全程不需要手动命令，也绝不合并到默认分支。
 
-每轮按顺序做：
+每次唤醒都会续租并尝试领单。已有的 Orca 回收及收信仍可在后台运行：
 
 1. **续租**：给本循环持有的 claimed / running / verifying 任务续租（租约默认 15 分钟，剩一半时续）。
 2. **重启续跑**：上次进程中断在 verifying 的任务，按记录的分支和同一个 fencing token 重新验收；claimed 但没记下 dispatch 的任务退回 rework_queued。租约已过期的任务被回收并换新 token，旧 worker 由本循环停止、释放，执行记录记为 `reconciled_lost`。
 3. **回收**：用内核 mailbox 终端 `orchestration check --peek` 读本 Run 的 worker 消息，按消息 ID 去重（`autopilot.message_received`），只处理当前 token 的执行：
-   - `worker_done`（succeeded）→ running→verifying，跑验收关；
+   - `worker_done`（succeeded）→ 代码任务进入 verifying 并跑验收。采用 `v0_direct` 的 scratch 任务记入用量后直接完成，保留输出目录；
    - `question`（worker 的 `orchestration ask`），以及分类不出失败类型的 `escalation` → 开决策卡（`worker_question` / `worker_escalation`），任务保持 running 和租约；
    - `escalation` 或 `worker_done --outcome failed` → 按 `routing/failures.ts` 分类处理（见下）。
 4. **答卡**：答过的 worker 提问卡用 `orchestration reply --id <原消息>` 把答复发回同一个 worker；答过的升级卡按答复转 rework_queued（新 worker 从上次任务分支继续，答复作为指导写进说明）或 failed（答复含「失败/放弃/fail」或选第二项）。
-5. **派活**：`Scheduler` 按固定规则领取：全局写代码 ≤3、每项目 ≤ `max_concurrency`（默认 1）、待审积压（needs_decision 任务加 open 决策卡）≥2 时暂停派新活、每家 provider 默认同时 ≤2（`KERNEL_AUTOPILOT_MAX_PER_PROVIDER`，可设 1 至 3）。验收和审查按任务在后台执行，继续占用所在项目的名额；全局和 provider 的写代码名额按当前有效租约的 claimed / running 任务计算。
+5. **派活**：新项目从 `policy.json` 的 `defaultProjectConcurrency` 继承上限，可在线调整。并行领单同时受 `KERNEL_AUTOPILOT_MAX_GLOBAL_CODING`（默认 32）、`KERNEL_AUTOPILOT_MAX_PER_PROVIDER`（默认 10，可设 1 至 64）和 `KERNEL_AUTOPILOT_MAX_PENDING_REVIEW`（默认 32）约束。验收和审查继续占用所在项目的名额。
 
 ### 任务 spec 字段约定
 
@@ -120,7 +138,7 @@ worker_done 后在任务分支的最新提交上跑 `verifyCommit` 全套：有�
 
 | 环境变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `KERNEL_AUTOPILOT_PROJECTS` | `proj-e2e-sandbox` | 逗号分隔的项目 ID，只有这些项目会被自动派活。`off`、`none` 或空值关闭。 |
+| `KERNEL_AUTOPILOT_PROJECTS` | `proj-e2e-sandbox,adhoc` | 逗号分隔的项目 ID，与项目持久开关取并集。`off`、`none` 或空值清空环境名单。 |
 | `KERNEL_AUTOPILOT_INTERVAL_MS` | `20000` | 循环间隔。 |
 | `KERNEL_AUTOPILOT_LEASE_MS` | `900000` | 自动派活任务的租约。 |
 | `KERNEL_AUTOPILOT_WORKER_STALL_MS` | `1200000` | 编码 worker 无进展阈值，单位毫秒。 |
@@ -130,7 +148,9 @@ worker_done 后在任务分支的最新提交上跑 `verifyCommit` 全套：有�
 | `KERNEL_AUTOPILOT_ALLOW_SAME_PROVIDER_REVIEW_FALLBACK` | `false` | 设为 `1` 或 `true` 时，仅在全部异构审查器不可用（冷却/熔断或本轮均失败）且作者属于 `claude`/`antigravity`/`codex` 且未被排除时，启用全新独立只读同源应急审查会话（`grok` 始终排除；6 项确定性门禁不变）。 |
 | `KERNEL_AUTOPILOT_FALLBACK_PROVIDERS` | `codex,claude,antigravity` | 换家顺序。 |
 | `KERNEL_AUTOPILOT_DEFAULT_ROUTES` | 见上 | 项目没有路由时的默认路由。 |
-| `KERNEL_AUTOPILOT_MAX_PER_PROVIDER` | `2` | 每家同时运行的写代码 worker 上限（1 至 3）。 |
+| `KERNEL_AUTOPILOT_MAX_PER_PROVIDER` | `10` | 每家同时领单和运行的 worker 上限（1 至 64）。 |
+| `KERNEL_AUTOPILOT_MAX_GLOBAL_CODING` | `32` | 全局领单和运行上限（1 至 128）。 |
+| `KERNEL_AUTOPILOT_MAX_PENDING_REVIEW` | `32` | 达到该待决数量时暂停领单（1 至 128）。 |
 | `KERNEL_ORCA_MAILBOX_WORKTREE` | 第一个启用项目的 `path:<repo_path>` | 内核 mailbox 终端所在的 Orca 工作区。 |
 | `KERNEL_PROJECT_ORIGINS` | 空 | 运维登记的原仓库 JSON 映射，按项目 ID 配置。 |
 | `KERNEL_MODEL_SETTINGS_PATH` | 未设置 | WSL 内核账号可读的插件模型设置 JSON 路径。 |
@@ -146,7 +166,7 @@ worker_done 后在任务分支的最新提交上跑 `verifyCommit` 全套：有�
 
 ### Windows 原仓库与试点开关
 
-Halo 和 AIGC 沿用账本登记的验收契约。默认只对 `proj-e2e-sandbox` 自动派活。正式启用某个试点时，先查该项目的 queued 和 rework_queued 队列、运行一次 `sync-baseline --project <项目 ID>`，再把获准的项目 ID 加到 `/srv/kernel/env` 的 `KERNEL_AUTOPILOT_PROJECTS` 并重启 `agent-kernel.service`。例如同时启用两个项目时为 `proj-e2e-sandbox,halo-sfc,aigc-canvas-studio`。通过 MCP `kernel_status` 的 `autopilotProjects` 和 `list_projects` 每个项目的 `autopilotEnabled` 核对生效范围。
+Halo 和 AIGC 沿用账本登记的验收契约。正式启用某个试点时，先查该项目的 queued 和 rework_queued 队列、运行一次 `sync-baseline --project <项目 ID>`，再用项目持久开关启用派活。通过 MCP `kernel_status` 的 `autopilotProjects` 和 `list_projects` 每个项目的 `autopilotEnabled` 核对生效范围。
 
 `KERNEL_PROJECT_ORIGINS` 在服务环境中使用以下单行 JSON，整个值用单引号包住。
 

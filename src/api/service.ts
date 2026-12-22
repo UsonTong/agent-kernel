@@ -142,7 +142,7 @@ function summarizeVerdictEvidence(evidence: JsonValue): JsonValue {
 }
 
 const projectFields = 'id,name,repo_path AS repoPath,default_branch AS defaultBranch,verify_command AS verifyCommand,max_concurrency AS maxConcurrency,status,created_at AS createdAt,updated_at AS updatedAt,contract_json AS contract,routes_json AS routes,pilot_since AS pilotSince,execution_environment,orca_repo,autopilot_enabled AS autopilotPersisted';
-const taskFields = 'id,project_id AS projectId,title,spec_json AS spec,status,priority,queue_order AS queueOrder,defer_count AS deferCount,rework_count AS reworkCount,max_rework AS maxRework,verdict,verdict_evidence_json AS verdictEvidence,created_at AS createdAt,updated_at AS updatedAt';
+const taskFields = 'id,project_id AS projectId,title,spec_json AS spec,status,priority,queue_order AS queueOrder,defer_count AS deferCount,rework_count AS reworkCount,max_rework AS maxRework,verdict,verdict_evidence_json AS verdictEvidence,created_at AS createdAt,updated_at AS updatedAt,fanout_parent_id AS fanoutParentId,fanout_depth AS fanoutDepth';
 const cardFields = 'id,project_id AS projectId,task_id AS taskId,kind,title,context_md AS contextMd,question,options_json AS options,recommended_option AS recommendedOption,status,answer_text AS answerText,answered_at AS answeredAt,created_at AS createdAt';
 
 function knownFailures(input: unknown): TestIdentity[] {
@@ -344,6 +344,7 @@ export interface KernelApiHooks {
 export class KernelApiService {
   private readonly state: TaskStateMachine;
   private readonly autopilotProjects: ReadonlySet<string>;
+  private readonly cancellingTasks = new Set<string>();
   readonly policyStore: PolicyStore;
   readonly processRegistry: ProcessRegistry;
   private readonly runtimeMode: KernelRuntimeMode;
@@ -540,7 +541,7 @@ export class KernelApiService {
     return detectWorktreeFileCollisions(this.ledger, { ...(projectId ? { projectId } : {}) });
   }
 
-  setProjectConcurrency(id: string, data: Record<string, unknown>) {
+  setProjectConcurrency(id: string, data: Record<string, unknown>, wake = true) {
     if (typeof data.maxConcurrency !== 'number') throw new ApiError(400, 'Invalid maxConcurrency');
     const maxConcurrency = integer(data.maxConcurrency, 'maxConcurrency', 1, 8);
     const result = writeTransaction(this.ledger.db, () => {
@@ -552,13 +553,32 @@ export class KernelApiService {
       this.ledger.appendEvent({ ts: now, entityType: 'project', entityId: id, eventType: 'project.concurrency_updated', payload });
       return { projectId: id, ...payload };
     });
+    if (wake) {
+      this.notify();
+      this.hooks.concurrencyUpdated?.();
+    }
+    return result;
+  }
+
+  patchProject(id: string, data: Record<string, unknown>) {
+    const keys = Object.keys(data);
+    if (!keys.length || keys.some((key) => key !== 'maxConcurrency' && key !== 'autopilotEnabled')) {
+      throw new ApiError(400, 'Expected maxConcurrency or autopilotEnabled');
+    }
+    const result = writeTransaction(this.ledger.db, () => {
+      if ('maxConcurrency' in data) this.setProjectConcurrency(id, data, false);
+      if ('autopilotEnabled' in data) this.setProjectAutopilot(id, { enabled: data.autopilotEnabled }, false);
+      const project = this.ledger.db.prepare(`SELECT ${projectFields} FROM projects WHERE id=?`).get(id)!;
+      return { ...projectRow(project), autopilotEnabled: this.autopilotEnabled(project) };
+    });
     this.notify();
-    this.hooks.concurrencyUpdated?.();
+    if ('maxConcurrency' in data) this.hooks.concurrencyUpdated?.();
+    if ('autopilotEnabled' in data) this.hooks.autopilotUpdated?.();
     return result;
   }
 
   /** Persistently switches the autopilot for one project. The scheduler reads it on every pass, so no restart is needed. */
-  setProjectAutopilot(id: string, data: Record<string, unknown>) {
+  setProjectAutopilot(id: string, data: Record<string, unknown>, wake = true) {
     if (typeof data.enabled !== 'boolean') throw new ApiError(400, 'Invalid enabled');
     const enabled = data.enabled;
     const result = writeTransaction(this.ledger.db, () => {
@@ -571,8 +591,10 @@ export class KernelApiService {
       const effective = this.autopilotEnabled({ id, status: previous.status, autopilotPersisted: enabled ? 1 : 0 });
       return { projectId: id, ...payload, autopilotEnabled: effective, fromEnvironment: this.autopilotProjects.has(id) };
     });
-    this.notify();
-    this.hooks.autopilotUpdated?.();
+    if (wake) {
+      this.notify();
+      this.hooks.autopilotUpdated?.();
+    }
     return result;
   }
 
@@ -750,6 +772,10 @@ export class KernelApiService {
     }
 
     let normalizedSpec: unknown = rawSpec;
+    if ((data.ownedPaths !== undefined || data.resourceLock !== undefined)
+      && (rawSpec === null || typeof rawSpec !== 'object' || Array.isArray(rawSpec))) {
+      throw new ApiError(400, 'Task resource declarations require an object spec');
+    }
     if (rawSpec !== null && typeof rawSpec === 'object' && !Array.isArray(rawSpec)) {
       const specRecord = { ...(rawSpec as Record<string, unknown>) };
       if (projectId === ADHOC_PROJECT_ID && workflowMode === undefined) {
@@ -766,6 +792,25 @@ export class KernelApiService {
       if (workspaceKind !== undefined) specRecord.workspaceKind = workspaceKind;
       if (cwd !== undefined) specRecord.cwd = cwd;
       if (onUpstreamFailure !== undefined) specRecord.onUpstreamFailure = onUpstreamFailure;
+      const paths = data.ownedPaths ?? specRecord.ownedPaths;
+      if (paths !== undefined) {
+        if (!Array.isArray(paths) || paths.length > 100) throw new ApiError(400, 'Invalid ownedPaths');
+        specRecord.ownedPaths = [...new Set(paths.map((path: unknown) => {
+          if (typeof path !== 'string' || path.length > 1000) throw new ApiError(400, 'Invalid ownedPaths');
+          const clean = path.trim().replaceAll('\\', '/').replace(/\/+$/, '');
+          if (!clean || clean.split('/').some((part) => !part || part === '.' || part === '..') || /[:*?\x00-\x1f]/.test(clean)) {
+            throw new ApiError(400, 'ownedPaths must contain relative file or directory paths');
+          }
+          return clean;
+        }))];
+      }
+      const resourceLock = data.resourceLock ?? specRecord.resourceLock;
+      if (resourceLock !== undefined) {
+        if (typeof resourceLock !== 'string' || !/^[\w.-]+:[\w./-]+$/.test(resourceLock) || resourceLock.length > 200) {
+          throw new ApiError(400, 'Invalid resourceLock (expected namespace:name)');
+        }
+        specRecord.resourceLock = resourceLock.toLowerCase();
+      }
       normalizedSpec = specRecord;
     }
 
@@ -800,7 +845,7 @@ export class KernelApiService {
     const now = Date.now();
     const result = writeTransaction(this.ledger.db, () => {
       if (projectId === ADHOC_PROJECT_ID) {
-        ensureAdhocProject(this.ledger, { nowMs: now });
+        this.ensureAdhoc(now);
       }
       if (!this.ledger.db.prepare('SELECT 1 FROM projects WHERE id=?').get(projectId)) throw new ApiError(404, 'Project not found');
       if (this.ledger.db.prepare('SELECT 1 FROM tasks WHERE id=?').get(id)) throw new ApiError(409, 'Task already exists');
@@ -822,7 +867,55 @@ export class KernelApiService {
     return result;
   }
 
+  spawnSubtasks(parentId: string, data: Record<string, unknown>) {
+    if (!Array.isArray(data.tasks) || data.tasks.length < 1 || data.tasks.length > 8) {
+      throw new ApiError(400, 'Expected 1..8 subtasks');
+    }
+    const result = writeTransaction(this.ledger.db, () => {
+      const parent = this.ledger.db.prepare(`SELECT project_id AS projectId, spec_json AS spec, status, fanout_depth AS depth, lease_expires_at AS leaseExpiresAt
+        FROM tasks WHERE id=?`).get(parentId);
+      if (!parent) throw new ApiError(404, 'Task not found');
+      if (parent.depth !== 0) throw new ApiError(400, 'Maximum fanout depth is 1. Subtasks and join tasks cannot spawn subtasks.');
+      if (this.cancellingTasks.has(parentId)) throw new ApiError(409, 'Parent task is being cancelled');
+      if (parent.status !== 'running' || Number(parent.leaseExpiresAt) <= Date.now()) {
+        throw new ApiError(409, 'Parent task must be running with a current lease');
+      }
+      if (this.ledger.db.prepare('SELECT 1 FROM tasks WHERE fanout_parent_id=?').get(parentId)) {
+        throw new ApiError(409, 'Parent already spawned a batch');
+      }
+      if (data.projectId !== undefined && data.projectId !== parent.projectId) throw new ApiError(400, 'Subtasks must use the parent project');
+      const spec = jsonColumn(parent.spec);
+      const inherited = spec && typeof spec === 'object' && !Array.isArray(spec) ? spec : {};
+      const normalize = (raw: unknown) => {
+        const item = object(raw);
+        if (item.projectId !== undefined && item.projectId !== parent.projectId) throw new ApiError(400, 'Subtasks must use the parent project');
+        return {
+          workflowMode: inherited.workflowMode, workspaceKind: inherited.workspaceKind,
+          ...item, spec: item.spec === undefined ? {} : object(item.spec),
+        };
+      };
+      return this.createFanout({
+        ...data, projectId: parent.projectId, tasks: (data.tasks as unknown[]).map(normalize),
+        joinTask: data.joinTask == null ? undefined : { ...normalize(data.joinTask), joinPolicy: 'all' },
+      }, parentId);
+    });
+    this.notify();
+    this.hooks.taskEnqueued?.();
+    return result;
+  }
+
   fanoutTasks(data: Record<string, unknown>) {
+    const result = this.createFanout(data);
+    this.notify();
+    this.hooks.taskEnqueued?.();
+    return result;
+  }
+
+  private ensureAdhoc(nowMs: number): void {
+    ensureAdhocProject(this.ledger, { nowMs, maxConcurrency: this.policyStore.get().defaultProjectConcurrency });
+  }
+
+  private createFanout(data: Record<string, unknown>, fanoutParentId?: string) {
     const projectId = data.projectId === undefined ? ADHOC_PROJECT_ID : stringField(data, 'projectId', 200);
     if (!Array.isArray(data.tasks) || data.tasks.length < 1 || data.tasks.length > 50) {
       throw new ApiError(400, 'Expected non-empty tasks array (1..50)');
@@ -832,7 +925,7 @@ export class KernelApiService {
 
     const result = writeTransaction(this.ledger.db, () => {
       if (projectId === ADHOC_PROJECT_ID) {
-        ensureAdhocProject(this.ledger, { nowMs: now });
+        this.ensureAdhoc(now);
       }
       if (!this.ledger.db.prepare('SELECT 1 FROM projects WHERE id=?').get(projectId)) {
         throw new ApiError(404, 'Project not found');
@@ -846,7 +939,7 @@ export class KernelApiService {
         const id = item.id === undefined ? randomUUID() : stringField(item, 'id', 200);
         const title = stringField(item, 'title', 500);
         const itemProjectId = item.projectId === undefined ? projectId : stringField(item, 'projectId', 200);
-        if (itemProjectId === ADHOC_PROJECT_ID) ensureAdhocProject(this.ledger, { nowMs: now });
+        if (itemProjectId === ADHOC_PROJECT_ID) this.ensureAdhoc(now);
         if (!this.ledger.db.prepare('SELECT 1 FROM projects WHERE id=?').get(itemProjectId)) {
           throw new ApiError(404, 'Project not found');
         }
@@ -856,8 +949,10 @@ export class KernelApiService {
         const { specJson, dependsOn, joinPolicy } = this.normalizeTaskSpecInput(item, itemProjectId);
         const priority = integer(item.priority ?? 0, 'priority', -Number.MAX_SAFE_INTEGER);
         const maxRework = integer(item.maxRework ?? 2, 'maxRework', 0);
-        this.state.enqueue({ id, projectId: itemProjectId, title, spec: specJson, priority, maxRework }, now);
+        this.state.enqueue({ id, projectId: itemProjectId, title, spec: specJson, priority, maxRework,
+          ...(fanoutParentId ? { fanoutParentId } : {}) }, now);
         taskIds.push(id);
+        if (fanoutParentId) proposedEdges.push({ fromTaskId: fanoutParentId, toTaskId: id, kind: 'soft_depends', joinPolicy: 'all' });
         for (const fromTaskId of dependsOn) {
           proposedEdges.push({ fromTaskId, toTaskId: id, kind: 'depends_on', joinPolicy });
         }
@@ -869,7 +964,7 @@ export class KernelApiService {
         joinTaskId = joinObj.id === undefined ? randomUUID() : stringField(joinObj, 'id', 200);
         const joinTitle = stringField(joinObj, 'title', 500);
         const joinProjectId = joinObj.projectId === undefined ? projectId : stringField(joinObj, 'projectId', 200);
-        if (joinProjectId === ADHOC_PROJECT_ID) ensureAdhocProject(this.ledger, { nowMs: now });
+        if (joinProjectId === ADHOC_PROJECT_ID) this.ensureAdhoc(now);
         if (!this.ledger.db.prepare('SELECT 1 FROM projects WHERE id=?').get(joinProjectId)) {
           throw new ApiError(404, 'Project not found');
         }
@@ -879,7 +974,8 @@ export class KernelApiService {
         const { specJson, dependsOn, joinPolicy } = this.normalizeTaskSpecInput(joinObj, joinProjectId);
         const priority = integer(joinObj.priority ?? 0, 'priority', -Number.MAX_SAFE_INTEGER);
         const maxRework = integer(joinObj.maxRework ?? 2, 'maxRework', 0);
-        this.state.enqueue({ id: joinTaskId, projectId: joinProjectId, title: joinTitle, spec: specJson, priority, maxRework }, now);
+        this.state.enqueue({ id: joinTaskId, projectId: joinProjectId, title: joinTitle, spec: specJson, priority, maxRework,
+          ...(fanoutParentId ? { fanoutParentId } : {}) }, now);
         for (const childId of taskIds) {
           proposedEdges.push({ fromTaskId: childId, toTaskId: joinTaskId, kind: 'depends_on', joinPolicy });
         }
@@ -894,13 +990,12 @@ export class KernelApiService {
         entityType: 'workflow',
         entityId: batchId,
         eventType: 'workflow.fanout_created',
-        payload: { batchId, projectId, taskIds, joinTaskId, edgeCount: edges.length },
+        payload: { batchId, projectId, taskIds, joinTaskId, edgeCount: edges.length,
+          ...(fanoutParentId ? { fanoutParentId, fanoutDepth: 1 } : {}) },
       });
-      return { batchId, projectId, taskIds, joinTaskId, edges };
+      return { batchId, projectId, taskIds, joinTaskId, edges, ...(fanoutParentId ? { fanoutParentId, fanoutDepth: 1 } : {}) };
     });
 
-    this.notify();
-    this.hooks.taskEnqueued?.();
     return result;
   }
 
@@ -1066,6 +1161,49 @@ export class KernelApiService {
 
   async cancelTask(id: string, data: Record<string, unknown> = {}) {
     const reason = data.reason === undefined ? 'Cancelled by operator' : stringField(data, 'reason').trim();
+    if (!reason || reason.length > 4000 || reason.includes('\0')) throw new ApiError(400, 'Invalid reason');
+    if (this.cancellingTasks.has(id)) throw new ApiError(409, 'Task cancellation is already in progress');
+    this.cancellingTasks.add(id);
+    try {
+      return await this.cancelTaskGroup(id, reason);
+    } finally {
+      this.cancellingTasks.delete(id);
+    }
+  }
+
+  private async cancelTaskGroup(id: string, reason: string) {
+    const children = this.ledger.db.prepare('SELECT id FROM tasks WHERE fanout_parent_id=? ORDER BY queue_order DESC').all(id);
+    if (!children.length) return this.cancelOneTask(id, reason);
+    const group = [...children.map((child) => String(child.id)), id];
+    // Fence unclaimed work synchronously so no child or join can start during process cleanup.
+    writeTransaction(this.ledger.db, () => {
+      for (const taskId of group) {
+        const { status } = this.state.getTask(taskId);
+        if (status === 'queued' || status === 'rework_queued' || status === 'paused') {
+          this.state.forceCancelTask(taskId, {
+            reason, receipt: { terminatedPids: [], indexLockCleaned: false, worktreePreserved: true, elapsedMs: 0 },
+          });
+        }
+      }
+    });
+    const results = await Promise.allSettled(group.map(async (taskId) => {
+      const task = this.state.getTask(taskId);
+      if (task.status === 'done' || task.status === 'failed' || task.status === 'cancelled') return task;
+      try {
+        return await this.cancelOneTask(taskId, reason);
+      } catch (error) {
+        const current = this.state.getTask(taskId);
+        if (current.status === 'done' || current.status === 'failed' || current.status === 'cancelled') return current;
+        throw error;
+      }
+    }));
+    this.notify();
+    const failure = results.find((result) => result.status === 'rejected');
+    if (failure) throw failure.reason;
+    return { ...this.state.getTask(id), fanoutTasks: group.slice(0, -1).map((taskId) => this.state.getTask(taskId)) };
+  }
+
+  private async cancelOneTask(id: string, reason: string) {
     const existing = this.state.getTask(id);
     if (existing.status === 'done' || existing.status === 'failed') {
       throw new InvalidStateTransitionError(id, existing.status, 'cancelled');

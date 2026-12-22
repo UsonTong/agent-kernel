@@ -135,10 +135,10 @@ export class Reconciler {
       SELECT e.execution_environment AS executionEnvironment,e.id AS executionId,e.dispatch_id AS dispatchId,e.orca_run_id AS runId,e.fencing_token AS executionToken,e.worktree_path AS worktreePath,
         e.base_commit AS baseCommit,e.wip_commit AS wipCommit,t.id AS taskId,t.verdict,t.verdict_evidence_json AS verdictEvidence,
         t.status,t.fencing_token AS fencingToken,p.repo_path AS repoPath,p.default_branch AS defaultBranch,e.status AS executionStatus,
-        json_extract(t.spec_json,'$.kind') AS kind
+        json_extract(t.spec_json,'$.kind') AS kind, json_extract(e.summary_json,'$.workspaceKind') AS workspaceKind
       FROM executions e JOIN tasks t ON t.id=e.task_id JOIN projects p ON p.id=t.project_id
       WHERE e.dispatch_id IS NOT NULL ORDER BY e.started_at,e.id
-    `).all() as unknown as (ExecutionRow & { executionStatus: string; kind: string | null })[];
+    `).all() as unknown as (ExecutionRow & { executionStatus: string; kind: string | null; workspaceKind: string | null })[];
     const inventories = new Map<string, Map<string, ObservedWorker>>();
     const environments = new Set([this.localEnvironment, ...known.map((row) => row.executionEnvironment)]);
     await Promise.all([...environments].map(async (environment) => {
@@ -187,7 +187,12 @@ export class Reconciler {
           }
         }
         if (active && (worker.state === 'missing' || worker.state === 'exited')) {
-          const proof = probe ? { completed: false, git: null } : await this.inspectLost(execution);
+          const scratch = execution.workspaceKind === 'scratch';
+          if (scratch && !orphan && execution.runId && finishedTerminals.has(worker.terminalState ?? '')) {
+            // The autopilot settles the worker_done receipt and records usage for scratch work.
+            continue;
+          }
+          const proof = probe || scratch ? { completed: false, git: null } : await this.inspectLost(execution);
           if (this.state.reconcileLostExecution({ taskId, executionId, dispatchId, fencingToken: executionToken },
             proof.completed ? 'completed' : 'reconciled_lost', { ...proof, orcaState: worker.state }, this.clock())) report.settledExecutions.push(executionId);
         }

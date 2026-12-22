@@ -1,5 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync, watch, type FSWatcher } from 'node:fs';
 import { basename, dirname } from 'node:path';
+import { ScratchWorkspaceProvider } from '../workspace/provider.js';
+import { ADHOC_PROJECT_ID, resolveWorkflowMode } from '../v2/workflow-modes.js';
 import { Planner } from '../planner/worker.js';
 import { flushMemory } from '../planner/memory.js';
 import { ProcessRegistry } from '../control/process-registry.js';
@@ -39,6 +42,7 @@ import { applySameProviderNotice, createOrcaReviewer, type ReviewContext, type R
 import { parseTaskSpec, type TaskSpec } from './spec.js';
 
 export interface AutopilotOrca extends WorkerObserver {
+  registerFolder?(path: string): Promise<void>;
   removeWorktree?(selector: string, options: { force: boolean; deleteBranch: boolean }): Promise<unknown>;
   worktreeBranch?(selector: string): Promise<string>;
   findRepoId(repoPath: string, selector?: string): Promise<string | undefined>;
@@ -249,7 +253,6 @@ export class Autopilot {
   private modelSettingsWatcher: FSWatcher | undefined;
   private modelSettingsDebounce: NodeJS.Timeout | undefined;
   private running: Promise<AutopilotPassReport> | undefined;
-  private again = false;
   private stopped = false;
   private mailboxChecked = false;
 
@@ -331,23 +334,20 @@ export class Autopilot {
     }
   }
 
-  /** Runs a pass soon; calls during a pass coalesce into one follow-up pass. */
+  /** Runs maintenance once at a time while allowing claims on every wake. */
   trigger(): void {
     if (this.stopped) return;
     void this.tick().catch((error: unknown) => this.options.onError?.(error));
   }
 
-  tick(): Promise<AutopilotPassReport> {
+  async tick(): Promise<AutopilotPassReport> {
     if (this.running) {
-      this.again = true;
-      return this.running;
+      // A slow maintenance pass must not delay lease renewal or new claims.
+      this.heartbeat();
+      return { dispatched: this.dispatch(), messages: 0, relayed: [], errors: [] };
     }
     this.running = this.pass().finally(() => {
       this.running = undefined;
-      if (this.again && !this.stopped) {
-        this.again = false;
-        this.trigger();
-      }
     });
     return this.running;
   }
@@ -413,16 +413,20 @@ export class Autopilot {
         this.options.onError?.(error);
       }
     };
-    await guard('mailbox', () => this.restoreMailbox());
     await guard('heartbeat', () => this.heartbeat());
     await guard('recover', () => this.recoverInterrupted());
-    await guard('fence', () => this.fenceStaleWorkers());
-    await guard('collect', async () => { report.messages = await this.collect(); });
+    const mailbox = guard('mailbox', () => this.restoreMailbox());
+    await guard('dispatch', () => { report.dispatched = this.dispatch(); });
+    await mailbox;
+    await Promise.all([
+      guard('fence', () => this.fenceStaleWorkers()),
+      guard('collect', async () => { report.messages = await this.collect(); }),
+    ]);
     await guard('signals', () => this.deliverPendingSignals());
     await guard('decisions', async () => { report.relayed = await this.applyDecisions(); });
     await guard('memory', () => flushMemory(this.ledger));
     await guard('planner', () => this.planner.tick((key, op) => this.track(key, op)));
-    await guard('dispatch', () => { report.dispatched = this.dispatch(); });
+    await guard('dispatch', () => { report.dispatched.push(...this.dispatch()); });
     return report;
   }
 
@@ -596,7 +600,7 @@ export class Autopilot {
     if (this.inflight.has(taskId)) return undefined;
     const spec = parseTaskSpec(rawSpec, title);
     if (!spec.dispatchable) return undefined;
-    if (!projectContract(this.ledger, projectId)?.commands.length) {
+    if (!this.isDirectScratch(projectId, spec) && !projectContract(this.ledger, projectId)?.commands.length) {
       this.noteBlocked(taskId, 'project_contract_missing', { projectId });
       return undefined;
     }
@@ -711,21 +715,25 @@ export class Autopilot {
       WHERE e.status IN ('starting','running') AND e.dispatch_id IS NOT NULL AND t.fencing_token > e.fencing_token
         AND json_extract(e.summary_json, '$.worktreeSelector') IS NOT NULL`).all() as
       { executionEnvironment: string; executionId: string; taskId: string; executionToken: number; dispatchId: string; runId: string | null }[];
-    for (const row of rows) {
-      const orca = this.client(row.executionEnvironment);
-      const target = orca.showWorker
-        ? (await observeDispatch(orca, row.dispatchId, row.runId)).worker.dispatchId : row.dispatchId;
-      await orca.stopWorker(target).catch(() => undefined);
-      await orca.releaseWorker(target).catch(() => undefined);
-      this.state.reconcileLostExecution({ taskId: row.taskId, executionId: row.executionId, fencingToken: row.executionToken,
-        dispatchId: row.dispatchId }, 'reconciled_lost', { reason: 'fenced_by_newer_lease', stoppedBy: this.ownerId }, this.clock());
-    }
+    await Promise.all(rows.map(async (row) => {
+      try {
+        const orca = this.client(row.executionEnvironment);
+        const target = orca.showWorker
+          ? (await observeDispatch(orca, row.dispatchId, row.runId)).worker.dispatchId : row.dispatchId;
+        await orca.stopWorker(target);
+        this.state.reconcileLostExecution({ taskId: row.taskId, executionId: row.executionId, fencingToken: row.executionToken,
+          dispatchId: row.dispatchId }, 'reconciled_lost', { reason: 'fenced_by_newer_lease', stoppedBy: this.ownerId }, this.clock());
+        await orca.releaseWorker(target);
+      } catch (error) {
+        this.options.onError?.(error);
+      }
+    }));
   }
 
   private dispatch(): string[] {
     const tick = this.scheduler.tick(this.clock());
     for (const { taskId, reason } of tick.skipped) {
-      if (reason === 'provider_concurrency') this.noteBlocked(taskId, reason, null);
+      if (reason === 'provider_concurrency' || reason === 'resource_conflict') this.noteBlocked(taskId, reason, null);
     }
     for (const plan of tick.dispatches) {
       this.blockedNotes.delete(plan.taskId);
@@ -907,6 +915,10 @@ export class Autopilot {
     const route = this.routeNotes.get(plan.taskId) ?? { provider: plan.provider, source: 'project' as const };
     this.routeNotes.delete(plan.taskId);
     const spec = parseTaskSpec(JSON.parse(task.specJson) as JsonValue, task.title);
+    if (this.isDirectScratch(task.projectId, spec)) {
+      await this.launchScratch(task, plan, spec);
+      return;
+    }
     const contract = projectContract(this.ledger, task.projectId)!;
     const previous = this.previousDispatch(task.taskId);
     const attempt = (previous?.attempt ?? 0) + 1;
@@ -986,7 +998,9 @@ export class Autopilot {
             ...(workflowMd.config.rules ?? []),
           ]),
         ];
-        const brief = buildWorkerBrief({ taskId: task.taskId, title: task.title, spec, projectName: task.projectName,
+        const brief = buildWorkerBrief({ taskId: task.taskId, title: task.title,
+          spec: { ...spec, constraints: [...spec.constraints, ...this.fanoutInputs(task.taskId)] },
+          projectName: task.projectName,
           defaultBranch: task.defaultBranch, branch: name, contract,
           ...(learnedRules.length ? { projectRules: learnedRules } : {}),
           ...(workflowMd.promptBody ? { workflowPrompt: workflowMd.promptBody } : {}),
@@ -1060,6 +1074,80 @@ export class Autopilot {
     }
   }
 
+  private isDirectScratch(projectId: string, spec: TaskSpec): boolean {
+    const workspaceKind = spec.workspaceKind ?? (projectId === ADHOC_PROJECT_ID ? 'scratch' : undefined);
+    return workspaceKind === 'scratch' && resolveWorkflowMode({ ...spec, workspaceKind, projectId }) === 'v0_direct';
+  }
+
+  private fanoutInputs(taskId: string): string[] {
+    const inputs = this.ledger.db.prepare(`
+      SELECT upstream.id, upstream.title, latest.worktree_path AS path,
+        json_extract(latest.summary_json, '$.branch') AS branch
+      FROM task_edges edge
+      JOIN tasks downstream ON downstream.id = edge.to_task_id
+      JOIN tasks upstream ON upstream.id = edge.from_task_id AND upstream.fanout_parent_id = downstream.fanout_parent_id
+      LEFT JOIN executions latest ON latest.id = (
+        SELECT id FROM executions WHERE task_id = upstream.id AND status = 'completed'
+        ORDER BY fencing_token DESC, started_at DESC LIMIT 1
+      )
+      WHERE downstream.id = ? AND edge.kind = 'depends_on'
+      ORDER BY upstream.queue_order
+    `).all(taskId);
+    return inputs.map((input) => `Upstream task ${input.id} (${input.title})${input.branch ? `, branch ${input.branch}` : ''}${input.path ? `, workspace ${input.path}` : ''}.`);
+  }
+
+  private async launchScratch(task: TaskRow, plan: DispatchPlan, spec: TaskSpec): Promise<void> {
+    const orca = this.client(task.executionEnvironment);
+    const execution: ExecutionInput = {
+      id: `${task.taskId}/${plan.task.fencingToken}`, executionEnvironment: task.executionEnvironment,
+      provider: plan.provider, model: plan.model ?? null, status: 'starting', startedAt: this.clock(),
+    };
+    const credentials = () => this.credentials(task);
+    try {
+      if (!this.isLocalEnvironment(task.executionEnvironment)) throw new Error('Scratch workspaces require a local execution environment');
+      if (!orca.registerFolder) throw new Error('Orca folder registration is unavailable');
+      const { path } = await new ScratchWorkspaceProvider(task.projectId === ADHOC_PROJECT_ID ? task.repoPath : undefined).prepare({
+        taskId: `${slug(task.taskId).slice(0, 28)}-${randomUUID()}`, projectId: task.projectId, workspaceKind: 'scratch',
+      });
+      const folder = process.platform === 'win32' ? path.replaceAll('\\', '/') : path;
+      const worktreeSelector = `path:${folder}`;
+      const summary = { worktreeSelector, workspaceKind: 'scratch', workflowMode: 'v0_direct', effort: plan.effort ?? null };
+      execution.worktreePath = path;
+      execution.summary = summary;
+      await orca.registerFolder(folder);
+      this.state.recordExecution(task.taskId, { ...execution, worktreePath: path, summary }, credentials());
+      const worker = await orca.startWorker({
+        taskId: task.taskId, fencingToken: plan.task.fencingToken, agent: plan.provider,
+        ...(plan.model ? { model: plan.model } : {}), ...(plan.effort ? { effort: plan.effort } : {}),
+        worktree: worktreeSelector, startTimeoutMs: this.workerStartTimeoutMs, keepOpen: true,
+        taskTitle: `${task.title} [${task.taskId}]`.slice(0, 200),
+        spec: [spec.goal, ...spec.acceptance, ...spec.constraints, ...this.fanoutInputs(task.taskId), `Work in the scratch folder ${path}.`,
+          ...(spec.cwd ? [`Requested working context: ${spec.cwd}`] : []),
+          'Report completion via Orca worker_done and include the output paths and any checks performed.'].join('\n'),
+        onEffortFallback: (effort, rejection) => {
+          this.state.recordLeasedTaskEvent(task.taskId, 'task.effort_downgraded', {
+            stage: 'dispatch', provider: plan.provider, model: plan.model ?? null,
+            from: summary.effort, to: effort, reason: message(rejection),
+          }, credentials());
+          summary.effort = effort;
+        },
+      });
+      execution.dispatchId = worker.dispatchId;
+      execution.orcaRunId = worker.runId ?? null;
+      writeTransaction(this.ledger.db, () => {
+        this.state.recordExecution(task.taskId, { ...execution, status: 'running', worktreePath: path, summary }, credentials());
+        this.state.transitionTask(task.taskId, 'running', credentials());
+        this.state.recordLeasedTaskEvent(task.taskId, 'task.dispatched', {
+          ...summary, dispatchId: worker.dispatchId, runId: worker.runId ?? null, worktreePath: path,
+          provider: execution.provider, model: execution.model ?? null, executionEnvironment: task.executionEnvironment,
+        }, credentials());
+      });
+      await this.rememberMailbox(task.executionEnvironment).catch((error: unknown) => this.options.onError?.(error));
+    } catch (error) {
+      await this.startFailed(task, plan, execution, error);
+    }
+  }
+
   private async cleanupWorktrees(taskId: string, onlySupersededBelowToken?: number): Promise<void> {
     try {
       await pruneManagedWorktrees(this.ledger, {
@@ -1086,6 +1174,7 @@ export class Autopilot {
       // The worker may exist. Keep the lease; the reconciler settles it by dispatch ID or the lease expires.
       this.state.recordExecution(task.taskId, { ...execution, dispatchId: error.dispatchId ?? null, orcaRunId: error.runId ?? null,
         summary: {
+          ...record(execution.summary),
           startError: message(error),
           outcomeUnknown: true,
           effort: plan.effort ?? null,
@@ -1340,9 +1429,9 @@ export class Autopilot {
         AND t.fencing_token = e.fencing_token AND t.lease_owner = ?`).all(this.ownerId) as unknown as ExecutionRow[];
     let handled = 0;
     const runs = new Map<string, Promise<OrcaWorkerEvent[]>>();
-    for (const execution of rows) {
+    await Promise.all(rows.map(async (execution) => {
       const { taskId, executionToken, runId } = execution;
-      if (this.inflight.has(taskId)) continue;
+      if (this.inflight.has(taskId)) return;
       try {
         const worker = await this.followAuthor(execution).catch((error: unknown) => {
           this.options.onError?.(error);
@@ -1366,7 +1455,7 @@ export class Autopilot {
         // One unreachable worker must not starve the other runs.
         this.options.onError?.(error);
       }
-    }
+    }));
     return handled;
   }
 
@@ -1451,6 +1540,21 @@ export class Autopilot {
         ...(workerRow ? { workerRow } : {}),
         meta: { messageId: event.id },
       });
+      if (this.isDirectScratch(task.projectId, parseTaskSpec(JSON.parse(task.specJson) as JsonValue, task.title))) {
+        writeTransaction(this.ledger.db, () => {
+          const completionLease = this.credentials(task);
+          this.state.recordExecution(task.taskId, this.executionInput(execution, {
+            status: 'completed', finishedAt: this.clock(),
+          }), completionLease);
+          this.receive(task, event);
+          this.state.completeDirectTask(task.taskId, { ...completionLease, summary: {
+            mode: 'v0_direct', merged: false, dispatchId: event.dispatchId,
+            worktreePath: execution.worktreePath, report: event.body?.slice(0, 4000) ?? null,
+          } });
+        });
+        await this.client(execution.executionEnvironment).releaseWorker(event.dispatchId);
+        return;
+      }
       writeTransaction(this.ledger.db, () => {
         this.receive(task, event);
         this.state.transitionTask(task.taskId, 'verifying', credentials);

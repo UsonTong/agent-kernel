@@ -218,6 +218,11 @@ export function createKernelApiServer(options: KernelApiOptions) {
       json(response, 200, service.updatePolicy(object(await readBody(request))));
       return;
     }
+    const projectPatch = method === 'PATCH' ? /^\/api\/projects\/([^/]+)$/.exec(path) : null;
+    if (projectPatch) {
+      json(response, 200, service.patchProject(idFromPath(projectPatch[1]!), object(await readBody(request))));
+      return;
+    }
     const projectTarget = method === 'PUT' ? /^\/api\/projects\/([^/]+)\/target$/.exec(path) : null;
     if (projectTarget) {
       json(response, 200, service.updateProjectTarget(idFromPath(projectTarget[1]!), object(await readBody(request))));
@@ -257,6 +262,8 @@ export function createKernelApiServer(options: KernelApiOptions) {
       if (path === '/api/workflows/fanout') { json(response, 201, service.fanoutTasks(object(await readBody(request)))); return; }
       if (path === '/api/tasks/edges') { json(response, 201, service.addTaskEdge(object(await readBody(request)))); return; }
       if (path === '/api/tasks') { json(response, 201, service.enqueueTask(object(await readBody(request)))); return; }
+      const spawn = /^\/api\/tasks\/([^/]+)\/spawn-subtasks$/.exec(path);
+      if (spawn) { json(response, 201, service.spawnSubtasks(idFromPath(spawn[1]!), object(await readBody(request)))); return; }
       const postArtifacts = /^\/api\/tasks\/([^/]+)\/artifacts$/.exec(path);
       if (postArtifacts) { json(response, 201, service.createTaskArtifact(idFromPath(postArtifacts[1]!), object(await readBody(request)))); return; }
       const steer = /^\/api\/tasks\/([^/]+)\/steer$/.exec(path);

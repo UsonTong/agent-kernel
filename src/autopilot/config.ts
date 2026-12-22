@@ -2,7 +2,7 @@ import type { TaskKind } from './spec.js';
 import { TASK_KINDS } from './spec.js';
 import type { Route } from '../routing/router.js';
 
-export const DEFAULT_AUTOPILOT_PROJECTS = ['proj-e2e-sandbox'] as const;
+export const DEFAULT_AUTOPILOT_PROJECTS = ['proj-e2e-sandbox', 'adhoc'] as const;
 /** Default reviewer exclusions. The live reviewer chain also enforces the Grok exclusion. */
 export const DEFAULT_REVIEWER_EXCLUDE = ['grok'] as const;
 export const DEFAULT_WORKER_START_TIMEOUT_MS = 90_000;
@@ -20,6 +20,8 @@ export interface AutopilotConfig {
   fallbackProviders: string[];
   defaultRoutes: Partial<Record<TaskKind, Route>>;
   maxPerProvider: number;
+  maxGlobalCoding: number;
+  maxPendingReview: number;
   mailboxWorktree: string | undefined;
 }
 
@@ -44,7 +46,7 @@ function booleanFlag(env: NodeJS.ProcessEnv, key: string): boolean {
 }
 
 /**
- * KERNEL_AUTOPILOT_PROJECTS lists the projects the kernel dispatches by itself. Unset means proj-e2e-sandbox only;
+ * KERNEL_AUTOPILOT_PROJECTS lists the projects the kernel dispatches by itself. Unset enables proj-e2e-sandbox and adhoc;
  * "off", "none" or an empty value disables the autopilot.
  */
 export function readAutopilotConfig(env: NodeJS.ProcessEnv): AutopilotConfig {
@@ -64,7 +66,7 @@ export function readAutopilotConfig(env: NodeJS.ProcessEnv): AutopilotConfig {
         ...(typeof route.model === 'string' ? { model: route.model } : {}), ...(typeof route.effort === 'string' ? { effort: route.effort } : {}) } };
     }
   }
-  const maxPerProvider = milliseconds(env, 'KERNEL_AUTOPILOT_MAX_PER_PROVIDER', 2, 1, 3);
+  const maxPerProvider = milliseconds(env, 'KERNEL_AUTOPILOT_MAX_PER_PROVIDER', 10, 1, 64);
   return {
     projectIds,
     intervalMs: milliseconds(env, 'KERNEL_AUTOPILOT_INTERVAL_MS', 20_000, 1000, 3_600_000),
@@ -77,6 +79,8 @@ export function readAutopilotConfig(env: NodeJS.ProcessEnv): AutopilotConfig {
     allowSameProviderReviewFallback: booleanFlag(env, 'KERNEL_AUTOPILOT_ALLOW_SAME_PROVIDER_REVIEW_FALLBACK'),
     fallbackProviders: csv(env.KERNEL_AUTOPILOT_FALLBACK_PROVIDERS ?? 'codex,claude,antigravity'),
     defaultRoutes, maxPerProvider,
+    maxGlobalCoding: milliseconds(env, 'KERNEL_AUTOPILOT_MAX_GLOBAL_CODING', 32, 1, 128),
+    maxPendingReview: milliseconds(env, 'KERNEL_AUTOPILOT_MAX_PENDING_REVIEW', 32, 1, 128),
     mailboxWorktree: env.KERNEL_ORCA_MAILBOX_WORKTREE?.trim() || undefined,
   };
 }
