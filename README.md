@@ -176,6 +176,15 @@ Halo 和 AIGC 沿用账本登记的验收契约。默认只对 `proj-e2e-sandbox
 
 ### 运维注意事项
 
+Windows 上可对已有账本执行历史 Token 补采，然后用同一账本查看分步统计。
+
+```powershell
+node dist/src/cli.js backfill-usage --db C:/path/to/ledger.sqlite
+node dist/src/cli.js usage-report --db C:/path/to/ledger.sqlite --format json
+```
+
+补采仅更新能匹配真实计数的 `unavailable` 行，可以重复执行。请使用能读取对应 Orca 和 provider 日志的 Windows 用户运行。Codex 和 Antigravity 优先读取本机原生日志。使用 CC Switch 导入记录时，如实跑结束时尚未同步，可在导入后重跑。默认读取当前用户的 Orca 和 CC Switch 数据，也可通过 `KERNEL_ORCA_DATA_DIR` 和 `KERNEL_CC_SWITCH_DB_PATH` 指定来源。
+
 - **改 autopilot 配置（`/srv/kernel/env` 里的 `KERNEL_AUTOPILOT_*`）或重启服务前，先 pause 不想被派出去的 queued 任务**（`POST /api/tasks/<id>/pause` 或 MCP `pause_task`），确认返回 200 后再重启。服务启动后的第一轮会立即按新配置派活。2026-12-12 的事例：给换家列表加上 grok 后先重启再 pause，队列里的 `e2e-auto-blocked-20261212` 在重启后几秒内就被派给 grok，pause 因任务已被领取返回 409。
 - worker 停在 CLI 的交互界面（首次引导、API key 确认、工作区信任）时，内核按认证类失败熔断该 provider（冷却 1 小时），停掉并释放 worker，开 `circuit_tripped` 卡，卡片和 `execution.summary.screen` 里有界面末尾的原文。处理办法是主人以 agent 用户完成该提示，内核不改任何 CLI 配置。Grok 的信任按目录记录在 `~/.grok/trusted_folders.toml`。
 - 手动解除冷却只能由本机运维以 kernel 账号执行（HTTP 和 MCP 都不提供）：先用该 provider 做一次真实的最小调用确认可用，再运行 `node dist/src/cli.js provider-cooldown clear --provider <id> --reason "<原因>" --evidence "<确认调用的结果>" [--operator <人>]`。命令写入 `routing.cooldown_cleared`（含被解除的冷却截止时间、原因、证据、操作人），在它之前记录的冷却不再生效，之后新记录的冷却照常生效；没有生效中的冷却时命令报错。

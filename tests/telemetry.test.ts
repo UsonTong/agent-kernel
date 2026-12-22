@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -15,9 +15,109 @@ import {
   type AutopilotOrca, type OrcaWorkerEvent, type WorkerStartRequest,
 } from '../src/index.js';
 import { writeDoc } from '../src/planner/memory.js';
+import { backfillStepUsage } from '../src/telemetry/step-usage.js';
 
 const TOKEN = 'telemetry-test-token';
 const AUTH = { Authorization: `Bearer ${TOKEN}` };
+
+test('attributes Windows Orca worker meters to disjoint steps and backfills late usage once', async (t) => {
+  const { dir, defer } = createTempScope(t);
+  const ledger = new Ledger(join(dir, 'ledger.sqlite'));
+  defer(() => ledger.close());
+  const open = (file: string, sql: string) => {
+    const db = new DatabaseSync(join(dir, file));
+    defer(() => db.close());
+    db.exec(sql);
+    return db;
+  };
+  const orca = open('orchestration.db', `
+    CREATE TABLE dispatch_contexts (id TEXT, assignee_orca_session_id TEXT, dispatched_at TEXT);
+    CREATE TABLE worker_dispatches (dispatch_id TEXT, worktree_id TEXT);
+    INSERT INTO dispatch_contexts VALUES ('code', 'chat-c', NULL), ('redo', 'chat-c', '2026-12-21 15:40:38'),
+      ('overlap', 'chat-c', NULL), ('review', 'chat-a', NULL),
+      ('native-review', 'chat-a', NULL), ('wrong-path', 'chat-c', NULL);
+  `);
+  const record = orca.prepare('INSERT INTO worker_dispatches VALUES (?, ?)');
+  for (const id of ['code', 'redo', 'overlap', 'review', 'native-review', 'wrong-path']) {
+    record.run(id, 'repo-id::D:/Projects/Worker');
+  }
+  const domain = open('agent-session-domain.db', 'CREATE TABLE agent_session_records (session_id TEXT, record_json TEXT)');
+  const suffix = '2026/12/21/rollout-2026-12-21T23-40-36-codex-thread.jsonl';
+  for (const [id, provider, link] of [
+    ['chat-c', 'codex', { handle: { provider: 'codex', threadId: 'codex-thread' }, codexRolloutSuffix: suffix }],
+    ['chat-a', 'antigravity', { handle: { transport: 'acp', agent: 'antigravity', nativeId: 'agy-conversation' } }],
+  ] as const) {
+    domain.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run(id, JSON.stringify({
+      provider, accountHome: { path: dir }, providerHandleChain: [link],
+      location: { executionHostId: 'local', workspaceId: 'repo-id::D:/Projects/Worker' },
+    }));
+  }
+  const time = Date.parse('2026-12-21T15:40:36Z');
+  const tokenCount = (offset: number, input: number, cache: number, output: number) => ({
+    timestamp: new Date(time + offset).toISOString(), type: 'event_msg',
+    payload: { type: 'token_count', info: { total_token_usage: {
+      input_tokens: input, cached_input_tokens: cache, output_tokens: output, total_tokens: input + output,
+    } } },
+  });
+  mkdirSync(join(dir, 'sessions/2026/12/21'), { recursive: true });
+  writeFileSync(join(dir, 'sessions', suffix), [
+    { type: 'session_meta', payload: { id: 'codex-thread', cwd: 'd:\\projects\\worker' } },
+    tokenCount(1000, 100, 60, 20),
+    tokenCount(2500, 100, 60, 20), // Same cumulative snapshot in a later step.
+    tokenCount(3500, 400, 260, 30),
+  ].map((entry) => JSON.stringify(entry)).join('\r\n'));
+  const options = { env: { KERNEL_ORCA_DATA_DIR: dir }, ccSwitchDbPath: join(dir, 'cc-switch.db') };
+  const collect = (dispatchId: string, start: number, end: number, worktreePath = 'D:\\Projects\\worker') =>
+    collectAndRecordStepUsage(ledger, {
+      dispatchId, stage: dispatchId.endsWith('review') ? 'review' : 'coding', role: 'backend',
+      provider: dispatchId.endsWith('review') ? 'antigravity' : 'codex', outcome: 'succeeded',
+      dedupeKey: dispatchId, startedAt: time + start, endedAt: time + end, meta: { worktreePath },
+    }, {}, options);
+  assert.equal((await collect('code', 0, 2000))?.usageSource, 'native_usage');
+  assert.equal((await collect('redo', 100, 5000))?.usageSource, 'native_usage');
+  assert.equal((await collect('overlap', 3000, 4500))?.usageSource, 'unavailable');
+  assert.equal((await collect('wrong-path', 500, 1500, 'D:/Other'))?.usageSource, 'unavailable');
+  assert.equal((await collect('review', 5000, 8000))?.usageSource, 'unavailable');
+  const cc = open('cc-switch.db', `
+    CREATE TABLE proxy_request_logs (request_id TEXT, session_id TEXT, app_type TEXT, model TEXT,
+      input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_creation_tokens INTEGER,
+      input_token_semantics INTEGER, data_source TEXT, created_at INTEGER);
+    CREATE TABLE session_usage_dedup (request_id TEXT, data_source TEXT, semantic_id TEXT);
+  `);
+  const add = cc.prepare("INSERT INTO proxy_request_logs VALUES (?, ?, 'agy', 'gemini-4-neon-high', 40, 10, 60, 0, 2, ?, ?)");
+  const second = time / 1000;
+  add.run('out-of-window', 'agy-conversation', 'agy_session', second + 4);
+  add.run('other-session', 'other', 'agy_session', second + 6);
+  add.run('imported', 'agy-conversation', 'agy_session', second + 6);
+  add.run('proxied', 'agy-conversation', 'proxy', second + 6);
+  cc.exec("INSERT INTO session_usage_dedup VALUES ('imported','agy_session','request'), ('proxied','proxy','request')");
+  cc.exec('BEGIN EXCLUSIVE');
+  try { assert.deepEqual(backfillStepUsage(ledger, options), { examined: 3, recovered: 0, remaining: 3 }); }
+  finally { cc.exec('ROLLBACK'); }
+  assert.deepEqual(backfillStepUsage(ledger, options), { examined: 3, recovered: 1, remaining: 2 });
+  assert.deepEqual(backfillStepUsage(ledger, options), { examined: 2, recovered: 0, remaining: 2 });
+  const logs = join(dir, 'agy-sessions', 'account', 'brain', 'agy-conversation', '.system_generated', 'logs');
+  mkdirSync(logs, { recursive: true });
+  const reviewStep = { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+    model: 'gemini-4-neon-high', created_at: new Date(time + 9000).toISOString(),
+    input_tokens: 20, cache_read_tokens: 50, output_tokens: 5 };
+  const replay = { ...reviewStep, step_index: 2 };
+  writeFileSync(join(logs, 'transcript_full.jsonl'), [
+    { ...replay, created_at: new Date(time + 6000).toISOString() },
+    reviewStep, reviewStep, replay,
+  ].map((entry) => JSON.stringify(entry)).join('\r\n'));
+  assert.equal((await collect('native-review', 8000, 11000))?.usageSource, 'native_usage');
+  const rows = ledger.db.prepare(`SELECT dispatch_id, session_id, input_tokens, cache_read_tokens,
+    uncached_input_tokens, output_tokens, total_tokens FROM step_token_usage ORDER BY started_at`).all();
+  assert.deepEqual(rows.map((row) => Object.values(row)), [
+    ['code', 'codex-thread', 100, 60, 40, 20, 120],
+    ['redo', 'codex-thread', 300, 200, 100, 10, 310],
+    ['wrong-path', null, null, null, null, null, null],
+    ['overlap', 'codex-thread', null, null, null, null, null],
+    ['review', 'agy-conversation', 100, 60, 40, 10, 110],
+    ['native-review', 'agy-conversation', 70, 50, 20, 5, 75],
+  ]);
+});
 
 function createTempScope(t: TestContext, prefix = '.test-tmp-telemetry-') {
   const dir = mkdtempSync(join(process.cwd(), prefix));

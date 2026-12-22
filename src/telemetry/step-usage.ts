@@ -4,9 +4,14 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Ledger } from '../ledger/ledger.js';
+import { writeTransaction } from '../ledger/transaction.js';
 import type { OrcaWorkerEvent, OrcaWorkerOutput } from '../orca/adapter.js';
 import type { WorkerObserver } from '../orca/observation.js';
 import type { OrcaRecord } from '../orca/runner.js';
+import {
+  containsLoggedSecond, findOrcaUsageBinding, readAntigravityTranscriptUsage, readCodexRolloutUsage,
+  type OrcaUsageBinding, type UsageWindow,
+} from './orca-usage.js';
 
 export const STEP_STAGES = ['planning', 'coding', 'rework', 'review', 'verify', 'failover', 'other'] as const;
 export type StepStage = (typeof STEP_STAGES)[number];
@@ -405,7 +410,8 @@ function parseUsageObject(raw: unknown): ParsedSingleUsage | null {
     ?? obj.cache_write_tokens
     ?? obj.cacheWriteTokens
     ?? obj.cache_creation_tokens
-    ?? obj.cacheCreationTokens,
+    ?? obj.cacheCreationTokens
+    ?? obj.cache_write_input_tokens,
   );
 
   const rawOutput = asNonNegInt(
@@ -421,7 +427,8 @@ function parseUsageObject(raw: unknown): ParsedSingleUsage | null {
     outputDetails?.reasoning_tokens
     ?? outputDetails?.reasoningTokens
     ?? obj.reasoning_tokens
-    ?? obj.reasoningTokens,
+    ?? obj.reasoningTokens
+    ?? obj.reasoning_output_tokens,
   );
   const separateThinking = asNonNegInt(
     obj.thinking_tokens
@@ -770,7 +777,7 @@ interface CcSwitchRawRow {
  */
 export function queryCcSwitchSessionUsage(
   sessionId: string | null | undefined,
-  options: { dbPath?: string; env?: NodeJS.ProcessEnv } = {},
+  options: { dbPath?: string; env?: NodeJS.ProcessEnv; window?: UsageWindow; appType?: string } = {},
 ): ResolvedUsageMetrics | null {
   const cleanSessionId = sessionId?.trim();
   if (!cleanSessionId) return null;
@@ -779,8 +786,7 @@ export function queryCcSwitchSessionUsage(
 
   let db: DatabaseSync | undefined;
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true });
-    try { db.exec('PRAGMA busy_timeout = 1000'); } catch { /* ignore read-only pragma limitations */ }
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 0 });
     const hasLogsTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'proxy_request_logs'").get();
     if (!hasLogsTable) return null;
 
@@ -788,6 +794,8 @@ export function queryCcSwitchSessionUsage(
       db.prepare('PRAGMA table_info(proxy_request_logs)').all().map((col) => String(col.name)),
     );
     if (!logColumns.has('session_id') || !logColumns.has('request_id')) return null;
+    if (options.window && !logColumns.has('created_at')) return null;
+    if (options.appType && !logColumns.has('app_type')) return null;
 
     const hasDedupTable = Boolean(
       db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_usage_dedup'").get(),
@@ -801,8 +809,9 @@ export function queryCcSwitchSessionUsage(
     const selectDataSource = logColumns.has('data_source') ? 'l.data_source' : "'proxy' AS data_source";
     const selectEffort = logColumns.has('reasoning_effort') ? 'l.reasoning_effort' : 'NULL AS reasoning_effort';
     const selectCreatedAt = logColumns.has('created_at') ? 'l.created_at' : '0 AS created_at';
+    const sourceOrder = logColumns.has('data_source') ? "CASE WHEN l.data_source = 'proxy' THEN 0 ELSE 1 END," : '';
 
-    const sql = hasDedupTable
+    const sql = hasDedupTable && logColumns.has('data_source')
       ? `SELECT l.request_id, l.model, ${selectRequestModel}, ${selectPricingModel}, ${selectProviderType}, ${selectAppType},
           l.input_tokens, l.output_tokens, l.cache_read_tokens, l.cache_creation_tokens,
           ${selectSemantics}, ${selectDataSource}, ${selectEffort}, ${selectCreatedAt},
@@ -810,14 +819,14 @@ export function queryCcSwitchSessionUsage(
          FROM proxy_request_logs l
          LEFT JOIN session_usage_dedup d ON d.request_id = l.request_id AND d.data_source = l.data_source
          WHERE l.session_id = ?
-         ORDER BY CASE WHEN l.data_source = 'proxy' THEN 0 ELSE 1 END, ${selectCreatedAt} ASC, l.request_id ASC`
+         ORDER BY ${sourceOrder} ${selectCreatedAt} ASC, l.request_id ASC`
       : `SELECT l.request_id, l.model, ${selectRequestModel}, ${selectPricingModel}, ${selectProviderType}, ${selectAppType},
           l.input_tokens, l.output_tokens, l.cache_read_tokens, l.cache_creation_tokens,
           ${selectSemantics}, ${selectDataSource}, ${selectEffort}, ${selectCreatedAt},
           NULL AS semantic_id
          FROM proxy_request_logs l
          WHERE l.session_id = ?
-         ORDER BY CASE WHEN l.data_source = 'proxy' THEN 0 ELSE 1 END, ${selectCreatedAt} ASC, l.request_id ASC`;
+         ORDER BY ${sourceOrder} ${selectCreatedAt} ASC, l.request_id ASC`;
 
     const rawRows = db.prepare(sql).all(cleanSessionId) as unknown as CcSwitchRawRow[];
     if (!rawRows.length) return null;
@@ -827,11 +836,17 @@ export function queryCcSwitchSessionUsage(
     const uniqueRows: CcSwitchRawRow[] = [];
 
     for (const row of rawRows) {
+      if (options.appType && row.app_type !== options.appType) continue;
       const reqId = String(row.request_id);
       if (seenRequestIds.has(reqId)) continue;
       if (row.semantic_id && seenSemanticIds.has(row.semantic_id)) continue;
       seenRequestIds.add(reqId);
       if (row.semantic_id) seenSemanticIds.add(row.semantic_id);
+      // CC Switch stores epoch seconds. Use disjoint, half-open windows at that precision.
+      if (options.window && !containsLoggedSecond(row.created_at, options.window)) continue;
+      // A failed request with no reported usage can be stored as all zeroes.
+      if (options.window && ![row.input_tokens, row.cache_read_tokens, row.cache_creation_tokens, row.output_tokens]
+        .some((count) => count > 0)) continue;
       uniqueRows.push(row);
     }
 
@@ -848,6 +863,8 @@ export function queryCcSwitchSessionUsage(
     let effort: string | null = null;
 
     for (const row of uniqueRows) {
+      if ([row.input_tokens, row.cache_read_tokens, row.cache_creation_tokens, row.output_tokens]
+        .some((count) => !Number.isSafeInteger(count) || count < 0)) return null;
       const semantics = Number(row.input_token_semantics ?? 0);
       const rawInput = Math.max(0, Number(row.input_tokens ?? 0) || 0);
       const cacheRead = Math.max(0, Number(row.cache_read_tokens ?? 0) || 0);
@@ -1059,8 +1076,111 @@ export function safeRecordStepUsage(
 export interface CollectAndRecordOptions {
   orca?: WorkerObserver;
   ccSwitchDbPath?: string;
+  env?: NodeJS.ProcessEnv;
+  local?: boolean;
   onError?: (error: unknown) => void;
   readTranscript?: boolean;
+}
+
+type WorkerUsageStep = Pick<StepUsageInput,
+  'dispatchId' | 'sessionId' | 'provider' | 'startedAt' | 'endedAt' | 'meta'>;
+
+function localBinding(step: WorkerUsageStep, options: CollectAndRecordOptions): OrcaUsageBinding | null {
+  if (options.local === false) return null;
+  return findOrcaUsageBinding({ ...step, worktreePath: asNonEmptyString(step.meta?.worktreePath) }, options.env);
+}
+
+function resolveWorkerUsage(step: WorkerUsageStep, sources: NativeUsageSources, options: CollectAndRecordOptions,
+  binding = localBinding(step, options),
+) {
+  const sessionId = step.sessionId ?? extractSessionId(sources);
+  const startedAt = Math.max(step.startedAt, binding?.dispatchedAt ?? step.startedAt);
+  const window = step.endedAt != null && step.endedAt > startedAt
+    ? { startedAt, endedAt: step.endedAt } : null;
+  const ccOptions = { ...(options.ccSwitchDbPath ? { dbPath: options.ccSwitchDbPath } : {}),
+    ...(options.env ? { env: options.env } : {}) };
+  const aliases = binding ? [binding.orcaSessionId, ...binding.sessions.map((session) => session.id)] : [];
+  if (window && binding) {
+    const usage = [];
+    for (const session of binding.sessions) {
+      const rollout = session.rollout
+        ? readCodexRolloutUsage(session.rollout, session.id, binding.worktreePath, window) : null;
+      const counts = rollout ? {
+        ...rollout.usage, modelCalls: rollout.modelCalls,
+        uncached_input_tokens: rollout.usage.input_tokens
+          - rollout.usage.cached_input_tokens - rollout.usage.cache_write_input_tokens,
+      } : session.transcript ? readAntigravityTranscriptUsage(session.transcript, window) : null;
+      const counted = counts ? extractNativeUsage({ usage: counts }) : null;
+      if (counted) {
+        usage.push({ ...counted, sessionId: session.id,
+          thinkingTokens: rollout ? counted.thinkingTokens : null });
+      } else if (!session.rollout && !session.transcript) {
+        const cc = queryCcSwitchSessionUsage(session.id, { ...ccOptions, window,
+          appType: step.provider === 'antigravity' ? 'agy' : step.provider! });
+        if (cc) usage.push(cc);
+      }
+    }
+    if (usage.length === 1) return { metrics: usage[0]!, aliases, window };
+    // An aggregate transcript for a reused Orca chat can contain prior dispatches.
+  } else {
+    const native = extractNativeUsage(sources);
+    if (native && !binding) return { metrics: { ...native, sessionId }, aliases, window: null };
+    if (window && options.local !== false && sessionId) {
+      const cc = queryCcSwitchSessionUsage(sessionId, { ...ccOptions, window });
+      if (cc) return { metrics: cc, aliases, window };
+    }
+  }
+  return { metrics: { ...resolveStepUsage({}, {}), sessionId: binding?.orcaSessionId ?? sessionId },
+    aliases, window: null };
+}
+
+function hasUsageConflict(
+  ledger: Pick<Ledger, 'db'>, step: WorkerUsageStep, sessionId: string | null,
+  aliases: string[], window: UsageWindow | null, id?: string,
+): boolean {
+  const sessions = [...new Set([sessionId, ...aliases].filter((value): value is string => Boolean(value)))];
+  const existing = ledger.db.prepare(`
+    SELECT id, ended_at,
+      CASE WHEN json_valid(meta_json) THEN json_extract(meta_json, '$.usageStartedAt') END AS usage_started_at
+    FROM step_token_usage
+    WHERE usage_source <> 'unavailable' AND (dispatch_id = ? OR session_id IN (${sessions.map(() => '?').join(',')}))
+  `).all(step.dispatchId ?? null, ...sessions);
+  return existing.some((row) => {
+    if (row.id === id) return false;
+    return !window || typeof row.usage_started_at !== 'number' || row.ended_at === null
+      || (row.usage_started_at < window.endedAt && window.startedAt < Number(row.ended_at));
+  });
+}
+
+/** Fill only unavailable rows using local, attributable evidence. Safe to rerun as logs arrive. */
+export function backfillStepUsage(ledger: Pick<Ledger, 'db'>, options: CollectAndRecordOptions = {}) {
+  const rows = ledger.db.prepare(`
+    SELECT * FROM step_token_usage WHERE usage_source = 'unavailable' AND ended_at IS NOT NULL
+    ORDER BY started_at, id
+  `).all().map(rowFromDb);
+  const update = ledger.db.prepare(`
+    UPDATE step_token_usage SET session_id = ?, usage_source = ?, model_calls = coalesce(model_calls, ?),
+      input_tokens = ?, cache_read_tokens = ?, cache_write_tokens = ?, uncached_input_tokens = ?,
+      output_tokens = ?, thinking_tokens = ?, total_tokens = ?, meta_json = ?
+    WHERE id = ? AND usage_source = 'unavailable'
+  `);
+  let recovered = 0;
+  for (const row of rows) {
+    if (row.meta?.localUsage === false) continue;
+    const { metrics, aliases, window } = resolveWorkerUsage(row, {}, options);
+    if (metrics.usageSource === 'unavailable' || !window) continue;
+    recovered += writeTransaction(ledger.db, () => {
+      if (hasUsageConflict(ledger, row, metrics.sessionId, aliases, window, row.id)) return 0;
+      return Number(update.run(metrics.sessionId, metrics.usageSource, metrics.modelCalls,
+        metrics.inputTokens, metrics.cacheReadTokens, metrics.cacheWriteTokens, metrics.uncachedInputTokens,
+        metrics.outputTokens, metrics.thinkingTokens, metrics.totalTokens,
+        JSON.stringify({ ...row.meta, usageStartedAt: window.startedAt,
+          ...(metrics.thinkingIncludedInOutput === undefined ? {} : {
+            thinkingIncludedInOutput: metrics.thinkingIncludedInOutput,
+          }) }), row.id).changes);
+    });
+  }
+  return { examined: rows.length, recovered, remaining: rows.length - recovered };
 }
 
 /**
@@ -1085,24 +1205,22 @@ export async function collectAndRecordStepUsage(
 ): Promise<RecordStepUsageResult | null> {
   try {
     let workerOutput = sources.workerOutput;
-    const directNative = extractNativeUsage(sources);
-    if (!directNative && !workerOutput && options.readTranscript !== false && base.dispatchId && options.orca?.readWorkerOutput) {
+    const binding = localBinding(base, options);
+    if (!binding && !extractNativeUsage(sources) && !workerOutput && options.readTranscript !== false
+      && base.dispatchId && options.orca?.readWorkerOutput) {
       workerOutput = await options.orca
         .readWorkerOutput(base.dispatchId, { source: 'transcript', limit: 200 })
         .catch(() => undefined);
     }
 
-    const resolved = resolveStepUsage(
-      { ...sources, ...(workerOutput ? { workerOutput } : {}) },
-      {
-        ...(base.sessionId ? { sessionId: base.sessionId } : {}),
-        ...(options.ccSwitchDbPath ? { ccSwitchDbPath: options.ccSwitchDbPath } : {}),
-      },
-    );
+    const { metrics: resolved, aliases, window } = resolveWorkerUsage(
+      base, { ...sources, ...(workerOutput ? { workerOutput } : {}) }, options, binding);
 
     const input: StepUsageInput = {
       ...base,
-      sessionId: base.sessionId ?? resolved.sessionId,
+      sessionId: resolved.sessionId,
+      meta: { ...base.meta, ...(window ? { usageStartedAt: window.startedAt } : {}),
+        ...(options.local === false ? { localUsage: false } : {}) },
       provider: base.provider ?? resolved.provider,
       model: base.model ?? resolved.model,
       effort: base.effort ?? resolved.effort,
@@ -1122,7 +1240,14 @@ export async function collectAndRecordStepUsage(
         : { thinkingIncludedInOutput: resolved.thinkingIncludedInOutput }),
     };
 
-    return safeRecordStepUsage(ledger, input, options.onError);
+    return writeTransaction(ledger.db, () => {
+      if (input.usageSource !== 'unavailable'
+        && hasUsageConflict(ledger, base, resolved.sessionId, aliases, window)) {
+        input.usageSource = 'unavailable';
+        input.modelCalls = base.modelCalls ?? null;
+      }
+      return recordStepUsage(ledger, input);
+    });
   } catch (error) {
     options.onError?.(error);
     return null;

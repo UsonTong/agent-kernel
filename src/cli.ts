@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { userInfo } from 'node:os';
 import { readFile } from 'node:fs/promises';
@@ -18,7 +18,7 @@ import type { JsonValue } from './ledger/events.js';
 import { Ledger } from './ledger/ledger.js';
 import { PolicyStore } from './policy/policy.js';
 import {
-  exportStepUsageCsv, formatUsageReportTable, getUsageAnalytics, isStepRole, isStepStage, listStepUsage,
+  backfillStepUsage, exportStepUsageCsv, formatUsageReportTable, getUsageAnalytics, isStepRole, isStepStage, listStepUsage,
   type StepRole, type StepStage,
 } from './telemetry/step-usage.js';
 import { resolveWindowsNativeConfig, type WindowsNativeRuntimeConfig } from './runtime/windows-native.js';
@@ -377,6 +377,14 @@ async function main(): Promise<void> {
     case 'smoke': await smoke(args); break;
     case 'weekly-report': weeklyReport(args); break;
     case 'usage-report': process.stdout.write(runUsageReportCli(args)); break;
+    case 'backfill-usage': {
+      const { values } = parseArgs({ args, options: { db: { type: 'string' } } });
+      if (!values.db || !existsSync(values.db)) throw new Error('backfill-usage requires --db pointing to an existing ledger');
+      const db = new DatabaseSync(resolve(values.db), { timeout: 1000 });
+      try { process.stdout.write(JSON.stringify(backfillStepUsage({ db })) + '\n'); }
+      finally { db.close(); }
+      break;
+    }
     case 'provider-cooldown': providerCooldown(args); break;
     case 'set-project-concurrency': await setProjectConcurrency(args); break;
     case 'sync-baseline': {
@@ -408,7 +416,7 @@ async function main(): Promise<void> {
         await runMcpStdio({ config: await loadKernelClientConfig() });
       } catch { throw new Error('MCP stdio bridge failed. Use AGENT_KERNEL_CLIENT_CONFIG or AGENT_KERNEL_URL and AGENT_KERNEL_TOKEN.'); }
       break;
-    default: throw new Error('Expected serve, smoke, weekly-report, usage-report, provider-cooldown, set-project-concurrency, sync-baseline, mcp-stdio or a pilot command');
+    default: throw new Error('Expected serve, smoke, weekly-report, usage-report, backfill-usage, provider-cooldown, set-project-concurrency, sync-baseline, mcp-stdio or a pilot command');
   }
 }
 

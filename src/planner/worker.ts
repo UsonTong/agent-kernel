@@ -103,6 +103,7 @@ export class Planner {
         dedupeKey: `planning:${r.id}:${r.token}:${r.dispatch ?? 'nodisp'}`,
         meta: {
           planRequestId: r.id,
+          worktreePath: r.workspace,
           round: r.round,
           mode: r.mode,
           ...(meta?.fallbackFrom ? { fallbackFrom: meta.fallbackFrom } : {}),
@@ -114,6 +115,7 @@ export class Planner {
         ...(extras.workerRow ? { workerRow: extras.workerRow } : {}),
       },
       {
+        local: r.environment === (this.options.localEnvironment ?? 'wsl-local'),
         ...(orca ? { orca } : {}),
         ...(this.options.ccSwitchDbPath ? { ccSwitchDbPath: this.options.ccSwitchDbPath } : {}),
         ...(this.options.onError ? { onError: this.options.onError } : {}),

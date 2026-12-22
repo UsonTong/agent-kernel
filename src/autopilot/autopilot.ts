@@ -489,7 +489,8 @@ export class Autopilot {
 
   private async recordCodingTelemetry(
     task: TaskRow,
-    execution: Pick<ExecutionRow, 'executionId' | 'executionEnvironment' | 'provider' | 'model' | 'dispatchId' | 'runId' | 'startedAt' | 'summaryJson'>,
+    execution: Pick<ExecutionRow, 'executionId' | 'executionEnvironment' | 'provider' | 'model' | 'dispatchId' | 'runId' | 'startedAt' | 'summaryJson'>
+      & Partial<Pick<ExecutionRow, 'worktreePath'>>,
     outcome: StepOutcome,
     extras: {
       event?: OrcaWorkerEvent | null;
@@ -532,6 +533,7 @@ export class Autopilot {
           dedupeKey,
           meta: {
             executionId: execution.executionId,
+            worktreePath: execution.worktreePath,
             reworkCount: task.reworkCount,
             ...(summary.branch ? { branch: summary.branch } : {}),
             ...(summary.fallbackFrom ? { fallbackFrom: summary.fallbackFrom } : {}),
@@ -543,6 +545,7 @@ export class Autopilot {
           ...(extras.workerRow ? { workerRow: extras.workerRow } : {}),
         },
         {
+          local: this.isLocalEnvironment(execution.executionEnvironment),
           ...(orca ? { orca } : {}),
           ...(this.options.ccSwitchDbPath ? { ccSwitchDbPath: this.options.ccSwitchDbPath } : {}),
           ...(this.options.onError ? { onError: this.options.onError } : {}),
@@ -1657,6 +1660,7 @@ export class Autopilot {
               dedupeKey: `review:${task.taskId}:${task.fencingToken}:${headCommit}:${candidate}:${index + 1}`,
               meta: {
                 headCommit,
+                worktreePath: base.worktreeSelector,
                 sameProviderFallback,
                 decision: result.decision,
                 ...(index > 0 ? { failoverFrom: candidates[index - 1]?.provider ?? null } : {}),
@@ -1665,6 +1669,7 @@ export class Autopilot {
             { ...(settledInfo?.event ? { event: settledInfo.event } : {}) },
             {
               orca,
+              local: this.isLocalEnvironment(environment),
               ...(this.options.ccSwitchDbPath ? { ccSwitchDbPath: this.options.ccSwitchDbPath } : {}),
               ...(this.options.onError ? { onError: this.options.onError } : {}),
             },
@@ -1708,11 +1713,12 @@ export class Autopilot {
               endedAt: blockedEndedAt,
               durationMs: Math.max(0, blockedEndedAt - reviewStartedAt),
               dedupeKey: `review:${task.taskId}:${task.fencingToken}:${headCommit}:${candidate}:${index + 1}`,
-              meta: { headCommit, sameProviderFallback, blockedReason: error.blockedReason },
+              meta: { headCommit, worktreePath: base.worktreeSelector, sameProviderFallback, blockedReason: error.blockedReason },
             },
             {},
             {
               orca,
+              local: this.isLocalEnvironment(environment),
               ...(this.options.ccSwitchDbPath ? { ccSwitchDbPath: this.options.ccSwitchDbPath } : {}),
               ...(this.options.onError ? { onError: this.options.onError } : {}),
               readTranscript: false,
@@ -1901,12 +1907,13 @@ export class Autopilot {
       const attempt = current.reworkCount + 1;
       try {
         await this.followAuthor(execution);
+        const reworkStartedAt = this.clock();
         await this.client(execution.executionEnvironment).sendToDispatch(execution.dispatchId!, `Rework ${attempt}/${current.maxRework}: acceptance ${result.verdict}`,
           buildReworkMessage({ attempt, maxRework: current.maxRework, verdict: result.verdict, reasons, branch,
             context: { taskId, baseCommit: execution.baseCommit, headCommit, spec: parseTaskSpec(JSON.parse(current.specJson) as JsonValue, current.title),
               contract: projectContract(this.ledger, current.projectId) ?? { commands: [] } } }));
         this.state.requestRework(taskId, { verdict: result.verdict, reasons, headCommit, attempt }, this.credentials(current));
-        this.turnStartedAt.set(execution.executionId, this.clock());
+        this.turnStartedAt.set(execution.executionId, reworkStartedAt);
         // A successful send can start a successor. Transient show errors are retried by collect.
         await this.followAuthor(execution).catch((error: unknown) => this.options.onError?.(error));
         return;
