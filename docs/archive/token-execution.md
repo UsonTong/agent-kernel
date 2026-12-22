@@ -52,7 +52,7 @@ node scripts/token-meter.mjs $base $meterOutput "$env:APPDATA/npm/node_modules/@
 | A 合计 | 102475 | 91861 | 10614 | 1113 | 103588 | 5 | 1402 | — |
 | B 合计 | 104933 | 93374 | 11559 | 1158 | 106091 | 5 | 2836 | −2.42% |
 
-四组都核对到第 217 行 a 保持 437、b 从 437 变为 822，测试退出 0 和 17，第 802 行 fixture.ts:67，均交接待核事项。该源码位置来自模拟错误文本。原始计量事件与交接见 [token-evidence](token-evidence/)。加权节省率按 1−ΣB/ΣA。小样本整体退化，直接组基线已经定点查询，B 多一次工具且交接更长。无法推断长期节省、订阅额度或历史调用是否无效。
+四组都核对到第 217 行 a 保持 437、b 从 437 变为 822，测试退出 0 和 17，第 802 行 fixture.ts:67，均交接待核事项。该源码位置来自模拟错误文本。原始计量事件与交接见 [token-evidence](../token-evidence/)。加权节省率按 1−ΣB/ΣA。小样本整体退化，直接组基线已经定点查询，B 多一次工具且交接更长。无法推断长期节省、订阅额度或历史调用是否无效。
 
 固定无模型脚本另测全读与定点批读、重复读、变更、强制复核、长日志正常/故意失败/超时/取消。A/B 均得到 0、17、124、143 和失败行 20002，合成日志同位置。进程启动 12→8，回传字符 37890→1716。此项没有模型调用或 Token 计量，不能代替上述实测。
 
@@ -111,7 +111,7 @@ node scripts/token-meter.mjs $base $meterOutput "$env:APPDATA/npm/node_modules/@
 
 按未缓存+输出计：直接组节省 53.06%（21,748 → 10,209），内核组节省 65.60%（32,001 → 11,007），合计节省 60.53%（53,749 → 21,216）。此前另有一轮因 `kernel-A` 启动期 `googleapis.com` TLS EOF（0 Token）中断的前置运行（`.test-tmp-second/meter-agy/`），其中已完成的 `direct-A` vs `direct-B` 亦复现同向节省 36.16%（108,737 → 69,417，工具 9 → 2，命令 3 → 1）。
 
-结果一致性核验：4 组均准确检出第 217 行 `a.txt` 保持 `marker a 437`、`b.txt` 从 `437` 变为 `822`、退出码 `ok=0` 与 `bad=17`、失败源 `ERROR fixture.ts:67`（由 `check.cjs:1` 输出）与顺序行号 `802`（`direct-A` 与 `kernel-B` 同时如实标注了 `2>&1` 并发合流偏移行号 397 / 191 与顺序行号 802），且均列出待复核项。脱敏汇总见 [round2-agy](token-evidence/round2-agy/)，完整原始事件流保存在本地 `.test-tmp-second/meter-agy-full/`。
+结果一致性核验：4 组均准确检出第 217 行 `a.txt` 保持 `marker a 437`、`b.txt` 从 `437` 变为 `822`、退出码 `ok=0` 与 `bad=17`、失败源 `ERROR fixture.ts:67`（由 `check.cjs:1` 输出）与顺序行号 `802`（`direct-A` 与 `kernel-B` 同时如实标注了 `2>&1` 并发合流偏移行号 397 / 191 与顺序行号 802），且均列出待复核项。脱敏汇总见 [round2-agy](../token-evidence/round2-agy/)，完整原始事件流保存在本地 `.test-tmp-second/meter-agy-full/`。
 
 ### 4. 局限与启用前提
 
