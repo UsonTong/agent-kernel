@@ -80,6 +80,12 @@ function tools(service: KernelApiService) {
       tasks: { type: 'array', items: obj },
       joinTask: obj,
     }, ['tasks'], (a) => service.fanoutTasks(a)),
+    spawn_subtasks: tool('Spawn one batch of up to eight parallel subtasks from a running root, with an optional join', {
+      taskId: str,
+      batchId: str,
+      tasks: { type: 'array', items: obj, minItems: 1, maxItems: 8 },
+      joinTask: obj,
+    }, ['taskId', 'tasks'], (a) => service.spawnSubtasks(stringField(a, 'taskId'), a)),
     list_task_artifacts: tool('List structured artifact summaries and URIs attached to a task', { taskId: str }, ['taskId'],
       (a) => service.listTaskArtifacts(stringField(a, 'taskId'))),
     record_task_artifact: tool('Attach a structured artifact summary and URI to a task', {

@@ -29,7 +29,7 @@ export interface SchedulerOptions {
 
 export type SchedulingBlock = 'scheduler_paused' | 'pending_review_backpressure';
 export type CandidateSkip = 'global_concurrency' | 'project_concurrency' | 'provider_concurrency'
-  | 'no_provider' | 'task_no_longer_claimable' | 'dependency_blocked';
+  | 'no_provider' | 'task_no_longer_claimable' | 'dependency_blocked' | 'resource_conflict';
 
 export interface DispatchPlan extends SchedulingCandidate {
   provider: string;
@@ -82,6 +82,19 @@ function configuredRoute(routesJson: string | null, spec: JsonValue): ProjectRou
 interface ProviderReservation {
   provider: string;
   fencingToken: number;
+}
+
+function taskResources(projectId: string, spec: JsonValue) {
+  const data = spec && typeof spec === 'object' && !Array.isArray(spec) ? spec : {};
+  const lock = typeof data.resourceLock === 'string' ? data.resourceLock.trim().toLowerCase() : '';
+  const paths = Array.isArray(data.ownedPaths) ? data.ownedPaths.flatMap((path) =>
+    typeof path === 'string' ? [path.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase()] : []) : [];
+  return { projectId, lock, paths };
+}
+
+function resourcesConflict(a: ReturnType<typeof taskResources>, b: ReturnType<typeof taskResources>): boolean {
+  return Boolean(a.lock && a.lock === b.lock) || (a.projectId === b.projectId && a.paths.some((left) =>
+    b.paths.some((right) => left === right || left.startsWith(right + '/') || right.startsWith(left + '/'))));
 }
 
 const codingStatuses = "'claimed', 'running'";
@@ -181,6 +194,10 @@ export class Scheduler {
   }
 
   tick(nowMs: number, onlyTaskId?: string): TickResult {
+    return writeTransaction(this.ledger.db, () => this.claimReadyTasks(nowMs, onlyTaskId));
+  }
+
+  private claimReadyTasks(nowMs: number, onlyTaskId?: string): TickResult {
     const outcome: TickResult = {
       reclaimed: this.state.reclaimExpiredLeases(nowMs), dispatches: [], skipped: [], blockedReason: null,
     };
@@ -191,6 +208,14 @@ export class Scheduler {
     }
 
     const { coding, projectCounts, providerCounts } = this.capacity(nowMs);
+    const heldResources = (this.ledger.db.prepare(`
+      SELECT id, project_id AS projectId, spec_json AS specJson FROM tasks t
+      WHERE (status IN ('claimed','running','verifying','merging') AND lease_expires_at > ?)
+        OR EXISTS (SELECT 1 FROM executions e WHERE e.task_id = t.id
+          AND e.status IN ('starting','running') AND e.dispatch_id IS NOT NULL
+          AND e.fencing_token < t.fencing_token AND json_extract(e.summary_json, '$.worktreeSelector') IS NOT NULL)
+    `).all(nowMs) as { id: string; projectId: string; specJson: string }[]).map(({ id, projectId, specJson }) =>
+      ({ id, ...taskResources(projectId, JSON.parse(specJson) as JsonValue) }));
     const candidates = this.ledger.db.prepare(`
       SELECT t.id AS taskId, t.title, t.project_id AS projectId, t.spec_json AS specJson, p.max_concurrency AS maxConcurrency,
         p.routes_json AS routesJson
@@ -214,6 +239,11 @@ export class Scheduler {
         continue;
       }
       const candidate = { taskId, projectId, spec: JSON.parse(specJson) as JsonValue };
+      const resources = taskResources(projectId, candidate.spec);
+      if (heldResources.some((held) => held.id === taskId || resourcesConflict(resources, held))) {
+        outcome.skipped.push({ taskId, reason: 'resource_conflict' });
+        continue;
+      }
       const route = this.resolveRoute
         ? this.resolveRoute({ ...candidate, title, routes: routesJson ? JSON.parse(routesJson) as JsonValue : null })
         : configuredRoute(routesJson, candidate.spec);
@@ -233,6 +263,7 @@ export class Scheduler {
         const task = this.state.claimTask(taskId, this.ownerId, this.leaseDurationMs, nowMs);
         this.reservations.set(taskId, { provider, fencingToken: task.fencingToken });
         outcome.dispatches.push({ ...candidate, ...route, provider, task });
+        heldResources.push({ id: taskId, ...resources });
         codingTotal += 1;
         projectCounts.set(projectId, projectCount + 1);
         providerCounts.set(provider, providerCount + 1);

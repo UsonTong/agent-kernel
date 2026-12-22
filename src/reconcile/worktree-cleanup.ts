@@ -170,6 +170,7 @@ export async function pruneManagedWorktrees(
     JOIN projects p ON p.id = t.project_id
     WHERE e.execution_environment = 'wsl-local'
       AND e.worktree_path IS NOT NULL
+      AND json_extract(e.summary_json, '$.workspaceKind') IS NOT 'scratch'
       AND (? IS NULL OR e.task_id = ?)
     ORDER BY e.started_at ASC, e.id ASC
   `).all(options.taskId ?? null, options.taskId ?? null) as unknown as CandidateRow[];

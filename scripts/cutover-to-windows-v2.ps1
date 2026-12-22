@@ -212,7 +212,7 @@ function Build-LauncherContent(
     "`$env:KERNEL_AUTOPILOT_REVIEWERS = 'claude,antigravity,codex'",
     "`$env:KERNEL_AUTOPILOT_FALLBACK_PROVIDERS = 'codex,claude,antigravity'",
     "`$env:KERNEL_AUTOPILOT_ALLOW_SAME_PROVIDER_REVIEW_FALLBACK = '1'",
-    "`$env:KERNEL_AUTOPILOT_MAX_PER_PROVIDER = '3'",
+    "`$env:KERNEL_AUTOPILOT_MAX_PER_PROVIDER = '10'",
     "& '$(Escape-PsSingleQuote $NodePath)' '$(Escape-PsSingleQuote $CliEntryPath)' serve *>> `$logFile"
   )
   return ($lines -join "`r`n") + "`r`n"
@@ -416,7 +416,7 @@ try {
       KERNEL_AUTOPILOT_REVIEWERS = 'claude,antigravity,codex'
       KERNEL_AUTOPILOT_FALLBACK_PROVIDERS = 'codex,claude,antigravity'
       KERNEL_AUTOPILOT_ALLOW_SAME_PROVIDER_REVIEW_FALLBACK = '1'
-      KERNEL_AUTOPILOT_MAX_PER_PROVIDER = '3'
+      KERNEL_AUTOPILOT_MAX_PER_PROVIDER = '10'
     }
 
     $report = [ordered]@{

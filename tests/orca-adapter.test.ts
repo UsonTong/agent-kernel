@@ -55,6 +55,20 @@ function failedStart(data: OrcaRecord): OrcaCommandError {
   });
 }
 
+test('registers scratch folders without Git and reuses an existing Windows folder', async () => {
+  const { adapter, runner } = adapterFor([
+    { command: 'repo list', reply: { repos: [] } },
+    { command: 'repo add', reply: {}, inspect: (args) => {
+      assert.equal(argument(args, '--kind'), 'folder');
+      assert.equal(argument(args, '--path'), 'D:/scratch/output');
+    } },
+    { command: 'repo list', reply: { repos: [{ id: 'folder-1', path: 'D:/scratch/output' }] } },
+  ]);
+  await adapter.registerFolder('D:/scratch/output');
+  await adapter.registerFolder('d:\\scratch\\output');
+  runner.assertFinished();
+});
+
 test('probes ready runtime capabilities, enforces exact version and rejects unavailable runtime', async () => {
   const { adapter, runner } = adapterFor([{
     command: 'status',

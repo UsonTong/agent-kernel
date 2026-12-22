@@ -33,6 +33,7 @@ import { Reconciler } from './reconcile/reconciler.js';
 import { clearProviderCooldown } from './routing/budget.js';
 import { Scheduler } from './scheduler/scheduler.js';
 import { checkProjectBaseline } from './verify/runner.js';
+import { ADHOC_PROJECT_ID, defaultScratchBaseDir } from './v2/workflow-modes.js';
 
 export function buildLocalOrcaOptions(config: Pick<WindowsNativeRuntimeConfig, 'runtimeMode' | 'orcaBin'>): {
   executable: string;
@@ -76,7 +77,10 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   const ledger = new ObservableLedger(dbPath, env.KERNEL_PROJECT_DOCS_DIR);
   const policyStore = new PolicyStore(explicitNative ? nativeConfig.policyPath : env.KERNEL_POLICY_PATH);
   const processRegistry = new ProcessRegistry();
-  const scheduler = new Scheduler(ledger, { maxPerProvider: config.maxPerProvider });
+  const limits = {
+    maxPerProvider: config.maxPerProvider, maxGlobalCoding: config.maxGlobalCoding, maxPendingReview: config.maxPendingReview,
+  };
+  const scheduler = new Scheduler(ledger, limits);
   const orcaOptions = buildLocalOrcaOptions(nativeConfig);
   const localEnvironment = nativeConfig.executionEnvironment;
   const orca = new OrcaReconcileClient(orcaOptions);
@@ -88,17 +92,23 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   const effectiveProjectIds = (): string[] => effectiveAutopilotProjects(ledger.db, config.projectIds);
   const startupProjectIds = effectiveProjectIds();
   if (startupProjectIds.length) {
-    const first = ledger.db.prepare(`SELECT repo_path AS repoPath FROM projects WHERE id IN (${startupProjectIds.map(() => '?').join(',')})
+    const first = ledger.db.prepare(`SELECT id, repo_path AS repoPath FROM projects WHERE id != 'adhoc' AND id IN (${startupProjectIds.map(() => '?').join(',')})
       ORDER BY execution_environment=? DESC, created_at, id LIMIT 1`).get(...startupProjectIds, localEnvironment) as { repoPath: string } | undefined;
-    const mailboxWorktree = config.mailboxWorktree ?? (first ? `path:${first.repoPath}` : undefined);
+    const scratchMailbox = !first && !config.mailboxWorktree && startupProjectIds.includes(ADHOC_PROJECT_ID)
+      ? resolve(defaultScratchBaseDir(env), 'kernel-mailbox') : undefined;
+    const mailboxFolder = process.platform === 'win32' ? scratchMailbox?.replaceAll('\\', '/') : scratchMailbox;
+    const mailboxPath = first?.repoPath ?? mailboxFolder;
+    const mailboxWorktree = config.mailboxWorktree ?? (mailboxPath ? `path:${mailboxPath}` : undefined);
     if (mailboxWorktree) {
-      autopilot = new Autopilot(ledger, new OrcaAdapter({ ...orcaOptions, mailboxWorktree, mailboxTitle: 'kernel-autopilot-mailbox' }), {
+      if (mailboxFolder) mkdirSync(mailboxFolder, { recursive: true });
+      autopilot = new Autopilot(ledger, new OrcaAdapter({ ...orcaOptions, mailboxWorktree,
+        ...(mailboxFolder ? { mailboxFolder } : {}), mailboxTitle: 'kernel-autopilot-mailbox' }), {
         projectIds: effectiveProjectIds, projectOrigins, targets, localEnvironment, intervalMs: config.intervalMs, leaseDurationMs: config.leaseDurationMs,
         ...(process.platform === 'linux' && userInfo().username === 'kernel' ? { reviewReader: env.KERNEL_REVIEW_READER ?? 'agent' } : {}),
         ...(nativeConfig.modelSettingsPath ? { modelSettingsPath: nativeConfig.modelSettingsPath } : {}),
         workerStartTimeoutMs: config.workerStartTimeoutMs, workerStallMs: config.workerStallMs, reviewTimeoutMs: config.reviewTimeoutMs, reviewerProviders: config.reviewerProviders,
         reviewerExclude: config.reviewerExclude, allowSameProviderReviewFallback: config.allowSameProviderReviewFallback,
-        maxPerProvider: config.maxPerProvider,
+        ...limits,
         policyStore,
         processRegistry,
         router: { defaultRoutes: config.defaultRoutes, fallbackProviders: config.fallbackProviders }, mailboxWorktree, onError,

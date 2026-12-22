@@ -545,7 +545,7 @@ export async function onboard(input, options = {}) {
     // 内核登记
     const verifyCommand = picked.kept.map((item) => item.label).join(' + ').slice(0, 3900);
     const created = await api('POST', '/api/projects', { id: projectId, name: projectId, repoPath: located.repoPath, defaultBranch: located.defaultBranch,
-      execution_environment: 'win-native', orca_repo: `id:${orca.id}`, maxConcurrency: 2, verifyCommand, contract: picked.contract });
+      execution_environment: 'win-native', orca_repo: `id:${orca.id}`, verifyCommand, contract: picked.contract });
     if (!created.ok) throw new OnboardError(`内核登记失败（HTTP ${created.status}）：${typeof created.data === 'object' ? created.data?.error : created.data}`, 'kernel');
     registered = true;
     report.done.push('已在内核登记项目');
