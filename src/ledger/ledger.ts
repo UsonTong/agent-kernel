@@ -1,5 +1,6 @@
 import { chmodSync, closeSync, openSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { vacuumInto, type BackupVerification } from './backup.js';
 import { appendEvent, queryEvents, type EventInput, type EventQuery, type LedgerEvent } from './events.js';
@@ -7,6 +8,32 @@ import { migrate } from './migrations.js';
 
 const busyTimeoutMs = 5000;
 const walRetrySignal = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+
+function isMemoryDatabasePath(path: string): boolean {
+  const trimmed = path.trim();
+  return trimmed === ':memory:' || trimmed.startsWith('file::memory:');
+}
+
+export function resolveDocsDir(
+  dbPath: string,
+  docsDir?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const explicit = docsDir?.trim();
+  if (explicit) return explicit;
+  const fromEnv = env.KERNEL_PROJECT_DOCS_DIR?.trim();
+  if (fromEnv) return resolve(fromEnv);
+  const dataDir = env.KERNEL_DATA_DIR?.trim();
+  if (dataDir) return join(resolve(dataDir), 'projects');
+  const trimmedPath = dbPath.trim();
+  if (trimmedPath && !isMemoryDatabasePath(trimmedPath)) {
+    return join(dirname(resolve(trimmedPath)), 'projects');
+  }
+  return platform === 'win32'
+    ? join(tmpdir(), 'agent-kernel', 'projects')
+    : '/srv/kernel/projects';
+}
 
 function enableWal(database: DatabaseSync, path: string): void {
   const deadline = performance.now() + busyTimeoutMs;
@@ -28,20 +55,25 @@ function enableWal(database: DatabaseSync, path: string): void {
 export class Ledger {
   readonly path: string;
   readonly db: DatabaseSync;
+  readonly docsDir: string;
 
-  constructor(path: string, readonly docsDir = process.env.KERNEL_PROJECT_DOCS_DIR || '/srv/kernel/projects') {
-    this.path = resolve(path);
-    try {
-      closeSync(openSync(this.path, 'wx', 0o600));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  constructor(path: string, docsDir?: string) {
+    const isMemory = isMemoryDatabasePath(path);
+    this.path = isMemory ? path.trim() : resolve(path);
+    this.docsDir = resolveDocsDir(this.path, docsDir);
+    if (!isMemory) {
+      try {
+        closeSync(openSync(this.path, 'wx', 0o600));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      }
+      if (process.platform !== 'win32') chmodSync(this.path, 0o600);
     }
-    if (process.platform !== 'win32') chmodSync(this.path, 0o600);
 
     this.db = new DatabaseSync(this.path);
     try {
       this.db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
-      enableWal(this.db, this.path);
+      if (!isMemory) enableWal(this.db, this.path);
       this.db.exec('PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;');
       migrate(this.db);
     } catch (error) {

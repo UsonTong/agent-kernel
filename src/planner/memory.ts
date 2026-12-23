@@ -6,12 +6,45 @@ import { writeTransaction } from '../ledger/transaction.js';
 
 type Doc = 'PROFILE' | 'STATE' | 'DECISIONS';
 
+function isNotFound(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException | null)?.code === 'ENOENT';
+}
+
+function defaultDocText(doc: Doc, projectId: string): string {
+  return `# ${doc} (${projectId})\n`;
+}
+
 function directory(root: string, id: string, create = false) {
   if (!/^[a-zA-Z0-9][\w.-]{0,199}$/.test(id) || id.endsWith('.')) throw new Error('Invalid project directory');
   const path = join(root, id);
-  if (create) mkdirSync(path, { recursive: true, mode: 0o700 });
+  if (create) {
+    let missing = false;
+    try {
+      if (!lstatSync(path).isDirectory()) throw new Error('Expected project directory');
+    } catch (error) {
+      if (!isNotFound(error)) throw error;
+      missing = true;
+    }
+    if (missing) mkdirSync(path, { recursive: true, mode: 0o700 });
+  }
   if (!lstatSync(path).isDirectory()) throw new Error('Expected project directory');
   return path;
+}
+
+function ensureDoc(path: string, projectId: string, doc: Doc): void {
+  const file = join(path, doc + '.md');
+  try {
+    if (!lstatSync(file).isFile()) throw new Error('Invalid project document');
+    return;
+  } catch (error) {
+    if (!isNotFound(error)) throw error;
+  }
+  try {
+    writeFileSync(file, defaultDocText(doc, projectId), { mode: 0o600, flag: 'wx' });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code !== 'EEXIST') throw error;
+    if (!lstatSync(file).isFile()) throw new Error('Invalid project document');
+  }
 }
 
 function readDoc(path: string, doc: Doc) {
@@ -26,15 +59,24 @@ function readDoc(path: string, doc: Doc) {
 export function writeDoc(root: string, id: string, doc: Doc, text: string) {
   if (!['PROFILE','STATE','DECISIONS'].includes(doc)) throw new Error('Invalid document');
   const path = directory(root, id, true);
+  const target = join(path, doc + '.md');
+  try {
+    if (!lstatSync(target).isFile()) throw new Error('Invalid project document');
+  } catch (error) {
+    if (!isNotFound(error)) throw error;
+  }
   const tmp = join(path, randomUUID() + '.tmp');
   try {
     writeFileSync(tmp, text, { mode: 0o600, flag: 'wx' });
-    renameSync(tmp, join(path, doc + '.md'));
+    renameSync(tmp, target);
   } finally { rmSync(tmp, { force: true }); }
 }
 
 export function readMemory(root: string, projectId: string) {
-  const path = directory(root, projectId);
+  const path = directory(root, projectId, true);
+  ensureDoc(path, projectId, 'PROFILE');
+  ensureDoc(path, projectId, 'STATE');
+  ensureDoc(path, projectId, 'DECISIONS');
   const profile = readDoc(path, 'PROFILE');
   const state = readDoc(path, 'STATE');
   const decisions = readDoc(path, 'DECISIONS');
@@ -58,7 +100,9 @@ export function flushMemory(ledger: Ledger, projectId?: string) {
           JOIN events e ON e.seq=n.seq WHERE n.project_id=? ORDER BY e.seq`).all(id);
         for (const row of notes) {
           const doc = row.event_type === 'request.clarification_answered' ? 'DECISIONS' : 'STATE';
-          const current = readDoc(directory(docsDir, id), doc).text;
+          const path = directory(docsDir, id, true);
+          ensureDoc(path, id, doc);
+          const current = readDoc(path, doc).text;
           const tag = '<!-- kernel:' + row.event_id + ' -->';
           if (current.includes(tag)) continue;
           const line = String(row.note).replace(/\s+/g, ' ').trim();

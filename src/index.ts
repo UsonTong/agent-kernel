@@ -1,4 +1,4 @@
-export { Ledger } from './ledger/ledger.js';
+export { Ledger, resolveDocsDir } from './ledger/ledger.js';
 export { restoreFromBackup, verifyBackup } from './ledger/backup.js';
 export type { BackupVerification } from './ledger/backup.js';
 export type { EventInput, EventQuery, JsonValue, LedgerEvent } from './ledger/events.js';
