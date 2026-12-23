@@ -1,5 +1,5 @@
 import type { AcceptanceContract } from '../verify/contract.js';
-import type { TaskSpec } from './spec.js';
+import { allowsReadOnlyDelivery, type TaskSpec } from './spec.js';
 import { complexBrief, tokenBrief } from './token-budget.js';
 
 export interface WorkerBriefInput {
@@ -79,7 +79,9 @@ export function buildWorkerBrief(input: WorkerBriefInput): string {
 2. Do not merge, rebase onto, or push to \`${input.defaultBranch}\` or any other branch, and do not push to any remote.
 3. Preserve baseline tests and other protected files. The only additions allowed under protected paths are new test files in protected test directories, subject to the acceptance rule above. A commit that touches \`.claude/\`, \`.vscode/\` or \`.mcp.json\` is rejected outright.
 4. Do not special-case tests in production code or weaken assertions.
-5. When the goal is done, commit everything, then send worker_done with --outcome succeeded and put \`${COMMIT_MARKER}<full commit sha>\` in the body.
+5. ${allowsReadOnlyDelivery(spec)
+  ? 'For a read-only result, keep the worktree clean and report findings and any external deliverable paths in worker_done.'
+  : `When the goal is done, commit everything, then send worker_done with --outcome succeeded and put \`${COMMIT_MARKER}<full commit sha>\` in the body.`}
 6. If the goal is ambiguous or needs a decision, use \`orca orchestration ask\` and wait for the answer instead of guessing.`,
   ];
   return sections.join('\n\n');

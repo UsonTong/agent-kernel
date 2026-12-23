@@ -474,7 +474,6 @@ test('GSD 3-wave plan atomically persists DAG/fanout lineage, unlocks by wave in
       goal: 'Integrate all Wave 1 outputs and run verification',
       acceptance: ['npm test'],
       constraints: ['verify end-to-end'],
-      workflowMode: 'v1_standard',
     },
   };
 
@@ -519,6 +518,12 @@ test('GSD 3-wave plan atomically persists DAG/fanout lineage, unlocks by wave in
     assert.deepEqual(child.blockedBy, [w0Id]);
     assert.equal(child.dagStatus, 'waiting');
   }
+  const specFor = (id: string) => JSON.parse(String(f.ledger.db.prepare('SELECT spec_json FROM tasks WHERE id=?').get(id)?.spec_json));
+  assert.equal(specFor(w0Id).verifyProfile, 'fast');
+  assert.equal(specFor(w0Id).waveRole, 'intermediate');
+  assert.equal(specFor(String(w2Join.id)).verifyProfile, 'standard');
+  assert.equal(specFor(String(w2Join.id)).workflowMode, 'v2_guarded');
+  assert.equal(specFor(String(w2Join.id)).waveRole, 'join');
   assert.equal(w2Join.fanoutParentId, w0Id);
   assert.equal(w2Join.fanoutDepth, 1);
   assert.deepEqual((w2Join.blockedBy as string[]).slice().sort(), w1Ids);
@@ -867,4 +872,13 @@ test('Ledger derives default docsDir from KERNEL_DATA_DIR or dirname(dbPath)/pro
   // 5. :memory: fallback with no env vars stays safe per platform
   assert.equal(resolveDocsDir(':memory:', undefined, {}, 'win32'), join(tmpdir(), 'agent-kernel', 'projects'));
   assert.equal(resolveDocsDir(':memory:', undefined, {}, 'linux'), '/srv/kernel/projects');
+});
+
+test('Planner normalizes Android and Swift work into the backend role and preserves Web frontend', () => {
+  const items = ['apps/native-android/app-buyer/src/main/kotlin', 'apps/native-ios/App.swift', 'apps/web/src/ui'].map(path => ({
+    title: path, kind: 'frontend', goal: 'wire the contract', acceptance: ['works'], constraints: [], ownedPaths: [path],
+  }));
+  const result = parsePlan(block({ action: 'enqueue', summary: 'routes', stateNote: 'native', tasks: items }));
+  assert.equal(result.action, 'enqueue');
+  assert.deepEqual(result.tasks.map(task => task.kind), ['backend', 'backend', 'frontend']);
 });

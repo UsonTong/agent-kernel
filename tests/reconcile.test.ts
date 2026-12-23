@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join, win32 } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isSafeManagedWorktreePath, Ledger, Reconciler, runWithWatchdog, StaleFencingTokenError, TaskStateMachine, WorktreeWriterLock,
@@ -254,8 +254,7 @@ test('isSafeManagedWorktreePath strictly enforces wsl-local ak-<uuid>-<att> safe
   assert.equal(isSafeManagedWorktreePath(`/home/agent/orca/workspaces/repo/../ak-${uuid}-1`, '/opt/kernel-pilots/aigc-canvas-studio', repos), false);
 });
 
-test('reconciler prunes only done and superseded wsl-local ak-<uuid>-<att> worktrees and never touches active, paused, non-ak, or git branches',
-  { skip: process.platform === 'win32' }, async (t) => {
+test('reconciler prunes native settled worktrees while preserving live paths, junction targets and Git branches', async (t) => {
     const f = fixture(t);
     const wsRoot = join(f.scratch, 'workspaces', 'project');
     mkdirSync(wsRoot, { recursive: true });
@@ -313,12 +312,21 @@ test('reconciler prunes only done and superseded wsl-local ak-<uuid>-<att> workt
     f.state.completeVerifiedTask('non-ak-done', { id: 'e-foreign', provider: 'codex', status: 'completed', startedAt: 31, finishedAt: 33, worktreePath: foreignWt },
       { branch: 'manual-branch-worktree' }, { ownerId: 'owner', fencingToken: lease.fencingToken, nowMs: 33 });
 
+    const environment = process.platform === 'win32' ? 'win-native' : 'wsl-local';
+    if (process.platform === 'win32') {
+      const long = win32.toNamespacedPath(join(doneWt, 'long'.repeat(36), 'nested'.repeat(30)));
+      mkdirSync(long, { recursive: true });
+      writeFileSync(win32.join(long, 'output.bin'), 'long path');
+      symlinkSync(f.repo, join(doneWt, 'primary-junction'), 'junction');
+    }
+    f.ledger.db.prepare('UPDATE executions SET execution_environment=?').run(environment);
     const orca = new FixtureOrca();
-    const reconciler = new Reconciler(f.ledger, orca, { clock: () => 50, tempRoot: f.scratch });
+    const reconciler = new Reconciler(f.ledger, orca, { clock: () => 50, tempRoot: f.scratch, localEnvironment: environment });
     const report = await reconciler.reconcile('periodic');
 
     assert.deepEqual(report.prunedWorktrees.sort(), [doneWt, oldAttemptWt].sort());
     assert.equal(existsSync(doneWt), false);
+    assert.equal(existsSync(join(f.repo, 'app.txt')), true);
     assert.equal(existsSync(oldAttemptWt), false);
     assert.equal(existsSync(currentAttemptWt), true);
     assert.equal(existsSync(pausedWt), true);
@@ -331,3 +339,33 @@ test('reconciler prunes only done and superseded wsl-local ak-<uuid>-<att> workt
     const events = f.ledger.queryEvents().filter((e) => e.eventType === 'worktree.pruned');
     assert.equal(events.length, 2);
   });
+
+test('an old dispatch that cannot stop from stop_unknown is only attempted once across reconciler restarts', async t => {
+  const f = fixture(t);
+  const environment = process.platform === 'win32' ? 'win-native' : 'wsl-local';
+  f.task('old');
+  const lease = f.state.claimTask('old', 'owner', 100, 1);
+  const credentials = { ownerId: 'owner', fencingToken: lease.fencingToken, nowMs: 2 };
+  f.state.recordExecution('old', { id: 'old-attempt', dispatchId: 'ctx_old', provider: 'codex',
+    executionEnvironment: environment, status: 'running', startedAt: 2 }, credentials);
+  f.state.releaseForRetry('old', { reason: 'retry', countRework: false }, credentials);
+  f.state.claimTask('old', 'next', 100, 3);
+  f.task('retired');
+  const legacy = f.state.claimTask('retired', 'old-owner', 100, 1);
+  f.state.recordExecution('retired', { id: 'retired-attempt', dispatchId: 'ctx_retired', provider: 'codex',
+    executionEnvironment: 'win-local', status: 'completed', startedAt: 2 },
+    { ownerId: 'old-owner', fencingToken: legacy.fencingToken, nowMs: 2 });
+  const orca = new FixtureOrca();
+  orca.workers.set('ctx_old', { dispatchId: 'ctx_old', state: 'live' });
+  orca.stopWorker = async id => {
+    orca.stopped.push(id);
+    throw new Error(`Dispatch ${id} cannot stop from stop_unknown`);
+  };
+  for (const clock of [10, 20]) {
+    const result = await new Reconciler(f.ledger, orca, { localEnvironment: environment, clock: () => clock })
+      .reconcile('periodic');
+    assert.deepEqual(result.errors, []);
+  }
+  assert.deepEqual(orca.stopped, ['ctx_old']);
+  assert.deepEqual(orca.released, []);
+});

@@ -205,7 +205,11 @@ export function acceptanceContract(input: unknown): AcceptanceContract {
       if (reporters || command.knownVitestFailures !== undefined || command.nodeTestBaseline !== undefined) {
         throw new ApiError(400, 'JUnit reports cannot be combined with another test reporter');
       }
-      const { directory, sourceDirectories } = object(command.junitTestReport);
+      const report = object(command.junitTestReport);
+      const directory = typeof report.directory === 'string' ? report.directory.replaceAll('\\', '/') : report.directory;
+      const sourceDirectories = Array.isArray(report.sourceDirectories)
+        ? report.sourceDirectories.map(path => typeof path === 'string' ? path.replaceAll('\\', '/') : path)
+        : report.sourceDirectories;
       if (typeof directory !== 'string' || !isRepoPath(directory) || !Array.isArray(sourceDirectories)
         || !sourceDirectories.length || sourceDirectories.length > 10
         || sourceDirectories.some((path) => typeof path !== 'string' || !isRepoPath(path))) {
@@ -728,7 +732,7 @@ export class KernelApiService {
     });
   }
 
-  private normalizeTaskSpecInput(data: Record<string, unknown>, projectId: string): {
+  private normalizeTaskSpecInput(data: Record<string, unknown>, projectId: string, waveRole?: 'intermediate' | 'join'): {
     specJson: string;
     dependsOn: string[];
     joinPolicy: JoinPolicy;
@@ -782,14 +786,19 @@ export class KernelApiService {
     }
     if (rawSpec !== null && typeof rawSpec === 'object' && !Array.isArray(rawSpec)) {
       const specRecord = { ...(rawSpec as Record<string, unknown>) };
+      if (waveRole) specRecord.waveRole = waveRole;
+      else delete specRecord.waveRole;
+      if (waveRole === 'join') workflowMode ??= 'v2_guarded';
       if (projectId === ADHOC_PROJECT_ID && workflowMode === undefined) {
         workflowMode = 'v0_direct';
       }
       if (workflowMode !== undefined) {
         specRecord.workflowMode = workflowMode;
         specRecord.verifyProfile = workflowModeToVerifyProfile(workflowMode);
-      } else if (data.verifyProfile !== undefined || specRecord.verifyProfile !== undefined) {
-        const candidate = data.verifyProfile !== undefined ? data.verifyProfile : specRecord.verifyProfile;
+      }
+      const rawProfile = data.verifyProfile ?? (rawSpec as Record<string, unknown>).verifyProfile;
+      if (waveRole || (!workflowMode && rawProfile !== undefined)) {
+        const candidate = rawProfile ?? (waveRole === 'intermediate' ? 'fast' : 'standard');
         const verifyProfile: VerifyProfile = candidate === 'fast' ? 'fast' : 'standard';
         specRecord.verifyProfile = verifyProfile;
       }
@@ -902,17 +911,19 @@ export class KernelApiService {
       if (data.projectId !== undefined && data.projectId !== parent.projectId) throw new ApiError(400, 'Subtasks must use the parent project');
       const spec = jsonColumn(parent.spec);
       const inherited = spec && typeof spec === 'object' && !Array.isArray(spec) ? spec : {};
-      const normalize = (raw: unknown) => {
+      const normalize = (raw: unknown, isJoin = false) => {
         const item = object(raw);
         if (item.projectId !== undefined && item.projectId !== parent.projectId) throw new ApiError(400, 'Subtasks must use the parent project');
+        const childSpec = item.spec === undefined ? {} : object(item.spec);
         return {
-          workflowMode: inherited.workflowMode, workspaceKind: inherited.workspaceKind,
-          ...item, spec: item.spec === undefined ? {} : object(item.spec),
+          workflowMode: childSpec.workflowMode ?? (isJoin ? undefined : inherited.workflowMode),
+          workspaceKind: inherited.workspaceKind,
+          ...item, spec: childSpec,
         };
       };
       return this.createFanout({
-        ...data, projectId: parent.projectId, tasks: (data.tasks as unknown[]).map(normalize),
-        joinTask: data.joinTask == null ? undefined : { ...normalize(data.joinTask), joinPolicy: 'all' },
+        ...data, projectId: parent.projectId, tasks: (data.tasks as unknown[]).map(item => normalize(item)),
+        joinTask: data.joinTask == null ? undefined : { ...normalize(data.joinTask, true), joinPolicy: 'all' },
       }, parentId);
     });
     this.notify();
@@ -962,7 +973,7 @@ export class KernelApiService {
         if (this.ledger.db.prepare('SELECT 1 FROM tasks WHERE id=?').get(id)) {
           throw new ApiError(409, `Task ${id} already exists`);
         }
-        const { specJson, dependsOn, joinPolicy } = this.normalizeTaskSpecInput(item, itemProjectId);
+        const { specJson, dependsOn, joinPolicy } = this.normalizeTaskSpecInput(item, itemProjectId, data.joinTask == null ? undefined : 'intermediate');
         const priority = integer(item.priority ?? 0, 'priority', -Number.MAX_SAFE_INTEGER);
         const maxRework = integer(item.maxRework ?? 2, 'maxRework', 0);
         this.state.enqueue({ id, projectId: itemProjectId, title, spec: specJson, priority, maxRework,
@@ -987,7 +998,7 @@ export class KernelApiService {
         if (this.ledger.db.prepare('SELECT 1 FROM tasks WHERE id=?').get(joinTaskId)) {
           throw new ApiError(409, `Task ${joinTaskId} already exists`);
         }
-        const { specJson, dependsOn, joinPolicy } = this.normalizeTaskSpecInput(joinObj, joinProjectId);
+        const { specJson, dependsOn, joinPolicy } = this.normalizeTaskSpecInput(joinObj, joinProjectId, 'join');
         const priority = integer(joinObj.priority ?? 0, 'priority', -Number.MAX_SAFE_INTEGER);
         const maxRework = integer(joinObj.maxRework ?? 2, 'maxRework', 0);
         this.state.enqueue({ id: joinTaskId, projectId: joinProjectId, title: joinTitle, spec: specJson, priority, maxRework,

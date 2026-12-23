@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, watch, type FSWatcher } from 'node:fs';
-import { basename, dirname } from 'node:path';
+import { existsSync, statfsSync, statSync, watch, type FSWatcher } from 'node:fs';
+import { basename, dirname, parse, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { ScratchWorkspaceProvider } from '../workspace/provider.js';
-import { ADHOC_PROJECT_ID, resolveWorkflowMode } from '../v2/workflow-modes.js';
+import { ADHOC_PROJECT_ID, defaultScratchBaseDir, resolveWorkflowMode } from '../v2/workflow-modes.js';
 import { Planner } from '../planner/worker.js';
 import { flushMemory } from '../planner/memory.js';
 import { ProcessRegistry } from '../control/process-registry.js';
@@ -13,7 +14,7 @@ import type { Ledger } from '../ledger/ledger.js';
 import { writeTransaction } from '../ledger/transaction.js';
 import { observeDispatch, sampleWorker, waitingForHuman, type WorkerObserver } from '../orca/observation.js';
 import type { OrcaWorkerEvent } from '../orca/adapter.js';
-import { OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError, record, string, type OrcaRecord } from '../orca/runner.js';
+import { isStopUnknown, OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError, record, string, type OrcaRecord } from '../orca/runner.js';
 import type { OrcaWorkerHandle, WorkerLookupQuery, WorkerStartRequest } from '../orca/start.js';
 import { PolicyStore } from '../policy/policy.js';
 import {
@@ -39,7 +40,7 @@ import { BranchDeliveryError, deliverVerifiedBranch, importHostBranch, syncProje
 import { DEFAULT_REVIEWER_EXCLUDE, DEFAULT_WORKER_START_TIMEOUT_MS } from './config.js';
 import { resolveProjectList, type AutopilotProjectList } from './projects.js';
 import { applySameProviderNotice, createOrcaReviewer, type ReviewContext, type ReviewSettlementInfo } from './reviewer.js';
-import { parseTaskSpec, type TaskSpec } from './spec.js';
+import { allowsReadOnlyDelivery, parseTaskSpec, type TaskSpec } from './spec.js';
 
 export interface AutopilotOrca extends WorkerObserver {
   registerFolder?(path: string): Promise<void>;
@@ -110,6 +111,8 @@ export interface AutopilotOptions {
   processRegistry?: ProcessRegistry;
   clock?: () => number;
   tempRoot?: string;
+  /** Local filesystem probe override for isolated tests. */
+  diskStat?: (path: string) => { bsize: number; bavail: number };
   onError?: (error: unknown) => void;
 }
 
@@ -599,11 +602,65 @@ export class Autopilot {
       payload: { reason, details: payload } });
   }
 
+  private diskReady(path: string, projectId: string): boolean {
+    const raw = process.env.KERNEL_MIN_FREE_DISK_GB?.trim();
+    const configured = raw ? Number(raw) : 5;
+    const minimum = Number.isFinite(configured) && configured >= 0 ? configured : 5;
+    const absolute = resolve(path);
+    let directory = absolute;
+    while (!existsSync(directory) && dirname(directory) !== directory) directory = dirname(directory);
+    let available: number;
+    try {
+      const stats = (this.options.diskStat ?? statfsSync)(directory);
+      available = stats.bsize * stats.bavail / 1024 ** 3;
+    } catch {
+      return true;
+    }
+    // Windows volumes have a drive or UNC root. POSIX filesystems expose their device ID.
+    const volume = process.platform === 'win32' ? parse(absolute).root.toUpperCase() : String(statSync(directory).dev);
+    const kind = 'low_disk_space';
+    const key = 'disk:' + encodeURIComponent(volume) + ':';
+    const now = this.clock();
+    const prefix = key.replaceAll('%', '!%').replaceAll('_', '!_');
+    return writeTransaction(this.ledger.db, () => {
+      if (available >= minimum) {
+        const closed = this.ledger.db.prepare(`UPDATE decision_cards SET status='superseded', answered_at=?
+          WHERE kind=? AND id LIKE ? ESCAPE '!' AND status IN ('open','answered') RETURNING id`).all(now, kind, prefix + '%');
+        for (const { id } of closed) this.ledger.appendEvent({ entityType: 'decision', entityId: String(id), ts: now,
+          eventType: 'decision.superseded', payload: { kind, volume, reason: 'disk_space_recovered' } });
+        return true;
+      }
+      if (this.ledger.db.prepare("SELECT 1 FROM decision_cards WHERE kind=? AND id LIKE ? ESCAPE '!' AND status IN ('open','answered')")
+        .get(kind, prefix + '%')) return false;
+      const id = key + randomUUID();
+      const title = `磁盘空间不足：${parse(absolute).root === volume ? volume : directory}`;
+      const description = `可用空间 ${available.toFixed(2)} GiB，低于 ${minimum} GiB。请释放该卷空间，派单会自动恢复。`;
+      this.ledger.db.prepare(`INSERT INTO decision_cards
+        (id, project_id, kind, title, context_md, question, options_json, created_at) VALUES (?, ?, ?, ?, ?, ?, '[]', ?)`)
+        .run(id, projectId, kind, title, description, '请释放磁盘空间', now);
+      this.ledger.appendEvent({ entityType: 'decision', entityId: id, ts: now, eventType: 'decision.opened',
+        payload: { projectId, kind, title, volume, path: absolute, available, minimum } });
+      return false;
+    });
+  }
+
   private resolveRoute(taskId: string, projectId: string, title: string, rawSpec: JsonValue, routes: JsonValue | null): RouteChoice | undefined {
     if (this.inflight.has(taskId)) return undefined;
     const spec = parseTaskSpec(rawSpec, title);
     if (!spec.dispatchable) return undefined;
-    if (!this.isDirectScratch(projectId, spec) && !projectContract(this.ledger, projectId)?.commands.length) {
+    const task = this.task(taskId);
+    if (this.isLocalEnvironment(task.executionEnvironment)) {
+      const destination = this.isDirectScratch(projectId, spec)
+        ? (projectId === ADHOC_PROJECT_ID ? task.repoPath : defaultScratchBaseDir())
+        : process.env.KERNEL_WORKTREES_DIR?.trim() || String(this.ledger.db.prepare(`
+          SELECT e.worktree_path AS path FROM executions e JOIN tasks t ON t.id=e.task_id
+          WHERE t.project_id=? AND e.execution_environment=? AND e.worktree_path IS NOT NULL
+            AND json_extract(e.summary_json, '$.workspaceKind') IS NOT 'scratch'
+          ORDER BY e.started_at DESC LIMIT 1`).get(projectId, task.executionEnvironment)?.path ?? task.repoPath);
+      if (!this.diskReady(destination, projectId)) return undefined;
+    }
+    if (!this.isDirectScratch(projectId, spec) && !allowsReadOnlyDelivery(spec)
+      && !projectContract(this.ledger, projectId)?.commands.length) {
       this.noteBlocked(taskId, 'project_contract_missing', { projectId });
       return undefined;
     }
@@ -719,16 +776,25 @@ export class Autopilot {
         AND json_extract(e.summary_json, '$.worktreeSelector') IS NOT NULL`).all() as
       { executionEnvironment: string; executionId: string; taskId: string; executionToken: number; dispatchId: string; runId: string | null }[];
     await Promise.all(rows.map(async (row) => {
+      let target = row.dispatchId;
       try {
         const orca = this.client(row.executionEnvironment);
-        const target = orca.showWorker
+        target = orca.showWorker
           ? (await observeDispatch(orca, row.dispatchId, row.runId)).worker.dispatchId : row.dispatchId;
+        if (this.ledger.db.prepare(`SELECT 1 FROM events WHERE task_id=? AND entity_type='dispatch' AND entity_id=?
+          AND event_type='reconcile.orphan_stop_unknown' LIMIT 1`).get(row.taskId, target)) return;
         await orca.stopWorker(target);
         this.state.reconcileLostExecution({ taskId: row.taskId, executionId: row.executionId, fencingToken: row.executionToken,
           dispatchId: row.dispatchId }, 'reconciled_lost', { reason: 'fenced_by_newer_lease', stoppedBy: this.ownerId }, this.clock());
         await orca.releaseWorker(target);
       } catch (error) {
-        this.options.onError?.(error);
+        if (!isStopUnknown(error)) {
+          this.options.onError?.(error);
+          return;
+        }
+        this.ledger.appendEvent({ entityType: 'dispatch', entityId: target, taskId: row.taskId,
+          fencingToken: row.executionToken, ts: this.clock(), eventType: 'reconcile.orphan_stop_unknown',
+          payload: { executionId: row.executionId } });
       }
     }));
   }
@@ -922,7 +988,7 @@ export class Autopilot {
       await this.launchScratch(task, plan, spec);
       return;
     }
-    const contract = projectContract(this.ledger, task.projectId)!;
+    const contract = projectContract(this.ledger, task.projectId) ?? { commands: [] };
     const previous = this.previousDispatch(task.taskId);
     const attempt = (previous?.attempt ?? 0) + 1;
     const name = `ak-${slug(task.taskId)}-${plan.task.fencingToken}`;
@@ -1161,11 +1227,14 @@ export class Autopilot {
   }
 
   private async cleanupWorktrees(taskId: string, onlySupersededBelowToken?: number): Promise<void> {
+    // Native cleanup uses the reconciler's worker inventory to protect live and unknown worktrees.
+    if (this.localEnvironment === 'win-native') return;
     try {
       await pruneManagedWorktrees(this.ledger, {
         taskId,
         ...(onlySupersededBelowToken === undefined ? {} : { onlySupersededBelowToken }),
         orca: this.orca,
+        environment: this.localEnvironment,
         clock: this.clock,
         ...(this.options.tempRoot ? { tempRoot: this.options.tempRoot } : {}),
         onError: (error) => this.options.onError?.(error),
@@ -1322,7 +1391,7 @@ export class Autopilot {
     const origin = this.options.projectOrigins?.get(task.projectId);
     let completed = false;
     try {
-      if (origin) {
+      if (origin && evidence.fastPath !== 'read_only') {
         await deliverVerifiedBranch(origin, task.repoPath, task.taskId, headCommit, (publish) =>
           this.state.completeVerifiedTask(task.taskId, executionResult, summary, this.credentials(task), () => ({ ...publish() })),
         this.options.tempRoot);
@@ -1868,6 +1937,8 @@ export class Autopilot {
     const task = this.task(taskId);
     const execution = this.execution(taskId, task.fencingToken);
     if (task.status !== 'verifying' || task.leaseOwner !== this.ownerId || !execution?.worktreePath || !execution.baseCommit) return;
+    if (!this.diskReady(this.options.tempRoot ?? tmpdir(), task.projectId)
+      || (this.isLocalEnvironment(execution.executionEnvironment) && !this.diskReady(execution.worktreePath, task.projectId))) return;
     const summary = JSON.parse(execution.summaryJson ?? '{}') as Partial<ExecutionSummary>;
     const branch = summary.branch ?? '';
     const saved = this.recordedVerdict(taskId, task.fencingToken);
@@ -1884,6 +1955,7 @@ export class Autopilot {
     }
     const contract: AcceptanceContract = projectContract(this.ledger, task.projectId) ?? { commands: [] };
     const spec = parseTaskSpec(JSON.parse(task.specJson) as JsonValue, task.title);
+    const readOnly = allowsReadOnlyDelivery(spec);
     const verifyProfile = spec.verifyProfile;
     const worktreePath = execution.worktreePath;
     const baseCommit = execution.baseCommit;
@@ -1918,12 +1990,20 @@ export class Autopilot {
         worktreeSelector: summary.worktreeSelector ?? `path:${worktreePath}`, timeoutMs: this.options.reviewTimeoutMs ?? 20 * 60_000 };
       const reviewer = !candidates.length
         ? undefined : this.reviewerChain(task, candidates, context, headCommit, used, execution.executionEnvironment);
+      const cleanReadOnlySubmission = readOnly && headCommit === baseCommit && await (host
+        ? host.inspect(worktreePath).then(info => info.head === headCommit && info.clean)
+        : withKernelGit(this.options.tempRoot, async git =>
+          await git.commitOid(worktreePath, 'HEAD') === headCommit && await git.isClean(worktreePath))).catch(() => false);
       result = await verifyCommit({ repoPath: host ? task.repoPath : worktreePath, baseCommit, headCommit, contract,
         projectId: task.projectId, policy: activePolicy, processRegistry: this.processRegistry, taskId,
         ledger: this.ledger, executionId: execution.executionId,
         attempt: Math.max(1, (summary.attempt ?? 1) + task.reworkCount),
         ...(this.options.onError ? { onTelemetryError: this.options.onError } : {}),
-        ...(spec.workflowMode ? { workflowMode: spec.workflowMode } : {}),
+        ...(readOnly && headCommit !== baseCommit ? { workflowMode: 'v2_guarded' as const } : {
+          ...(spec.workflowMode ? { workflowMode: spec.workflowMode } : {}),
+          ...(spec.waveRole ? { waveRole: spec.waveRole } : {}),
+        }),
+        cleanReadOnlySubmission,
         ...(host ? { executeClean: async (commit, commands, tests, dependencySnapshotBase) => {
           try { return await host.accept(worktreePath, commit, commands, tests, dependencySnapshotBase); }
           catch (error) {

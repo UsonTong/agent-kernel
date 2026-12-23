@@ -4,11 +4,11 @@
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import type { AcceptanceContract } from './contract.js';
+import { hasTestFileName, matchesNewTestRunner } from './new-test-runners.js';
 import { isRepoPath, type TreeEntry, type VerificationGit } from './git.js';
 
 const dependencyPath = /(?:^|\/)(?:node_modules|vendor|site-packages|\.venv)\//i;
 const testDirectories = /(?:^|\/)(?:tests?|__tests__|specs?|__specs__|e2e|androidTest)\//i;
-const testFiles = /\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)test_[^/]*\.py$|_test\.(?:py|go|rs)$|_spec\.rb$|Tests?\.(?:java|kt|cs)$/i;
 const supportDirectories = /(?:^|\/)(?:__mocks__|mocks?|__fixtures__|fixtures?|__snapshots__|snapshots?|test[_-]?(?:data|fixtures?|utils?|helpers?|support|harness))\//i;
 const supportFiles = /(?:^|\/)(?:conftest\.py|(?:setup[_-]?tests?|test[_-]?(?:setup|utils?|helpers?|support|harness))\.[cm]?[jt]sx?|(?:spec_helper|rails_helper)\.rb)$/i;
 const testSupportPath = /(?:^|\/)(?:helpers?|resources|support|utils?)\//i;
@@ -31,7 +31,7 @@ export function isVerificationConfig(path: string): boolean {
 }
 
 export function isTestPath(path: string): boolean {
-  return !dependencyPath.test(path) && (testDirectories.test(path) || testFiles.test(path) || isVerificationConfig(path));
+  return !dependencyPath.test(path) && (testDirectories.test(path) || hasTestFileName(path) || isVerificationConfig(path));
 }
 
 export const sourceExtension = /\.(?:[cm]?[jt]sx?|py|go|rb|rs|java|kt|cs|sh|c|h|cpp|hpp|php|swift|vue|svelte|gd|wxml|wxss|css|html)$/i;
@@ -79,7 +79,7 @@ export async function checkProtectedFiles(
   const appendedFiles: string[] = [];
   const appendOnly = new Set(options.appendOnlyPaths);
   const regular = (entry: TreeEntry): boolean => entry.type === 'blob' && (entry.mode === '100644' || entry.mode === '100755');
-  const matchesRunner = (path: string) => options.newTestRunners?.some(({ pattern }) => posix.matchesGlob(path, pattern)) ?? false;
+  const matchesRunner = (path: string) => options.newTestRunners?.some((runner) => matchesNewTestRunner(path, runner)) ?? false;
   const protectedEntries = [...baseTree.values()].filter(({ path }) =>
     isTestPath(path) || matchesExplicit(path) || appendOnly.has(path) || matchesRunner(path));
   for (const { path, id, type } of protectedEntries) {
@@ -121,7 +121,7 @@ export async function checkProtectedFiles(
       continue;
     }
     const explicit = prefixes.filter((prefix) => path === prefix || path.startsWith(`${prefix}/`));
-    if (isReferencePath(path) && testFiles.test(path) && !explicit.length && !appendOnly.has(path)) continue;
+    if (isReferencePath(path) && hasTestFileName(path) && !explicit.length && !appendOnly.has(path)) continue;
     const config = isVerificationConfig(path);
     const ordinary = !config && !dependencyPath.test(path) && regular(entry)
       && explicit.every((prefix) => path !== prefix && testDirectories.test(`${prefix}/`));
@@ -130,7 +130,7 @@ export async function checkProtectedFiles(
     // still require their original per-file evidence or owner decision.
     const custom = matchesRunner(path);
     const protectedTest = testDirectories.test(path);
-    let eligible = testFiles.test(path) || (!protectedTest && custom);
+    let eligible = hasTestFileName(path) || (!protectedTest && custom);
     if (protectedTest && options.allowNewTestsWithSourceChanges !== undefined) {
       const listed = eligible && options.commands?.some(({ cwd = '.', args }) => args?.some(arg =>
         !arg.startsWith('-') && posix.join(cwd, arg) === path));

@@ -2203,3 +2203,51 @@ test('diagnoses worker-start --effort rejection with clear Chinese message and i
   assert.match(card!.contextMd, /--effort=xhigh/);
   assert.match(card!.question, /effort/);
 });
+
+test('read-only research and opted-in contract work finish cleanly while dirty work must be committed', async t => {
+  const f = fixture(t);
+  f.enqueue('research', 'p1', { kind: 'research' });
+  f.enqueue('contract', 'p2', { workflowMode: 'v0_direct', readOnly: true, allowNoRepoChanges: true });
+  const autopilot = f.make();
+  await pass(autopilot);
+  for (const dispatch of f.orca.worktrees.keys()) f.orca.post(dispatch, 'worker_done', 'Findings recorded in the external handoff.');
+  await pass(autopilot);
+  for (const id of ['research', 'contract']) {
+    assert.deepEqual(f.status(id), { status: 'done', reworkCount: 0, verdict: 'verified' });
+  }
+  assert.equal(f.orca.starts.length, 2);
+  f.enqueue('dirty', 'p1', { kind: 'research' });
+  await pass(autopilot);
+  writeFileSync(join(f.orca.worktrees.get('ctx_3')!, 'uncommitted.txt'), 'not delivered');
+  f.orca.post('ctx_3', 'worker_done', 'Findings.');
+  await pass(autopilot);
+  assert.equal(f.status('dirty').verdict, 'falsified');
+});
+
+test('low disk defers coding and verification, deduplicates the alert, and automatically resumes', async t => {
+  const f = fixture(t);
+  let freeGiB = 4;
+  const autopilot = f.make(f.orca, { diskStat: () => ({ bsize: 1024 ** 2, bavail: freeGiB * 1024 }), maxPendingReview: 1 });
+  const cards = () => f.ledger.db.prepare("SELECT status FROM decision_cards WHERE kind='low_disk_space'").all()
+    .map(card => card.status);
+  f.enqueue('disk-a');
+  f.enqueue('disk-b', 'p2');
+  assert.deepEqual((await pass(autopilot)).dispatched, []);
+  assert.deepEqual((await pass(autopilot)).dispatched, []);
+  assert.deepEqual(cards(), ['open']);
+  freeGiB = 5;
+  assert.equal((await pass(autopilot)).dispatched.length, 2);
+  assert.deepEqual(cards(), ['superseded']);
+  const dispatch = String(f.ledger.db.prepare("SELECT dispatch_id FROM executions WHERE task_id='disk-a'").get()?.dispatch_id);
+  const commit = f.orca.commit(dispatch, { 'src/app.mjs': fixedSource });
+  f.orca.post(dispatch, 'worker_done', `Done. COMMIT=${commit}`);
+  freeGiB = 4;
+  await pass(autopilot);
+  await pass(autopilot);
+  assert.equal(f.status('disk-a').status, 'verifying');
+  assert.deepEqual(cards(), ['superseded', 'open']);
+  freeGiB = 6;
+  await pass(autopilot);
+  assert.equal(f.status('disk-a').status, 'done');
+  assert.deepEqual(cards(), ['superseded', 'superseded']);
+});

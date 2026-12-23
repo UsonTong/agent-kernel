@@ -25,6 +25,10 @@ export class OrcaCommandError extends Error {
   }
 }
 
+export function isStopUnknown(error: unknown): boolean {
+  return error instanceof Error && /\bcannot stop from stop_unknown\b/i.test(error.message);
+}
+
 export class OrcaUnavailableError extends OrcaCommandError {
   constructor(message: string, failure?: OrcaCommandFailure) {
     super('orca_unavailable', message, failure);

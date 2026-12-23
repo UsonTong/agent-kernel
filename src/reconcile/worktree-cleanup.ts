@@ -1,5 +1,5 @@
 import { lstat, rm } from 'node:fs/promises';
-import { posix } from 'node:path';
+import { posix, win32 } from 'node:path';
 import type { Ledger } from '../ledger/ledger.js';
 import { withKernelGit } from '../handoff/git.js';
 import type { TaskStatus } from '../state/status.js';
@@ -29,6 +29,8 @@ export interface WorktreeRemover {
 
 export interface PruneWorktreesOptions {
   taskId?: string;
+  environment?: string;
+  protectedWorktrees?: ReadonlySet<string>;
   /** When set, only executions with fencing_token < onlySupersededBelowToken are eligible. */
   onlySupersededBelowToken?: number;
   orca?: WorktreeRemover;
@@ -51,7 +53,6 @@ type CandidateRow = {
   executionId: string;
   taskId: string;
   executionToken: number;
-  executionEnvironment: string;
   executionStatus: string;
   worktreePath: string;
   summaryJson: string | null;
@@ -97,6 +98,34 @@ export function isSafeManagedWorktreePath(
   return true;
 }
 
+function windowsPath(path: string): string {
+  return win32.normalize(path.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '')).replace(/[\\/]+$/, '');
+}
+
+function pathKey(path: string): string {
+  return /^[a-z]:[\\/]|^\\\\/i.test(path) ? windowsPath(path).toLowerCase() : posix.normalize(path).replace(/\/+$/, '');
+}
+
+async function safeWindowsDirectory(path: string, repos: ReadonlySet<string>): Promise<boolean> {
+  if (!/^[a-z]:\\/i.test(path) || !MANAGED_WORKTREE_NAME_RE.test(win32.basename(path))) return false;
+  const root = win32.parse(path).root;
+  const segments = path.slice(root.length).split('\\');
+  if (segments.length < 2 || segments.some(segment => /[.: ]$|[:*?"<>|\x00-\x1f]/.test(segment))) return false;
+  const key = pathKey(path);
+  for (const repo of repos) {
+    const repoKey = pathKey(repo);
+    if (key === repoKey || key.startsWith(repoKey + '\\') || repoKey.startsWith(key + '\\')) return false;
+  }
+  let current = root;
+  for (const segment of segments) {
+    current = win32.join(current, segment);
+    const stat = await statPath(win32.toNamespacedPath(current));
+    if (stat && (!stat.isDirectory() || stat.isSymbolicLink())) return false;
+  }
+  const git = await statPath(win32.toNamespacedPath(win32.join(path, '.git')));
+  return !git || (git.isFile() && !git.isSymbolicLink());
+}
+
 async function statPath(path: string) {
   try {
     return await lstat(path);
@@ -121,7 +150,7 @@ function worktreeSelectorFromSummary(summaryJson: string | null, worktreePath: s
 }
 
 /**
- * Safely prunes settled (`done`/`failed`/`cancelled`) or superseded `wsl-local` `ak-*` worktrees
+ * Safely prunes settled (`done`/`failed`/`cancelled`) or superseded local `ak-*` worktrees
  * recorded in SQLite, without deleting any Git branches or touching active/latest non-terminal worktrees.
  */
 export async function pruneManagedWorktrees(
@@ -129,51 +158,55 @@ export async function pruneManagedWorktrees(
   options: PruneWorktreesOptions = {},
 ): Promise<PrunedWorktreeRecord[]> {
   const clock = options.clock ?? Date.now;
+  const environment = options.environment ?? (process.platform === 'win32' ? 'win-native' : 'wsl-local');
+  if (environment !== 'wsl-local' && environment !== 'win-native') return [];
+  const native = environment === 'win-native';
+  if (native && process.platform !== 'win32') return [];
   const registeredRepos = new Set(
     (ledger.db.prepare('SELECT repo_path AS repoPath FROM projects').all() as { repoPath: string }[])
       .map((row) => row.repoPath)
-      .filter((path) => typeof path === 'string' && path.startsWith('/')),
+      .filter((path) => typeof path === 'string'),
   );
 
   // Protect the latest attempt worktree of every non-terminal task across the entire ledger.
-  const protectedPaths = new Set<string>();
+  const protectedPaths = new Set([...options.protectedWorktrees ?? []].map(pathKey));
   const activeLatest = ledger.db.prepare(`
     SELECT e.task_id AS taskId, e.worktree_path AS worktreePath
     FROM executions e
     JOIN tasks t ON t.id = e.task_id
-    WHERE e.execution_environment = 'wsl-local'
+    WHERE e.execution_environment = ?
       AND e.worktree_path IS NOT NULL
       AND t.status NOT IN ('done', 'failed', 'cancelled')
       AND e.fencing_token = (
         SELECT MAX(e2.fencing_token) FROM executions e2
         WHERE e2.task_id = e.task_id AND e2.worktree_path IS NOT NULL
       )
-  `).all() as { taskId: string; worktreePath: string }[];
-  for (const row of activeLatest) protectedPaths.add(posix.normalize(row.worktreePath).replace(/\/+$/, ''));
+  `).all(environment) as { taskId: string; worktreePath: string }[];
+  for (const row of activeLatest) protectedPaths.add(pathKey(row.worktreePath));
 
   // Also protect any worktree currently attached to a starting/running/reverifying execution.
   const inProgress = ledger.db.prepare(`
     SELECT worktree_path AS worktreePath FROM executions
-    WHERE execution_environment = 'wsl-local'
+    WHERE execution_environment = ?
       AND worktree_path IS NOT NULL
       AND status IN ('starting', 'running', 'reverifying')
-  `).all() as { worktreePath: string }[];
-  for (const row of inProgress) protectedPaths.add(posix.normalize(row.worktreePath).replace(/\/+$/, ''));
+  `).all(environment) as { worktreePath: string }[];
+  for (const row of inProgress) protectedPaths.add(pathKey(row.worktreePath));
 
   const rows = ledger.db.prepare(`
     SELECT e.id AS executionId, e.task_id AS taskId, e.fencing_token AS executionToken,
-      e.execution_environment AS executionEnvironment, e.status AS executionStatus,
+      e.status AS executionStatus,
       e.worktree_path AS worktreePath, e.summary_json AS summaryJson,
       t.status AS taskStatus, t.fencing_token AS taskToken, p.repo_path AS repoPath
     FROM executions e
     JOIN tasks t ON t.id = e.task_id
     JOIN projects p ON p.id = t.project_id
-    WHERE e.execution_environment = 'wsl-local'
+    WHERE e.execution_environment = ?
       AND e.worktree_path IS NOT NULL
       AND json_extract(e.summary_json, '$.workspaceKind') IS NOT 'scratch'
       AND (? IS NULL OR e.task_id = ?)
     ORDER BY e.started_at ASC, e.id ASC
-  `).all(options.taskId ?? null, options.taskId ?? null) as unknown as CandidateRow[];
+  `).all(environment, options.taskId ?? null, options.taskId ?? null) as unknown as CandidateRow[];
 
   const alreadyPruned = new Set<string>(
     (ledger.db.prepare(`
@@ -181,7 +214,7 @@ export async function pruneManagedWorktrees(
       FROM events WHERE event_type = 'worktree.pruned' AND (? IS NULL OR task_id = ?)
     `).all(options.taskId ?? null, options.taskId ?? null) as { taskId: string; worktreePath: string | null }[])
       .filter((row) => typeof row.worktreePath === 'string')
-      .map((row) => `${row.taskId}\0${posix.normalize(row.worktreePath!).replace(/\/+$/, '')}`),
+      .map((row) => `${row.taskId}\0${pathKey(row.worktreePath!)}`),
   );
 
   const seenPaths = new Set<string>();
@@ -189,11 +222,10 @@ export async function pruneManagedWorktrees(
   const reposToPrune = new Set<string>();
 
   for (const row of rows) {
-    if (row.executionEnvironment !== 'wsl-local') continue;
-    const normalizedPath = posix.normalize(row.worktreePath).replace(/\/+$/, '');
-    if (seenPaths.has(normalizedPath)) continue;
-    if (!isSafeManagedWorktreePath(normalizedPath, row.repoPath, registeredRepos)) continue;
-    if (protectedPaths.has(normalizedPath)) continue;
+    const normalizedPath = native ? windowsPath(row.worktreePath) : posix.normalize(row.worktreePath).replace(/\/+$/, '');
+    const key = pathKey(normalizedPath);
+    if (seenPaths.has(key) || protectedPaths.has(key)) continue;
+    if (!native && !isSafeManagedWorktreePath(row.worktreePath, row.repoPath, registeredRepos)) continue;
 
     const isTerminal = TERMINAL_STATUSES.has(row.taskStatus);
     if (options.onlySupersededBelowToken !== undefined && row.executionToken >= options.onlySupersededBelowToken) {
@@ -210,34 +242,39 @@ export async function pruneManagedWorktrees(
       if (row.executionToken >= maxToken) continue;
     }
 
-    const stat = await statPath(normalizedPath).catch((error: unknown) => {
+    if (native && !(await safeWindowsDirectory(normalizedPath, registeredRepos).catch((error: unknown) => {
+      options.onError?.(error);
+      return false;
+    }))) continue;
+    const fsPath = native ? win32.toNamespacedPath(normalizedPath) : normalizedPath;
+    const stat = await statPath(fsPath).catch((error: unknown) => {
       options.onError?.(error);
       return 'error' as const;
     });
     if (stat === 'error') continue;
 
-    const prunedKey = `${row.taskId}\0${normalizedPath}`;
+    const prunedKey = `${row.taskId}\0${key}`;
     if (!stat && alreadyPruned.has(prunedKey)) continue;
     if (stat && !stat.isDirectory()) continue;
 
-    seenPaths.add(normalizedPath);
+    seenPaths.add(key);
     let removedDirectory = false;
 
     if (stat) {
       const selector = worktreeSelectorFromSummary(row.summaryJson, normalizedPath);
-      if (options.orca?.removeWorktree) {
+      if (!native && options.orca?.removeWorktree) {
         await options.orca.removeWorktree(selector, { force: true, deleteBranch: false }).catch(() => undefined);
       }
-      const remaining = await statPath(normalizedPath).catch(() => undefined);
+      const remaining = await statPath(fsPath).catch(() => undefined);
       if (remaining?.isDirectory()) {
         try {
-          await rm(normalizedPath, { recursive: true, force: true, maxRetries: 3 });
+          await rm(fsPath, { recursive: true, force: true, maxRetries: 3 });
         } catch (error) {
           options.onError?.(error);
           continue;
         }
       }
-      const stillThere = await statPath(normalizedPath).catch(() => undefined);
+      const stillThere = await statPath(fsPath).catch(() => undefined);
       if (stillThere) {
         options.onError?.(new Error(`Failed to remove managed worktree directory ${normalizedPath}`));
         continue;

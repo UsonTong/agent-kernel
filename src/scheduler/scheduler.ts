@@ -343,7 +343,7 @@ export class Scheduler {
       SELECT COUNT(*) AS total FROM (
         SELECT id FROM tasks WHERE status = 'needs_decision'
         UNION SELECT task_id FROM decision_cards WHERE status = 'open' AND task_id IS NOT NULL
-        UNION ALL SELECT NULL FROM decision_cards WHERE status = 'open' AND task_id IS NULL
+        UNION ALL SELECT NULL FROM decision_cards WHERE status = 'open' AND task_id IS NULL AND kind != 'low_disk_space'
       )
     `).get() as { total: number };
     return result.total;
