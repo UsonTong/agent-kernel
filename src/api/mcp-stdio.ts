@@ -190,6 +190,8 @@ export async function runMcpStdio(options: McpStdioOptions): Promise<void> {
       }
       const id = body?.id;
       const hasId = body !== undefined && Object.hasOwn(body, 'id');
+      if (body?.jsonrpc === '2.0' && !Object.hasOwn(body, 'method') &&
+          (!hasId || Object.hasOwn(body, 'result') || Object.hasOwn(body, 'error'))) continue;
       const validId = typeof id === 'string' || (typeof id === 'number' && Number.isSafeInteger(id));
       if (!body || body.jsonrpc !== '2.0' || typeof body.method !== 'string' || (hasId && !validId)) {
         await send(rpcError(null, -32600, 'Invalid Request'));
@@ -201,7 +203,7 @@ export async function runMcpStdio(options: McpStdioOptions): Promise<void> {
         const response = await request(endpoint, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeoutMs),
           headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream',
             ...(protocolVersion ? { 'MCP-Protocol-Version': protocolVersion } : {}) }, body: message.body.toString('utf8') });
-        if (!hasId && (response.status === 202 || response.status === 204)) {
+        if (!hasId) {
           await response.body?.cancel();
           continue;
         }
@@ -218,7 +220,10 @@ export async function runMcpStdio(options: McpStdioOptions): Promise<void> {
             if (body.method === 'initialize' && typeof version === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(version)) protocolVersion = version;
           }
         }
-      } catch { result = rpcError(replyId, -32000, 'Kernel MCP transport failed'); }
+      } catch {
+        if (!hasId) continue;
+        result = rpcError(replyId, -32000, 'Kernel MCP transport failed');
+      }
       await send(result);
     }
   } catch (error) {

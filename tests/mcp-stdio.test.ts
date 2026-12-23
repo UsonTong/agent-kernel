@@ -4,9 +4,11 @@ import { once } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
+import { Readable, Writable } from 'node:stream';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { runMcpStdio } from '../src/api/mcp-stdio.js';
 import { createKernelApiServer, Ledger } from '../src/index.js';
 
 const token = 'kernel-stdio-fixture-bearer-abcdef';
@@ -70,6 +72,57 @@ function request(id: number, method: string, params?: object) {
 }
 
 for (const framing of ['headers', 'lines'] as const) {
+  test(`mcp-stdio emits no ${framing} frames for failed notifications or client responses`, async () => {
+    const cases = [
+      ['HTTP 500', 'notifications/cancelled', () => new Response('unavailable', { status: 500 })],
+      ['HTTP 400', 'notifications/roots/list_changed', () => new Response('bad request', { status: 400 })],
+      ['connection refused', 'notifications/cancelled', () => {
+        throw new TypeError('fetch failed', { cause: Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' }) });
+      }],
+      ['invalid JSON', 'notifications/roots/list_changed', () => new Response('not JSON')],
+    ] as const;
+    const input: object[] = [];
+    for (const [index, [, method]] of cases.entries()) {
+      input.push({ jsonrpc: '2.0', method }, request(index + 1, 'tools/list'));
+    }
+    input.push(
+      { jsonrpc: '2.0', id: 10, result: {} }, request(5, 'ping'),
+      { jsonrpc: '2.0', id: null, error: { code: -32601, message: 'Method not found' } }, request(6, 'ping'),
+      { jsonrpc: '2.0', params: {} }, request(7, 'ping'),
+    );
+
+    let notificationCount = 0;
+    const chunks: Buffer[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, callback) { chunks.push(chunk); callback(); } });
+    const forwarded: object[] = [];
+    const replies = input.filter((body) => 'method' in body && 'id' in body).map((body) => ({
+      jsonrpc: '2.0', id: body.id, result: body.method === 'tools/list' ? { tools: [] } : {},
+    }));
+    await runMcpStdio({
+      config: { url: 'http://127.0.0.1', token },
+      input: Readable.from([Buffer.concat(input.map((body) => encode(body, framing)))]),
+      output,
+      fetch: async (_url, init) => {
+        const body = JSON.parse(String(init?.body));
+        forwarded.push(body);
+        if (!Object.hasOwn(body, 'id')) return cases[notificationCount++]![2]();
+        return Response.json(replies.find((reply) => reply.id === body.id));
+      },
+    });
+    assert.equal(notificationCount, cases.length);
+    assert.deepEqual(forwarded, input.filter((body) => 'method' in body));
+    const stdout = Buffer.concat(chunks);
+    if (framing === 'lines') {
+      assert.deepEqual(stdout, Buffer.concat(replies.map((reply) => encode(reply, framing))));
+    } else {
+      const expected = replies.map((reply) => {
+        const body = JSON.stringify(reply);
+        return `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`;
+      }).join('');
+      assert.deepEqual(stdout, Buffer.from(expected));
+    }
+  });
+
   test(`mcp-stdio relays initialization, tools and notifications through real ${framing} pipes`, async (t) => {
     const root = mkdtempSync(join(process.cwd(), '.test-tmp-mcp-stdio-'));
     const ledger = new Ledger(join(root, 'ledger.sqlite'));
