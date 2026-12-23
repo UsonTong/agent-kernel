@@ -16,10 +16,19 @@ export interface WorkerBriefInput {
   workflowPrompt?: string;
   /** Owner guidance or the previous attempt's rejection, for a re-dispatch after rework or a decision. */
   priorAttempt?: string;
+  /** Fanout tree depth of this task (0 = root task, 1 = spawned child/join task). */
+  fanoutDepth?: number;
+  /** True when this root task has already spawned subtasks. */
+  hasSpawnedSubtasks?: boolean;
 }
 
 export const COMMIT_MARKER = 'COMMIT=';
 export const cardLanguage = 'ask、blocker、escalation 和主人决策卡中的提问、阻塞说明、摘要、选项，以及 worker_done 的 subject 和 body 汇报摘要，必须使用简洁直白的简体中文，禁止整段英文。保留协议标记、JSON 键、代码路径、命令、SHA 和关键报错原文。';
+const dynamicFanoutHint = [
+  '## Dynamic fanout (root task only)',
+  '若进仓勘察后发现改动明确横跨 ≥3 个互不重叠子模块或独立目标且尚未拆单，可调用 `spawn_subtasks`（最多 24 路非重叠 `ownedPaths` 子任务 + 可选 `joinTask`）动态并行扇出，避免单兵串行磨洋工。',
+  '小活（≤3 个耦合文件或单模块）直接单兵完成，不要硬拆。',
+].join('\n');
 const sensitive = ['.claude/', '.vscode/', '.mcp.json'];
 
 function commandLine(command: AcceptanceContract['commands'][number]): string {
@@ -63,6 +72,7 @@ export function buildWorkerBrief(input: WorkerBriefInput): string {
       : 'Test baseline: no failing tests are tolerated.',
     ...(input.projectRules?.length ? [`## Project learned rules\n${bullets(input.projectRules, '')}`] : []),
     ...(input.workflowPrompt?.trim() ? [`## Repository workflow guidance\n${input.workflowPrompt.trim()}`] : []),
+    ...((input.fanoutDepth ?? 0) === 0 && !input.hasSpawnedSubtasks ? [dynamicFanoutHint] : []),
     ...(input.priorAttempt ? [`## Previous attempt\n${input.priorAttempt}`] : []),
     `## Fixed rules
 1. Work only in this worktree and commit only on branch \`${input.branch}\` (if Orca added a username prefix, use that exact prefixed branch in this worktree). Do not switch branches.

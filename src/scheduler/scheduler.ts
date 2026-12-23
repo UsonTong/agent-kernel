@@ -86,14 +86,22 @@ interface ProviderReservation {
 
 function taskResources(projectId: string, spec: JsonValue) {
   const data = spec && typeof spec === 'object' && !Array.isArray(spec) ? spec : {};
-  const lock = typeof data.resourceLock === 'string' ? data.resourceLock.trim().toLowerCase() : '';
+  const locks = new Set<string>();
+  if (typeof data.resourceLock === 'string' && data.resourceLock.trim()) {
+    locks.add(data.resourceLock.trim().toLowerCase());
+  }
+  if (Array.isArray(data.resourceLocks)) {
+    for (const item of data.resourceLocks) {
+      if (typeof item === 'string' && item.trim()) locks.add(item.trim().toLowerCase());
+    }
+  }
   const paths = Array.isArray(data.ownedPaths) ? data.ownedPaths.flatMap((path) =>
     typeof path === 'string' ? [path.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase()] : []) : [];
-  return { projectId, lock, paths };
+  return { projectId, locks: [...locks], paths };
 }
 
 function resourcesConflict(a: ReturnType<typeof taskResources>, b: ReturnType<typeof taskResources>): boolean {
-  return Boolean(a.lock && a.lock === b.lock) || (a.projectId === b.projectId && a.paths.some((left) =>
+  return a.locks.some((lock) => b.locks.includes(lock)) || (a.projectId === b.projectId && a.paths.some((left) =>
     b.paths.some((right) => left === right || left.startsWith(right + '/') || right.startsWith(left + '/'))));
 }
 

@@ -4,11 +4,11 @@ import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { KernelApiService } from '../src/api/service.js';
-import { Autopilot, createKernelApiServer, Ledger, OrcaCommandError, recordProviderCooldown, TaskStateMachine,
+import { Autopilot, buildWorkerBrief, createKernelApiServer, Ledger, OrcaCommandError, recordProviderCooldown, Scheduler, TaskStateMachine,
   type AutopilotOrca, type WorkerStartRequest, type OrcaWorkerEvent } from '../src/index.js';
 import { writeDoc, readMemory, flushMemory } from '../src/planner/memory.js';
 import { migratePlanner } from '../src/planner/schema.js';
-import { parsePlan } from '../src/planner/protocol.js';
+import { parsePlan, plannerBrief } from '../src/planner/protocol.js';
 
 const block = (data: unknown) => 'BEGIN_PLAN_RESULT_JSON\n' + JSON.stringify(data) + '\nEND_PLAN_RESULT_JSON';
 const clarify = { action: 'clarify', question: '需要哪种取整？', context: '有两种方式', options: ['向上，偏大','向下，偏小'], recommended: 2 };
@@ -361,4 +361,367 @@ test('planner fallback resolves model and effort from council when backend and f
   assert.equal(f.starts[0]?.agent, 'codex');
   assert.equal(f.starts[0]?.model, 'codex-council');
   assert.equal(f.starts[0]?.effort, 'high');
+});
+
+test('GSD plannerBrief teaches 4 wave rules and small single task keeps zero join overhead', async t => {
+  const f = fixture(t);
+  const brief = plannerBrief({ mode: 'auto', round: 1, maxRounds: 5, prompt: '升级架构' }, readMemory(f.docs, 'test'), []);
+  for (const needle of ['何时不拆', '何时必须拆', '契约先行', '档位精准', 'ownedPaths', 'joinTask', 'v0_direct', 'v1_standard', 'v2_guarded']) {
+    assert.ok(brief.includes(needle), `plannerBrief missing "${needle}"`);
+  }
+
+  // Small single task with optional workflowMode & ownedPaths: standalone enqueue, zero join node, zero edges.
+  const id = f.submit();
+  await f.tick();
+  await f.reply({
+    action: 'enqueue',
+    summary: 'single small fix',
+    stateNote: 'fix helper',
+    tasks: [{
+      ...task,
+      ownedPaths: ['src/helper.ts'],
+      workflowMode: 'v0_direct',
+    }],
+  });
+  const req = f.api.getRequest(id);
+  assert.equal(req.status, 'planned');
+  assert.equal(req.enqueuedTaskIds.length, 1);
+  const listed = f.api.listTasks({}) as Array<Record<string, unknown>>;
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0]?.fanoutParentId, null);
+  assert.equal(listed[0]?.fanoutDepth, 0);
+  assert.deepEqual(listed[0]?.blockedBy, []);
+  assert.deepEqual(listed[0]?.spec, {
+    kind: task.kind,
+    goal: task.goal,
+    acceptance: task.acceptance,
+    constraints: task.constraints,
+    ownedPaths: ['src/helper.ts'],
+    workflowMode: 'v0_direct',
+    verifyProfile: 'fast',
+  });
+  assert.equal(f.ledger.db.prepare('SELECT COUNT(*) AS n FROM task_edges').get()?.n, 0);
+});
+
+test('GSD 3-wave plan atomically persists DAG/fanout lineage, unlocks by wave in Scheduler, and feeds GET /api/tasks', async t => {
+  const f = fixture(t);
+  f.api.setProjectConcurrency('test', { maxConcurrency: 6 });
+  const id = f.submit();
+  await f.tick();
+
+  const wavePlan = {
+    action: 'enqueue',
+    summary: 'Wave 0 contract -> Wave 1 parallel fanout -> Wave 2 join',
+    stateNote: '3-wave migration',
+    tasks: [
+      {
+        id: 'w0-contract',
+        wave: 0,
+        title: 'Wave 0 shared contract',
+        kind: 'backend',
+        goal: 'Lock shared API types and schema',
+        acceptance: ['npm run typecheck'],
+        constraints: ['no breaking rename'],
+        ownedPaths: ['src/shared/types.ts'],
+        workflowMode: 'v1_standard',
+      },
+      {
+        id: 'w1-web',
+        wave: 1,
+        title: 'Wave 1 web UI',
+        kind: 'frontend',
+        goal: 'Build web dashboard against shared types',
+        acceptance: ['pnpm --filter web test'],
+        constraints: ['follow contract'],
+        ownedPaths: ['packages/web'],
+        workflowMode: 'v1_standard',
+        dependsOn: ['w0-contract'],
+      },
+      {
+        id: 'w1-api',
+        wave: 1,
+        title: 'Wave 1 API handler',
+        kind: 'backend',
+        goal: 'Implement API endpoints',
+        acceptance: ['pnpm --filter api test'],
+        constraints: ['follow contract'],
+        ownedPaths: ['packages/api'],
+        workflowMode: 'v1_standard',
+        dependsOn: ['w0-contract'],
+        resourceLocks: ['db:migrations'],
+      },
+      {
+        id: 'w1-docs',
+        wave: 1,
+        title: 'Wave 1 research audit',
+        kind: 'research',
+        goal: 'Audit docs and changelog impact',
+        acceptance: ['audit summary'],
+        constraints: ['read only'],
+        workflowMode: 'v0_direct',
+        dependsOn: ['w0-contract'],
+      },
+    ],
+    joinTask: {
+      id: 'w2-join',
+      wave: 2,
+      title: 'Wave 2 integration join',
+      kind: 'test',
+      goal: 'Integrate all Wave 1 outputs and run verification',
+      acceptance: ['npm test'],
+      constraints: ['verify end-to-end'],
+      workflowMode: 'v1_standard',
+    },
+  };
+
+  await f.reply(wavePlan);
+  const req = f.api.getRequest(id);
+  assert.equal(req.status, 'planned');
+  assert.equal(req.enqueuedTaskIds.length, 5);
+
+  // Verify GET /api/tasks returns project-queue v4 compatible fanoutParentId / fanoutDepth / blockedBy tree.
+  const server = createKernelApiServer({ ledger: f.ledger, token: 'test' });
+  const { port } = await server.listen();
+  let apiTasks: Array<Record<string, unknown>>;
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/tasks?projectId=test`, {
+      headers: { Authorization: 'Bearer test' },
+    });
+    assert.equal(res.status, 200);
+    apiTasks = await res.json() as Array<Record<string, unknown>>;
+  } finally {
+    await server.close();
+  }
+
+  const byPlanId = new Map(apiTasks.map(item => [String((item.spec as Record<string, unknown>).planTaskId), item]));
+  const w0 = byPlanId.get('w0-contract')!;
+  const w1Web = byPlanId.get('w1-web')!;
+  const w1Api = byPlanId.get('w1-api')!;
+  const w1Docs = byPlanId.get('w1-docs')!;
+  const w2Join = byPlanId.get('w2-join')!;
+  assert.ok(w0 && w1Web && w1Api && w1Docs && w2Join);
+
+  const w0Id = String(w0.id);
+  const w1Ids = [String(w1Web.id), String(w1Api.id), String(w1Docs.id)].sort();
+  const w2Id = String(w2Join.id);
+
+  // Lineage & spec fields
+  assert.equal(w0.fanoutParentId, null);
+  assert.equal(w0.fanoutDepth, 0);
+  assert.deepEqual(w0.blockedBy, []);
+  for (const child of [w1Web, w1Api, w1Docs]) {
+    assert.equal(child.fanoutParentId, w0Id);
+    assert.equal(child.fanoutDepth, 1);
+    assert.deepEqual(child.blockedBy, [w0Id]);
+    assert.equal(child.dagStatus, 'waiting');
+  }
+  assert.equal(w2Join.fanoutParentId, w0Id);
+  assert.equal(w2Join.fanoutDepth, 1);
+  assert.deepEqual((w2Join.blockedBy as string[]).slice().sort(), w1Ids);
+  assert.equal(w2Join.dagStatus, 'waiting');
+  assert.deepEqual((w1Api.spec as Record<string, unknown>).ownedPaths, ['packages/api']);
+  assert.deepEqual((w1Api.spec as Record<string, unknown>).resourceLocks, ['db:migrations']);
+  assert.equal((w1Docs.spec as Record<string, unknown>).workflowMode, 'v0_direct');
+  assert.equal((w1Docs.spec as Record<string, unknown>).verifyProfile, 'fast');
+
+  // Verify SQLite task_edges count = 3 (w0 -> w1) + 3 (w1 -> w2) = 6
+  assert.equal(f.ledger.db.prepare('SELECT COUNT(*) AS n FROM task_edges').get()?.n, 6);
+  assert.ok(f.ledger.queryEvents().some(e => e.eventType === 'workflow.fanout_created' && e.entityId === `plan-${id}`));
+
+  // Verify Scheduler unlock sequence: Wave 0 -> Wave 1 parallel -> Wave 2 join.
+  const scheduler = new Scheduler(f.ledger, { maxGlobalCoding: 10, maxPerProvider: 10 });
+  const state = new TaskStateMachine(f.ledger);
+
+  const tick1 = scheduler.tick(1000);
+  assert.deepEqual(tick1.dispatches.map(d => d.taskId), [w0Id]);
+  assert.equal(tick1.skipped.filter(s => s.reason === 'dependency_blocked').length, 4);
+
+  // Complete Wave 0 -> all 3 Wave 1 tasks unlock in parallel; Wave 2 still blocked.
+  state.completeDirectTask(w0Id, { nowMs: 1100 });
+  const tick2 = scheduler.tick(1200);
+  assert.deepEqual(tick2.dispatches.map(d => d.taskId).sort(), w1Ids);
+  assert.ok(tick2.skipped.some(s => s.taskId === w2Id && s.reason === 'dependency_blocked'));
+
+  // Complete 2 of 3 Wave 1 tasks -> Wave 2 still blocked by the remaining Wave 1 task.
+  state.completeDirectTask(String(w1Web.id), { nowMs: 1300 });
+  state.completeDirectTask(String(w1Api.id), { nowMs: 1301 });
+  const tick3 = scheduler.tick(1400);
+  assert.deepEqual(tick3.dispatches, []);
+  assert.ok(tick3.skipped.some(s => s.taskId === w2Id && s.reason === 'dependency_blocked'));
+
+  // Complete last Wave 1 task -> Wave 2 join unlocks immediately!
+  state.completeDirectTask(String(w1Docs.id), { nowMs: 1500 });
+  const tick4 = scheduler.tick(1600);
+  assert.deepEqual(tick4.dispatches.map(d => d.taskId), [w2Id]);
+});
+
+test('GSD 2-wave plan without Wave 0 anchors on joinTask and dispatches Wave 1 immediately in parallel', async t => {
+  const f = fixture(t);
+  f.api.setProjectConcurrency('test', { maxConcurrency: 6 });
+  const id = f.submit();
+  await f.tick();
+
+  await f.reply({
+    action: 'enqueue',
+    summary: '2-wave parallel without contract step',
+    stateNote: 'parallel w1 + join',
+    tasks: [
+      { id: 'w1-a', wave: 1, title: 'Mod A', kind: 'backend', goal: 'a', acceptance: ['ok'], constraints: [], ownedPaths: ['src/a'], workflowMode: 'v1_standard' },
+      { id: 'w1-b', wave: 1, title: 'Mod B', kind: 'backend', goal: 'b', acceptance: ['ok'], constraints: [], ownedPaths: ['src/b'], workflowMode: 'v1_standard' },
+      { id: 'w2-join', wave: 2, title: 'Join', kind: 'test', goal: 'join', acceptance: ['ok'], constraints: [], workflowMode: 'v1_standard' },
+    ],
+  });
+
+  assert.equal(f.api.getRequest(id).status, 'planned');
+  const tasks = f.api.listTasks({ projectId: 'test' }) as Array<Record<string, unknown>>;
+  const byPlanId = new Map(tasks.map(item => [String((item.spec as Record<string, unknown>).planTaskId), item]));
+  const join = byPlanId.get('w2-join')!;
+  const a = byPlanId.get('w1-a')!;
+  const b = byPlanId.get('w1-b')!;
+
+  assert.equal(join.fanoutParentId, null);
+  assert.equal(join.fanoutDepth, 0);
+  assert.deepEqual((join.blockedBy as string[]).slice().sort(), [String(a.id), String(b.id)].sort());
+  assert.equal(a.fanoutParentId, String(join.id));
+  assert.equal(a.fanoutDepth, 1);
+  assert.equal(b.fanoutParentId, String(join.id));
+  assert.equal(b.fanoutDepth, 1);
+
+  const scheduler = new Scheduler(f.ledger, { maxGlobalCoding: 10, maxPerProvider: 10 });
+  const state = new TaskStateMachine(f.ledger);
+  const tick1 = scheduler.tick(2000);
+  assert.deepEqual(tick1.dispatches.map(d => d.taskId).sort(), [String(a.id), String(b.id)].sort());
+  state.completeDirectTask(String(a.id), { nowMs: 2100 });
+  state.completeDirectTask(String(b.id), { nowMs: 2101 });
+  const tick2 = scheduler.tick(2200);
+  assert.deepEqual(tick2.dispatches.map(d => d.taskId), [String(join.id)]);
+});
+
+test('GSD protocol rejects ownedPaths overlap, missing write ownedPaths, cycles, bad wave order, and >24 parallel cap', async t => {
+  const mk = (overrides: Record<string, unknown>) => ({ ...task, ...overrides });
+
+  // 1. Overlapping ownedPaths in same wave (exact, nested prefix, backslash/case normalization)
+  for (const [p1, p2] of [['src/api', 'src/api'], ['src/api', 'src/api/routes.ts'], ['Src\\API\\', 'src/api/sub/a.ts']]) {
+    assert.throws(() => parsePlan(block({
+      ...plan,
+      tasks: [
+        mk({ id: 'w1-a', wave: 1, ownedPaths: [p1] }),
+        mk({ id: 'w1-b', wave: 1, ownedPaths: [p2] }),
+      ],
+    })), /Invalid Planner ownedPaths overlap/);
+  }
+
+  // 2. Parallel write tasks in same wave missing ownedPaths
+  assert.throws(() => parsePlan(block({
+    ...plan,
+    tasks: [
+      mk({ id: 'w1-a', wave: 1, ownedPaths: ['src/a'] }),
+      mk({ id: 'w1-b', wave: 1 }),
+    ],
+  })), /must declare non-empty ownedPaths/);
+
+  // Parallel research tasks do NOT require ownedPaths
+  const researchWave = parsePlan(block({
+    ...plan,
+    tasks: [
+      mk({ id: 'w1-r1', wave: 1, kind: 'research', workflowMode: 'v0_direct' }),
+      mk({ id: 'w1-r2', wave: 1, kind: 'research', workflowMode: 'v0_direct' }),
+    ],
+  }));
+  assert.equal(researchWave.action, 'enqueue');
+
+  // 3. Cycle detection (2-node cycle and self-loop)
+  assert.throws(() => parsePlan(block({
+    ...plan,
+    tasks: [
+      mk({ id: 'a', dependsOn: ['b'], ownedPaths: ['src/a'] }),
+      mk({ id: 'b', dependsOn: ['a'], ownedPaths: ['src/b'] }),
+    ],
+  })), /Invalid Planner dependency cycle detected/);
+  assert.throws(() => parsePlan(block({
+    ...plan,
+    tasks: [mk({ id: 'a', dependsOn: ['a'] })],
+  })), /Invalid Planner dependency cycle detected/);
+
+  // 4. Same-wave or backward-wave dependency, and unknown dependency id
+  assert.throws(() => parsePlan(block({
+    ...plan,
+    tasks: [
+      mk({ id: 'w1-a', wave: 1, ownedPaths: ['src/a'] }),
+      mk({ id: 'w1-b', wave: 1, ownedPaths: ['src/b'], dependsOn: ['w1-a'] }),
+    ],
+  })), /cannot depend on/);
+  assert.throws(() => parsePlan(block({
+    ...plan,
+    tasks: [
+      mk({ id: 'w0', wave: 0, dependsOn: ['w1-a'] }),
+      mk({ id: 'w1-a', wave: 1, ownedPaths: ['src/a'] }),
+    ],
+  })), /cannot depend on/);
+  assert.throws(() => parsePlan(block({
+    ...plan,
+    tasks: [mk({ id: 'w1-a', wave: 1, dependsOn: ['missing'] })],
+  })), /unknown task id "missing"/);
+
+  // 5. >24 parallel tasks in wave 1 rejected; exact 1 wave 0 + 24 wave 1 + 1 joinTask accepted
+  assert.throws(() => parsePlan(block({
+    ...plan,
+    tasks: Array.from({ length: 25 }, (_, i) => mk({ id: `w1-${i}`, wave: 1, ownedPaths: [`src/m${i}`] })),
+  })), /exceeding limit 24/);
+
+  const maxValid = parsePlan(block({
+    ...plan,
+    tasks: [
+      mk({ id: 'w0', wave: 0, ownedPaths: ['src/shared'] }),
+      ...Array.from({ length: 24 }, (_, i) => mk({ id: `w1-${i}`, wave: 1, ownedPaths: [`src/m${i}`], dependsOn: ['w0'] })),
+    ],
+    joinTask: mk({ id: 'w2-join', wave: 2, kind: 'test' }),
+  }));
+  assert.equal(maxValid.action, 'enqueue');
+  assert.equal(maxValid.tasks.length, 25);
+  assert.ok(maxValid.joinTask);
+
+  // 6. End-to-end Planner rejection preserves clear validation error and enqueues zero tasks
+  const f = fixture(t);
+  const reqId = f.submit();
+  await f.tick();
+  await f.reply({
+    ...plan,
+    tasks: [
+      mk({ id: 'w1-a', wave: 1, ownedPaths: ['src/shared'] }),
+      mk({ id: 'w1-b', wave: 1, ownedPaths: ['src/shared/sub.ts'] }),
+    ],
+  });
+  const failedReq = f.api.getRequest(reqId) as Record<string, unknown>;
+  assert.equal(failedReq.status, 'failed');
+  assert.match(String(failedReq.error), /Invalid Planner ownedPaths overlap/);
+  assert.deepEqual(f.api.listTasks({}), []);
+});
+
+test('Scheduler enforces resourceLocks array and buildWorkerBrief includes spawn_subtasks hint only for root tasks', t => {
+  const f = fixture(t);
+  f.api.setProjectConcurrency('test', { maxConcurrency: 4 });
+  f.api.enqueueTask({ id: 'lock-a', projectId: 'test', title: 'A', resourceLocks: ['db:migrate', 'port:7420'] });
+  f.api.enqueueTask({ id: 'lock-b', projectId: 'test', title: 'B', resourceLocks: ['PORT:7420'] });
+  f.api.enqueueTask({ id: 'lock-c', projectId: 'test', title: 'C', resourceLocks: ['db:other'] });
+  const scheduler = new Scheduler(f.ledger, { maxGlobalCoding: 10, maxPerProvider: 10 });
+  const tick = scheduler.tick(3000);
+  assert.deepEqual(tick.dispatches.map(d => d.taskId), ['lock-a', 'lock-c']);
+  assert.ok(tick.skipped.some(s => s.taskId === 'lock-b' && s.reason === 'resource_conflict'));
+
+  const baseBrief = {
+    taskId: 'root-1',
+    title: 'Root work',
+    projectName: 'test',
+    defaultBranch: 'main',
+    branch: 'kernel/root-1',
+    spec: { kind: 'backend' as const, goal: 'g', acceptance: ['ok'], constraints: [], verifyProfile: 'standard' as const, dispatchable: true },
+    contract: { commands: [{ file: 'npm', args: ['test'] }] },
+  };
+  const rootBrief = buildWorkerBrief({ ...baseBrief, fanoutDepth: 0, hasSpawnedSubtasks: false });
+  assert.match(rootBrief, /spawn_subtasks/);
+  const spawnedRootBrief = buildWorkerBrief({ ...baseBrief, fanoutDepth: 0, hasSpawnedSubtasks: true });
+  assert.doesNotMatch(spawnedRootBrief, /spawn_subtasks/);
+  const childBrief = buildWorkerBrief({ ...baseBrief, fanoutDepth: 1, hasSpawnedSubtasks: false });
+  assert.doesNotMatch(childBrief, /spawn_subtasks/);
 });

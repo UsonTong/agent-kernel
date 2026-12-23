@@ -776,7 +776,7 @@ export class KernelApiService {
     }
 
     let normalizedSpec: unknown = rawSpec;
-    if ((data.ownedPaths !== undefined || data.resourceLock !== undefined)
+    if ((data.ownedPaths !== undefined || data.resourceLock !== undefined || data.resourceLocks !== undefined)
       && (rawSpec === null || typeof rawSpec !== 'object' || Array.isArray(rawSpec))) {
       throw new ApiError(400, 'Task resource declarations require an object spec');
     }
@@ -814,6 +814,18 @@ export class KernelApiService {
           throw new ApiError(400, 'Invalid resourceLock (expected namespace:name)');
         }
         specRecord.resourceLock = resourceLock.toLowerCase();
+      }
+      const resourceLocks = data.resourceLocks ?? specRecord.resourceLocks;
+      if (resourceLocks !== undefined) {
+        if (!Array.isArray(resourceLocks) || resourceLocks.length > 20) {
+          throw new ApiError(400, 'Invalid resourceLocks');
+        }
+        specRecord.resourceLocks = [...new Set(resourceLocks.map((lock: unknown) => {
+          if (typeof lock !== 'string' || !/^[\w.-]+:[\w./-]+$/.test(lock.trim()) || lock.trim().length > 200) {
+            throw new ApiError(400, 'Invalid resourceLocks (expected namespace:name)');
+          }
+          return lock.trim().toLowerCase();
+        }))];
       }
       normalizedSpec = specRecord;
     }

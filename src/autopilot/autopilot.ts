@@ -122,7 +122,7 @@ export interface AutopilotPassReport {
 
 type TaskRow = {
   taskId: string; projectId: string; title: string; specJson: string; status: string; fencingToken: number;
-  leaseOwner: string | null; leaseExpiresAt: number | null; reworkCount: number; maxRework: number;
+  leaseOwner: string | null; leaseExpiresAt: number | null; reworkCount: number; maxRework: number; fanoutDepth: number;
   executionEnvironment: string; orcaRepo: string | null; projectName: string; repoPath: string; defaultBranch: string;
 };
 
@@ -440,7 +440,7 @@ export class Autopilot {
   private task(taskId: string): TaskRow {
     return this.ledger.db.prepare(`SELECT t.id AS taskId, t.project_id AS projectId, t.title, t.spec_json AS specJson, t.status,
       t.fencing_token AS fencingToken, t.lease_owner AS leaseOwner, t.lease_expires_at AS leaseExpiresAt,
-      t.rework_count AS reworkCount, t.max_rework AS maxRework, p.name AS projectName, p.repo_path AS repoPath,
+      t.rework_count AS reworkCount, t.max_rework AS maxRework, t.fanout_depth AS fanoutDepth, p.name AS projectName, p.repo_path AS repoPath,
       p.execution_environment AS executionEnvironment, p.orca_repo AS orcaRepo, p.default_branch AS defaultBranch FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.id = ?`).get(taskId) as unknown as TaskRow;
   }
 
@@ -1001,10 +1001,14 @@ export class Autopilot {
             ...(workflowMd.config.rules ?? []),
           ]),
         ];
+        const hasSpawnedSubtasks = task.fanoutDepth === 0
+          && Boolean(this.ledger.db.prepare('SELECT 1 FROM tasks WHERE fanout_parent_id = ? LIMIT 1').get(task.taskId));
         const brief = buildWorkerBrief({ taskId: task.taskId, title: task.title,
           spec: { ...spec, constraints: [...spec.constraints, ...this.fanoutInputs(task.taskId)] },
           projectName: task.projectName,
           defaultBranch: task.defaultBranch, branch: name, contract,
+          fanoutDepth: task.fanoutDepth,
+          hasSpawnedSubtasks,
           ...(learnedRules.length ? { projectRules: learnedRules } : {}),
           ...(workflowMd.promptBody ? { workflowPrompt: workflowMd.promptBody } : {}),
           ...(priorAttempt ? { priorAttempt } : {}) });
@@ -1088,7 +1092,12 @@ export class Autopilot {
         json_extract(latest.summary_json, '$.branch') AS branch
       FROM task_edges edge
       JOIN tasks downstream ON downstream.id = edge.to_task_id
-      JOIN tasks upstream ON upstream.id = edge.from_task_id AND upstream.fanout_parent_id = downstream.fanout_parent_id
+      JOIN tasks upstream ON upstream.id = edge.from_task_id
+        AND (
+          upstream.fanout_parent_id = downstream.fanout_parent_id
+          OR upstream.id = downstream.fanout_parent_id
+          OR upstream.fanout_parent_id = downstream.id
+        )
       LEFT JOIN executions latest ON latest.id = (
         SELECT id FROM executions WHERE task_id = upstream.id AND status = 'completed'
         ORDER BY fencing_token DESC, started_at DESC LIMIT 1
