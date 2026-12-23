@@ -1915,8 +1915,8 @@ export class Autopilot {
         attempt: Math.max(1, (summary.attempt ?? 1) + task.reworkCount),
         ...(this.options.onError ? { onTelemetryError: this.options.onError } : {}),
         ...(spec.workflowMode ? { workflowMode: spec.workflowMode } : {}),
-        ...(host ? { executeClean: async (commit, commands, tests) => {
-          try { return await host.accept(worktreePath, commit, commands, tests); }
+        ...(host ? { executeClean: async (commit, commands, tests, dependencySnapshotBase) => {
+          try { return await host.accept(worktreePath, commit, commands, tests, dependencySnapshotBase); }
           catch (error) {
             const first = commands[0]!;
             return [{ file: first.file, args: [...(first.args ?? [])], cwd: first.cwd ?? '.', timedOut: false,

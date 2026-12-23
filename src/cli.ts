@@ -368,8 +368,8 @@ function providerCooldown(args: string[]): void {
 async function setProjectConcurrency(args: string[]): Promise<void> {
   const { values } = parseArgs({ args, options: { project: { type: 'string' }, 'max-concurrency': { type: 'string' } } });
   const limit = values['max-concurrency'];
-  if (!values.project?.trim() || !limit || !/^[1-8]$/.test(limit)) {
-    throw new Error('Expected set-project-concurrency --project <id> --max-concurrency <1-8>');
+  if (!values.project?.trim() || !limit || !/^\d+$/.test(limit) || Number(limit) < 1 || Number(limit) > 24) {
+    throw new Error('Expected set-project-concurrency --project <id> --max-concurrency <1-24>');
   }
   const { url, token } = await loadKernelClientConfig();
   const response = await fetch(kernelEndpoint(url, `/api/projects/${encodeURIComponent(values.project)}/concurrency`), {

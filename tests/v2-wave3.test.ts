@@ -121,8 +121,10 @@ test('WORKFLOW.md parses YAML frontmatter + body, degrades gracefully when absen
   assert.equal(loaded.config.rules?.length, 2);
   assert.match(loaded.promptBody, /Keep patches focused/);
 
-  // Invalid frontmatter fails Zod validation
-  assert.throws(() => parseWorkflowMd('---\nconcurrency: 99\n---\nbody'), /concurrency|too_big|<=6/i);
+  // Boundary & invalid frontmatter Zod validation
+  assert.equal(parseWorkflowMd('---\nconcurrency: 24\n---\nbody').config.concurrency, 24);
+  assert.throws(() => parseWorkflowMd('---\nconcurrency: 25\n---\nbody'), /concurrency|too_big|<=24/i);
+  assert.throws(() => parseWorkflowMd('---\nconcurrency: 99\n---\nbody'), /concurrency|too_big|<=24/i);
 
   // Hook execution passes benign command
   const okHook = await runWorkflowHook('after_create', 'echo hook-ok', { cwd: richRepo });

@@ -57,7 +57,7 @@ export type SessionGrant = z.infer<typeof SessionGrantSchema>;
 export const KernelPolicySchema = z.object({
   version: z.literal(1).default(1),
   trustMode: z.enum(TRUST_MODES).default('balanced'),
-  defaultProjectConcurrency: z.number().int().min(1).max(6).default(2),
+  defaultProjectConcurrency: z.number().int().min(1).max(24).default(2),
   targets: z.object({
     preview: PreviewTargetSchema.default({
       allowDeploy: true,

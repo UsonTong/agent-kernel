@@ -15,7 +15,7 @@ function tools(service: KernelApiService) {
     update_policy: tool('Validate and update the declarative permission policy with an audit event', {
       version: num,
       trustMode: { type: 'string', enum: ['trusted-fast', 'balanced', 'strict-unattended'] },
-      defaultProjectConcurrency: { ...num, minimum: 1, maximum: 6 },
+      defaultProjectConcurrency: { ...num, minimum: 1, maximum: 24 },
       targets: obj,
       hardDeny: { type: 'array', items: str },
       riskPaths: { type: 'array', items: str },
@@ -33,7 +33,7 @@ function tools(service: KernelApiService) {
     cancel_request: tool('Cancel an unsettled request', { requestId: str }, ['requestId'], a => service.cancelRequest(stringField(a, 'requestId'))),
     list_projects: tool('List registered projects', {}, [], () => service.listProjects()),
     set_project_concurrency: tool('Set the project concurrency limit for future dispatches', {
-      projectId: str, maxConcurrency: { ...num, minimum: 1, maximum: 8 },
+      projectId: str, maxConcurrency: { ...num, minimum: 1, maximum: 24 },
     }, ['projectId', 'maxConcurrency'], (a) => service.setProjectConcurrency(stringField(a, 'projectId'), a)),
     set_project_autopilot: tool('Hot-switch the autopilot for one project (persistent, no kernel restart needed)', {
       projectId: str, enabled: { type: 'boolean' },
@@ -42,7 +42,8 @@ function tools(service: KernelApiService) {
       projectId: str,
     }, ['projectId'], (a) => service.deleteProject(stringField(a, 'projectId'))),
     register_project: tool('Register a project in the ledger (zero-config: only repoPath required, auto-reads WORKFLOW.md if present)', {
-      id: str, name: str, repoPath: str, defaultBranch: str, verifyCommand: str, maxConcurrency: num,
+      id: str, name: str, repoPath: str, defaultBranch: str, verifyCommand: str,
+      maxConcurrency: { ...num, minimum: 1, maximum: 24 },
       contract: obj, routes: obj, pilotSince: str, execution_environment: str, orca_repo: str,
     }, ['repoPath'], (a) => service.registerProject(a)),
     list_project_rules: tool('List active learned short rules for a project', { projectId: str }, ['projectId'],
@@ -74,16 +75,16 @@ function tools(service: KernelApiService) {
       joinPolicy: { type: 'string', enum: ['all', 'any'] },
       onUpstreamFailure: { type: 'string', enum: ['cancel', 'block'] },
     }, ['title'], (a) => service.enqueueTask(a)),
-    fanout_tasks: tool('Atomically create N parallel subtasks and an optional join task with DAG dependency edges', {
+    fanout_tasks: tool('Atomically create up to 24 parallel subtasks and an optional join task with DAG dependency edges', {
       batchId: str,
       projectId: str,
-      tasks: { type: 'array', items: obj },
+      tasks: { type: 'array', items: obj, minItems: 1, maxItems: 24 },
       joinTask: obj,
     }, ['tasks'], (a) => service.fanoutTasks(a)),
-    spawn_subtasks: tool('Spawn one batch of up to eight parallel subtasks from a running root, with an optional join', {
+    spawn_subtasks: tool('Spawn one batch of up to 24 parallel subtasks from a running root, with an optional join', {
       taskId: str,
       batchId: str,
-      tasks: { type: 'array', items: obj, minItems: 1, maxItems: 8 },
+      tasks: { type: 'array', items: obj, minItems: 1, maxItems: 24 },
       joinTask: obj,
     }, ['taskId', 'tasks'], (a) => service.spawnSubtasks(stringField(a, 'taskId'), a)),
     list_task_artifacts: tool('List structured artifact summaries and URIs attached to a task', { taskId: str }, ['taskId'],

@@ -1,5 +1,5 @@
 import { mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { TreeEntry } from './git.js';
 import { prepareNodeReporter } from './node-baseline.js';
@@ -12,23 +12,33 @@ export async function prepareWrappedTests(file: string, args: string[], env: Nod
   const command = [file, ...args].join(' ');
   const files = [...newTests];
   const js = files.some(path => /\.[cm]?[jt]sx?$/i.test(path))
-    && /(?:--test\b|\bvitest\b|\b(?:pnpm|npm|yarn)\b[^\n;]*\btest\b)/.test(command);
+    && /(?:--test\b|\b(?:vitest|jest)\b|\b(?:pnpm|npm|yarn)\b[^\n;]*\btest\b)/.test(command);
   const python = files.some(path => path.endsWith('.py')) && /\b(?:pytest|unittest|python[0-9.]*)\b/.test(command);
   if (!js && !python) return;
   const dir = await mkdtemp(join(env.HOME!, 'kernel-tests-'));
   const node = js ? await prepareNodeReporter(dir, tree, 0, undefined, newTests, entries) : undefined;
   const vitest = js ? await prepareVitestReporter(dir, tree, 0) : undefined;
+  const jest = join(dir, 'jest.json');
   if (node && vitest) {
     // Only instrument the actual Vitest CLI process, even when nested inside
     // pnpm --filter. Both reporters resolve absolute source paths against tree.
     const preload = join(dir, 'vitest-cli.mjs');
     await writeFile(preload, `
 import { realpathSync } from 'node:fs';
-import { basename } from 'node:path';
+import { basename, sep } from 'node:path';
 import { isMainThread } from 'node:worker_threads';
-if (isMainThread && process.argv[1] && ['vitest', 'vitest.mjs'].includes(basename(process.argv[1]))
-    && basename(realpathSync(process.argv[1])) === 'vitest.mjs') {
-  process.argv.push(${JSON.stringify('--reporter=' + vitest.reporter)});
+if (isMainThread && process.argv[1]) {
+  const name = basename(process.argv[1]);
+  if (['vitest', 'vitest.mjs', 'jest', 'jest.js'].includes(name)) {
+    const cli = realpathSync(process.argv[1]).split(sep).join('/');
+    if (cli.endsWith('/vitest.mjs') && !process.argv.includes(${JSON.stringify('--reporter=' + vitest.reporter)})) {
+      process.argv.push(${JSON.stringify('--reporter=' + vitest.reporter)});
+    }
+    if ((cli.endsWith('/jest/bin/jest.js') || cli.endsWith('/jest-cli/bin/jest.js'))
+      && !process.argv.some(arg => arg === '--outputFile' || arg.startsWith('--outputFile='))) {
+      process.argv.push('--json', ${JSON.stringify('--outputFile=' + jest)});
+    }
+  }
 }
 `, { flag: 'wx' });
     // Node requires paired destinations when the trusted command already requests TAP/spec.
@@ -40,8 +50,23 @@ if (isMainThread && process.argv[1] && ['vitest', 'vitest.mjs'].includes(basenam
   return async (exitCode: number | null): Promise<TestRun | undefined> => {
     const runs: TestRun[] = [];
     if (node && await node.produced()) runs.push(await node.read(exitCode));
-    if (vitest && (await readdir(dir)).includes('vitest-0.json')) {
+    const artifacts = await readdir(dir);
+    if (vitest && artifacts.includes('vitest-0.json')) {
       runs.push(await readVitestBaseline(vitest.report, exitCode, [], newTests));
+    }
+    if (js && artifacts.includes('jest.json')) {
+      const report = JSON.parse(await readFile(jest, 'utf8')) as {
+        wasInterrupted?: boolean;
+        numRuntimeErrorTestSuites: number;
+        testResults: { name: string; assertionResults: { fullName: string; status: string }[] }[];
+      };
+      const tests = report.testResults.flatMap(suite => suite.assertionResults.map(test => ({
+        file: relative(tree, resolve(tree, suite.name.replaceAll('\\', '/'))).split(sep).join('/'),
+        title: test.fullName,
+        state: { passed: 'pass', failed: 'fail', pending: 'skip', skipped: 'skip', disabled: 'skip' }[test.status] ?? test.status,
+      })));
+      runs.push(compareTestReport({ tests, fault: Boolean(report.wasInterrupted) || report.numRuntimeErrorTestSuites !== 0 },
+        exitCode, [], newTests));
     }
     if (reports) {
       for (const name of await readdir(reports)) {

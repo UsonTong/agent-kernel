@@ -4,7 +4,7 @@
 import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { isAbsolute, join, posix, resolve } from 'node:path';
 import type { ProcessRegistry } from '../control/process-registry.js';
 import { DEFAULT_POLICY, matchRiskPaths } from '../policy/policy.js';
 import { killProcessGroup } from '../reconcile/watchdog.js';
@@ -16,10 +16,11 @@ import type {
   VerificationEvidence, VerificationResult, VerifyCommitRequest, VerifyProfile,
 } from './contract.js';
 import { verificationCheckIds as checks } from './contract.js';
+import { dependencyInputsUnchanged, isSnapshotInstall, seedDependencySnapshot } from './dependency-snapshot.js';
 import { isInside, isRepoPath, VerificationGit, type TreeEntry } from './git.js';
 import { prepareLegacyTestRunners, seedLegacyPrismaCache } from './legacy-adapters.js';
 import { buildNewTestRunnerCommands, creditNewTestRunners, withEntryCoverage } from './new-test-runners.js';
-import { checkProtectedFiles, isTestPath, sensitivePaths } from './protected-tests.js';
+import { checkProtectedFiles, isReferencePath, isTestPath, sensitivePaths } from './protected-tests.js';
 import { checkSourceTestRefs } from './tamper.js';
 import { passedCommand } from './vitest-baseline.js';
 
@@ -100,6 +101,7 @@ export interface CommandRuntimeContext {
   taskId?: string;
   worktreePath?: string;
   signal?: AbortSignal;
+  dependencySnapshotBase?: string;
 }
 
 async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.ProcessEnv, sequence: number,
@@ -247,7 +249,7 @@ async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.
 }
 
 const DOCS_TEXT_EXT_RE = /\.(?:md|mdx|txt)$/i;
-const DOCS_ASSET_EXT_RE = /\.(?:md|mdx|txt|png|jpe?g|svg|webp|gif)$/i;
+const DOCS_ASSET_EXT_RE = /\.(?:png|jpe?g|svg|webp|gif|ico|avif|woff2?|ttf|pdf|zip)$/i;
 const DISALLOWED_TXT_BASENAME_RE = /^(?:cmakelists|requirements(?:-[^/]+)?|constraints(?:-[^/]+)?)\.txt$/i;
 const BUILTIN_FULL_PREFIXES = ['scripts', 'packages', 'shared', 'libs', 'common', 'config', '.github'] as const;
 
@@ -257,11 +259,11 @@ export function isDocsOnlyDiff(paths: readonly string[]): boolean {
     if (!isRepoPath(path)) return false;
     const parts = path.split('/');
     if (parts.some((part) => part.startsWith('.'))) return false;
-    if (sensitivePaths([path]).length > 0 || isTestPath(path)) return false;
+    if (sensitivePaths([path]).length > 0) return false;
     const basename = parts[parts.length - 1]!;
     if (DISALLOWED_TXT_BASENAME_RE.test(basename)) return false;
-    if (parts[0] === 'docs' && parts.length >= 2) return DOCS_ASSET_EXT_RE.test(basename);
-    return DOCS_TEXT_EXT_RE.test(basename);
+    if (/^(?:docs|deliverables)\//i.test(path) && !/\.(?:json|ya?ml|toml|ini|sh|ps1|bat|cmd)$/i.test(path)) return true;
+    return !isTestPath(path) && DOCS_TEXT_EXT_RE.test(basename);
   });
 }
 
@@ -297,7 +299,7 @@ export function shouldRunCommand(
   return false;
 }
 
-function skippedCommandEvidence(command: VerificationCommand): CommandEvidence {
+function skippedCommandEvidence(command: VerificationCommand, skipReason: string): CommandEvidence {
   return {
     file: command.file,
     args: [...(command.args ?? [])],
@@ -307,7 +309,7 @@ function skippedCommandEvidence(command: VerificationCommand): CommandEvidence {
     stdoutTail: '',
     stderrTail: '',
     skipped: true,
-    skipReason: `Scoped skip: no changed paths matched whenPaths (${(command.whenPaths ?? []).join(', ')})`,
+    skipReason,
   };
 }
 
@@ -317,10 +319,87 @@ function parallelMax(): number {
   return 2;
 }
 
+function verifyMaxConcurrent(): number {
+  const raw = process.env.KERNEL_VERIFY_MAX_CONCURRENT?.trim();
+  if (raw && /^\d+$/.test(raw)) return Math.min(16, Math.max(1, Number(raw)));
+  return 4;
+}
+
+let activeCleanVerifications = 0;
+const verifyWaiters: Array<() => void> = [];
+
+async function acquireVerifySlot(signal?: AbortSignal): Promise<() => void> {
+  const limit = verifyMaxConcurrent();
+  while (activeCleanVerifications >= limit) {
+    if (signal?.aborted) return () => {};
+    await new Promise<void>((resolveWaiter) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        resolveWaiter();
+      };
+      const onAbort = () => {
+        const idx = verifyWaiters.indexOf(done);
+        if (idx >= 0) verifyWaiters.splice(idx, 1);
+        done();
+      };
+      verifyWaiters.push(done);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+  if (signal?.aborted) return () => {};
+  activeCleanVerifications += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeCleanVerifications = Math.max(0, activeCleanVerifications - 1);
+    const next = verifyWaiters.shift();
+    if (next) next();
+  };
+}
+
 export interface CleanCommandScope {
   changedPaths: readonly string[];
   alwaysFullPaths?: readonly string[];
   forceFull?: boolean;
+  direct?: boolean;
+  contractCommandCount?: number;
+}
+
+function commandPaths(command: VerificationCommand): readonly string[] | undefined {
+  if (command.whenPaths?.length) return command.whenPaths;
+  const args = command.args ?? [];
+  const flag = args.findIndex(arg => /^(?:--prefix|--filter|--cwd|-C)(?:=|$)/.test(arg));
+  const option = args[flag]?.split('=', 2);
+  const target = (option?.[1] ?? (flag >= 0 ? args[flag + 1] : undefined))
+    ?.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/$/, '');
+  if (target && isRepoPath(target) && /^(?:apps|packages|services)\/[\w.-]+$/.test(target)) return [target];
+  if (command.cwd && /^(?:apps|packages|services)\/[\w.-]+$/.test(command.cwd)) return [command.cwd];
+  return undefined;
+}
+
+function commandSkips(commands: readonly VerificationCommand[], newTests: ReadonlySet<string>, scope?: CleanCommandScope) {
+  if (!scope || scope.forceFull) return commands.map(() => undefined);
+  const skips = commands.map((command, index) => {
+    if (index >= (scope.contractCommandCount ?? commands.length)) return undefined;
+    const whenPaths = commandPaths(command);
+    if (whenPaths && !shouldRunCommand({ whenPaths }, scope.changedPaths, newTests, scope.alwaysFullPaths)) {
+      return `Scoped skip: no changed paths matched whenPaths (${whenPaths.join(', ')})`;
+    }
+    if (command.guardedOnly || [command.file, ...(command.args ?? [])].some(arg =>
+      /^(?:test[:_-](?:e2e|int|integration|all|full)|(?:e2e|integration)(?:[:_-]test)?)(?:[:_-].*)?$/i.test(arg)
+      || /^(?:.*[\\/])?(?:playwright|cypress)(?:\.cmd|\.exe)?$/i.test(arg))) {
+      return 'Skipped full-suite command for incremental verification';
+    }
+    return undefined;
+  });
+  if (scope.direct && commands.every((command, i) => skips[i] || isSnapshotInstall(command))) {
+    commands.forEach((_, i) => { skips[i] ??= 'Skipped dependency install because no direct check needs it'; });
+  }
+  return skips;
 }
 
 export async function runCleanCommands(
@@ -328,6 +407,16 @@ export async function runCleanCommands(
   directory: string, hooks: string, results: CommandEvidence[], newTests: ReadonlySet<string> = new Set(),
   scope?: CleanCommandScope, runtime?: CommandRuntimeContext,
 ): Promise<void> {
+  const skips = commandSkips(commands, newTests, scope);
+  if (skips.every(Boolean)) {
+    commands.forEach((command, index) => results.push(skippedCommandEvidence(command, skips[index]!)));
+    return;
+  }
+  const releaseSlot = await acquireVerifySlot(runtime?.signal);
+  if (runtime?.signal?.aborted) {
+    releaseSlot();
+    return;
+  }
   const tree = join(directory, 'tree');
   // A unique home avoids matching common source terms in repository privacy checks.
   const scratch = await mkdtemp(join(directory, 'home-'));
@@ -336,9 +425,14 @@ export async function runCleanCommands(
     seededPrisma = await seedLegacyPrismaCache(scratch);
     await mkdir(tree);
     await git.exportTree(entries, tree);
+    const installs = commands.map((command, index) => !skips[index] && isSnapshotInstall(command));
+    if (runtime?.dependencySnapshotBase && installs.some(Boolean)
+      && await seedDependencySnapshot(tree, scratch, entries, runtime.dependencySnapshotBase)) {
+      installs.forEach((install, index) => {
+        if (install) skips[index] = 'Reused frozen dependency snapshot in the clean export';
+      });
+    }
     const env = commandEnv(scratch, hooks);
-    const activeFlags = commands.map((command) =>
-      scope && !scope.forceFull ? shouldRunCommand(command, scope.changedPaths, newTests, scope.alwaysFullPaths) : true);
     const maxConcurrency = parallelMax();
     for (let index = 0; index < commands.length; ) {
       if (runtime?.signal?.aborted) break;
@@ -350,8 +444,8 @@ export async function runCleanCommands(
         const batchResults = new Array<CommandEvidence>(end - index + 1);
         const queue: number[] = [];
         for (let k = index; k <= end; k += 1) {
-          if (activeFlags[k]) queue.push(k);
-          else batchResults[k - index] = skippedCommandEvidence(commands[k]!);
+          if (!skips[k]) queue.push(k);
+          else batchResults[k - index] = skippedCommandEvidence(commands[k]!, skips[k]!);
         }
         let cursor = 0;
         const workers = Math.min(maxConcurrency, queue.length);
@@ -377,8 +471,8 @@ export async function runCleanCommands(
         index = end + 1;
         continue;
       }
-      if (!activeFlags[index]) {
-        results.push(skippedCommandEvidence(command));
+      if (skips[index]) {
+        results.push(skippedCommandEvidence(command, skips[index]!));
         index += 1;
         continue;
       }
@@ -388,14 +482,35 @@ export async function runCleanCommands(
       index += 1;
     }
   } finally {
-    if (seededPrisma) await rm(scratch, { recursive: true, force: true, maxRetries: 3 });
+    try {
+      if (seededPrisma) await rm(scratch, { recursive: true, force: true, maxRetries: 3 });
+    } finally {
+      releaseSlot();
+    }
   }
 }
 
-export function missingTestFiles(addedTests: readonly string[], commands: readonly CommandEvidence[]): string[] {
-  const passed = new Set(commands.flatMap(({ passedTestFiles }) => passedTestFiles ?? []));
-  for (const command of commands) for (const path of command.incompleteTestFiles ?? []) passed.delete(path);
+export function missingTestFiles(addedTests: readonly string[], commands: readonly CommandEvidence[],
+  entries?: ReadonlyMap<string, TreeEntry>): string[] {
+  const expected = new Set(addedTests);
+  const repoPath = (reported: string, cwd: string) => {
+    const path = reported.replaceAll('\\', '/').replace(/^\.\//, '');
+    if (!isRepoPath(path) || expected.has(path) || entries?.has(path)) return path;
+    const base = cwd.replaceAll('\\', '/');
+    return isRepoPath(base) ? `${base}/${path}` : path;
+  };
+  const passed = new Set(commands.filter(command => !command.skipped && passedCommand(command))
+    .flatMap(({ cwd, passedTestFiles }) => (passedTestFiles ?? []).map(path => repoPath(path, cwd))));
+  for (const command of commands) for (const path of command.incompleteTestFiles ?? []) passed.delete(repoPath(path, command.cwd));
   return addedTests.filter((file) => !passed.has(file));
+}
+
+export function missingTestDetail(commands: readonly CommandEvidence[]): string {
+  const details = commands.map(command => {
+    const label = `[${command.cwd}] ${command.file} ${command.args.join(' ')}`.trimEnd();
+    return `${label} — ${command.skipReason ?? (command.testRun ? 'report did not confirm a passing run for these files' : 'no supported per-file report was produced')}`;
+  });
+  return `New test files lack a passing run in the acceptance reports. ${details.join(' | ')}`.slice(0, 2000);
 }
 
 export async function checkProjectBaseline(repoPath: string, branch: string, contract: AcceptanceContract, tempRoot = tmpdir()) {
@@ -623,18 +738,22 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
 
     current = 'clean_commands';
     let pending: string[] = [];
+    const safeRegularDiff = changed.every((path) => {
+      const entry = headTree.get(path);
+      return !entry || (entry.type === 'blob' && entry.mode === '100644');
+    });
     const docsOnly = !workflowDecision.forceFullCommands
       && escalatedByRiskPaths.length === 0
-      && isDocsOnlyDiff(changed)
       && protectedFiles.addedTests.length === 0
-      && changed.every((path) => {
-        const entry = headTree.get(path);
-        return !entry || (entry.type === 'blob' && entry.mode !== '120000' && entry.mode !== '100755');
-      });
+      && safeRegularDiff
+      && (isDocsOnlyDiff(changed) || (workflowDecision.allowZeroCommands && changed.length > 0
+        && changed.every((path) => !path.split('/').some(part => part.startsWith('.'))
+          && (isDocsOnlyDiff([path]) || isReferencePath(path) || DOCS_ASSET_EXT_RE.test(path)))));
     if (docsOnly) {
       evidence.fastPath = 'docs_only';
       setCheck('passed', 'Docs-only fast path: skipped build/test commands');
-    } else if (!contract.commands.length && requestedWorkflowMode && workflowDecision.allowZeroCommands) {
+    } else if (!contract.commands.length && requestedWorkflowMode && workflowDecision.allowZeroCommands
+      && safeRegularDiff && !protectedFiles.addedTests.length) {
       setCheck('passed', 'v0_direct workflow: no acceptance commands required');
     } else {
       if (!contract.commands.length) return finish('unverified', 'No trusted acceptance commands were configured');
@@ -645,27 +764,34 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
         changedPaths: changed,
         ...(contract.alwaysFullPaths ? { alwaysFullPaths: contract.alwaysFullPaths } : {}),
         ...(workflowDecision.forceFullCommands ? { forceFull: true } : {}),
+        direct: workflowDecision.allowZeroCommands,
+        contractCommandCount: contract.commands.length,
       };
       const runtime: CommandRuntimeContext = {
         ...(request.processRegistry ? { processRegistry: request.processRegistry } : {}),
         ...(request.taskId ? { taskId: request.taskId } : {}),
         worktreePath: resolve(request.repoPath),
         ...(request.signal ? { signal: request.signal } : {}),
+        ...(!scope.forceFull && dependencyInputsUnchanged(changed) ? { dependencySnapshotBase: base } : {}),
       };
+      const skips = commandSkips(allCommands, newTests, scope);
+      if (skips.every(Boolean) && !safeRegularDiff) {
+        const validationTree = join(directory, 'link-validation');
+        await mkdir(validationTree);
+        await git.exportTree(headTree, validationTree);
+      }
       if (request.executeClean) {
-        const activeFlags = allCommands.map((command) =>
-          scope.forceFull ? true : shouldRunCommand(command, scope.changedPaths, newTests, scope.alwaysFullPaths));
-        const activeCommands = allCommands.filter((_, i) => activeFlags[i]);
+        const activeCommands = allCommands.filter((_, i) => !skips[i]);
         const executed = activeCommands.length
-          ? await request.executeClean(head, activeCommands, protectedFiles.addedTests)
+          ? await request.executeClean(head, activeCommands, protectedFiles.addedTests, runtime.dependencySnapshotBase)
           : [];
         if (executed.length !== activeCommands.length && executed.every(passedCommand)) {
           return finish('unverified', 'Incomplete acceptance evidence from target');
         }
         let execCursor = 0;
         for (let i = 0; i < allCommands.length; i += 1) {
-          if (!activeFlags[i]) {
-            evidence.commands.push(skippedCommandEvidence(allCommands[i]!));
+          if (skips[i]) {
+            evidence.commands.push(skippedCommandEvidence(allCommands[i]!, skips[i]!));
           } else if (execCursor < executed.length) {
             evidence.commands.push(executed[execCursor++]!);
           }
@@ -678,12 +804,12 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
       if (failure?.timedOut) return finish('unverified', 'Acceptance command timed out');
       if (failure?.exitCode === null) return finish('unverified', `Acceptance command could not complete (${failure.error ?? 'process error'})`);
       if (failure) return finish('falsified', failure.testRun?.reason ?? `Acceptance command exited ${failure.exitCode}`);
-      const missingTests = missingTestFiles(protectedFiles.addedTests, evidence.commands);
+      const missingTests = missingTestFiles(protectedFiles.addedTests, evidence.commands, headTree);
       pending = missingTests.filter((file) => contract.externalTestDirectories?.some((dir) => file.startsWith(`${dir}/`)));
       const missingLocal = missingTests.filter((file) => !pending.includes(file));
-      if (missingLocal.length) return finish('unverified', 'New test files lack a passing run in the acceptance reports', missingLocal);
+      if (missingLocal.length) return finish('unverified', missingTestDetail(evidence.commands), missingLocal);
       if (pending.length) evidence.pendingExternalTests = pending;
-      setCheck('passed', 'All acceptance commands passed in the clean commit export');
+      setCheck('passed', skips.every(Boolean) ? 'No acceptance commands matched this change' : 'All selected acceptance commands passed in the clean commit export');
     }
 
     recordVerifyTelemetry('succeeded', 0);

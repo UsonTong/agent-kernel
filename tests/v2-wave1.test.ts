@@ -201,10 +201,13 @@ test('policy HTTP API, MCP tools, hot reload, audit event, and riskPaths escalat
   assert.deepEqual(initial.body.targets.preview.protectedPorts, [18327]);
   assert.equal(initial.body.targets.production.allowDeploy, false);
 
-  // Validation rejects out-of-range values with 400
+  // Validation rejects out-of-range values with 400 and admits upper bound 24
   assert.equal((await http(port, '/api/policy', {
-    method: 'PUT', headers: auth, body: { defaultProjectConcurrency: 9 },
+    method: 'PUT', headers: auth, body: { defaultProjectConcurrency: 25 },
   })).status, 400);
+  assert.equal((await http(port, '/api/policy', {
+    method: 'PUT', headers: auth, body: { defaultProjectConcurrency: 24 },
+  })).status, 200);
   assert.equal((await http(port, '/api/policy', {
     method: 'PUT', headers: auth, body: { trustMode: 'unsafe-yolo' },
   })).status, 400);
@@ -226,8 +229,8 @@ test('policy HTTP API, MCP tools, hot reload, audit event, and riskPaths escalat
   assert.equal(existsSync(policyPath), true);
 
   const policyEvents = ledger.queryEvents().filter((e) => e.eventType === 'policy.updated');
-  assert.equal(policyEvents.length, 1);
-  assert.equal((policyEvents[0]!.payload as Record<string, unknown>).reason, 'Enable fast mode with project risk path');
+  assert.equal(policyEvents.length, 2);
+  assert.equal((policyEvents.at(-1)!.payload as Record<string, unknown>).reason, 'Enable fast mode with project risk path');
 
   // Hot reload picks up external file modification without restart
   const onDisk = parsePolicy(JSON.parse(readFileSync(policyPath, 'utf8')));

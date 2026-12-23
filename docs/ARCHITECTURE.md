@@ -23,10 +23,10 @@ flowchart LR
 
 ## 工作流、扇出和并发
 
-- `v0_direct` 用于 `adhoc` Scratch 和低风险改动。代码仍走确定性验收，可免跨模型二审。平衡模式下代码改动超过 3 个文件或 150 行会升到 `v1_standard`。
-- `v1_standard` 走增量验收和轻量跨模型审查。命中 `riskPaths`、项目风险路径或遗留 `protectedPaths` 时升到 `v2_guarded`，执行全量验收与独立跨模型盲审。
-- MCP `fanout_tasks` 原子建批并建立 DAG 依赖。运行中的根任务持有效租约，通过 `POST /api/tasks/:id/spawn-subtasks` 或 MCP `spawn_subtasks` 建最多 8 个同项目子任务，可指定 `joinTask` 等全部子任务成功再执行。根层深度 0，子任务和汇总层深度 1（`maxDepth=1`），各根任务仅可提交一批。
-- 生产业务仓默认 6，`adhoc` 为 8，单厂商默认 10。全局编码和待决积压默认各 32，项目名额覆盖验收与审查。调低项目配额后等待在途任务释放。同一项目内重叠的 `ownedPaths` 互斥，同名 `resourceLock` 跨项目互斥。
+- `v0_direct` 用于 `adhoc` Scratch 和低风险改动。文档、资源和无适用命令的改动可在 Git 与安全检查后直出，源码运行相关轻量检查，可免跨模型二审。平衡模式下代码改动超过 3 个文件或 150 行会升到 `v1_standard`。
+- `v1_standard` 默认按 `whenPaths` 或可识别的子包目录裁剪，保留轻量跨模型审查。根目录依赖及共享路径改动可扩大增量范围。命中风险路径时升到 `v2_guarded`，执行全量验收（含 `guardedOnly` 命令）与独立跨模型盲审。匹配的可信 pnpm 依赖快照可供增量验收复制到隔离导出。配置见 [运维急救卡](RUNBOOK.md)。
+- MCP `fanout_tasks` 单批原子建最多 24 个子任务并建立 DAG 依赖。运行中的根任务持有效租约，通过 `POST /api/tasks/:id/spawn-subtasks` 或 MCP `spawn_subtasks` 建最多 24 个同项目子任务，可指定 `joinTask` 等全部子任务成功再执行。根层深度 0，子任务和汇总层深度 1（`maxDepth=1`），各根任务仅可提交一批。
+- 项目并发、默认并发策略与单厂商默认上限放宽至 24（单厂商硬上限 64）；全局编码与待决积压默认各 48，项目名额覆盖验收与审查。本地重验货按 `KERNEL_VERIFY_MAX_CONCURRENT`（默认 4）限流防多核抖动。调低项目配额后等待在途任务释放。同一项目内重叠的 `ownedPaths` 互斥，同名 `resourceLock` 跨项目互斥。
 - 实时模型设置可选 `xhigh`。Orca 明确拒收该 effort 时，`OrcaAdapter` 降为 `high` 重试一次。
 
 ## 六条硬红线

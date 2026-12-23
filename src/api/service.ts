@@ -181,6 +181,9 @@ export function acceptanceContract(input: unknown): AcceptanceContract {
     if (typeof cwd !== 'string' || (cwd !== '.' && !isRepoPath(cwd))) throw new ApiError(400, 'Invalid acceptance command cwd');
     if (typeof continueAfterFailure !== 'boolean') throw new ApiError(400, 'Invalid continueAfterFailure');
     const whenPaths = command.whenPaths === undefined ? undefined : pathPrefixList(command.whenPaths, 'whenPaths');
+    if (command.guardedOnly !== undefined && typeof command.guardedOnly !== 'boolean') {
+      throw new ApiError(400, 'Invalid guardedOnly setting');
+    }
     let parallelGroup: string | undefined;
     if (command.parallelGroup !== undefined) {
       if (typeof command.parallelGroup !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(command.parallelGroup)) {
@@ -191,6 +194,7 @@ export function acceptanceContract(input: unknown): AcceptanceContract {
     const base = {
       file, args: args as string[], cwd, timeoutMs: integer(timeoutMs, 'timeoutMs', 1, 2_147_483_647), continueAfterFailure,
       ...(whenPaths === undefined ? {} : { whenPaths }),
+      ...(command.guardedOnly === undefined ? {} : { guardedOnly: command.guardedOnly }),
       ...(parallelGroup === undefined ? {} : { parallelGroup }),
     };
     const reporters = args.filter((arg) => arg === vitestReporterArg).length;
@@ -486,7 +490,7 @@ export class KernelApiService {
       : 'wsl-local';
     const { environment, repo } = target({ execution_environment: defaultEnv, ...data });
     const defaultConcurrency = workflow.config.concurrency ?? this.policyStore.get().defaultProjectConcurrency;
-    const maxConcurrency = integer(data.maxConcurrency ?? defaultConcurrency, 'maxConcurrency', 1);
+    const maxConcurrency = integer(data.maxConcurrency ?? defaultConcurrency, 'maxConcurrency', 1, 24);
     const now = Date.now();
     const result = writeTransaction(this.ledger.db, () => {
       if (this.ledger.db.prepare('SELECT 1 FROM projects WHERE id=?').get(id)) throw new ApiError(409, 'Project already exists');
@@ -543,7 +547,7 @@ export class KernelApiService {
 
   setProjectConcurrency(id: string, data: Record<string, unknown>, wake = true) {
     if (typeof data.maxConcurrency !== 'number') throw new ApiError(400, 'Invalid maxConcurrency');
-    const maxConcurrency = integer(data.maxConcurrency, 'maxConcurrency', 1, 8);
+    const maxConcurrency = integer(data.maxConcurrency, 'maxConcurrency', 1, 24);
     const result = writeTransaction(this.ledger.db, () => {
       const previous = this.ledger.db.prepare('SELECT max_concurrency FROM projects WHERE id=?').get(id);
       if (!previous) throw new ApiError(404, 'Project not found');
@@ -868,8 +872,8 @@ export class KernelApiService {
   }
 
   spawnSubtasks(parentId: string, data: Record<string, unknown>) {
-    if (!Array.isArray(data.tasks) || data.tasks.length < 1 || data.tasks.length > 8) {
-      throw new ApiError(400, 'Expected 1..8 subtasks');
+    if (!Array.isArray(data.tasks) || data.tasks.length < 1 || data.tasks.length > 24) {
+      throw new ApiError(400, 'Expected 1..24 subtasks');
     }
     const result = writeTransaction(this.ledger.db, () => {
       const parent = this.ledger.db.prepare(`SELECT project_id AS projectId, spec_json AS spec, status, fanout_depth AS depth, lease_expires_at AS leaseExpiresAt
@@ -917,8 +921,8 @@ export class KernelApiService {
 
   private createFanout(data: Record<string, unknown>, fanoutParentId?: string) {
     const projectId = data.projectId === undefined ? ADHOC_PROJECT_ID : stringField(data, 'projectId', 200);
-    if (!Array.isArray(data.tasks) || data.tasks.length < 1 || data.tasks.length > 50) {
-      throw new ApiError(400, 'Expected non-empty tasks array (1..50)');
+    if (!Array.isArray(data.tasks) || data.tasks.length < 1 || data.tasks.length > 24) {
+      throw new ApiError(400, 'Expected non-empty tasks array (1..24)');
     }
     const batchId = data.batchId === undefined ? `batch-${randomUUID()}` : stringField(data, 'batchId', 200);
     const now = Date.now();

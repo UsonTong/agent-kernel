@@ -5,10 +5,13 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
   statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { decideRework, isDocsOnlyDiff, verifyCommit, type VerificationCheckId, type VerifyCommitRequest } from '../src/index.js';
-import { VerificationGit } from '../src/verify/git.js';
+import { GitCommandError, VerificationGit } from '../src/verify/git.js';
 import { acceptanceContract } from '../src/api/service.js';
-import { checkProjectBaseline } from '../src/verify/runner.js';
+import { checkProjectBaseline, missingTestFiles, runCleanCommands } from '../src/verify/runner.js';
+import { dependencyInputsUnchanged, seedDependencySnapshot } from '../src/verify/dependency-snapshot.js';
+import { prepareVitestReporter, readVitestBaseline } from '../src/verify/vitest-baseline.js';
 import { shrinkProjectBaseline } from '../src/verify/project-contract.js';
 import { Ledger } from '../src/ledger/ledger.js';
 
@@ -75,6 +78,158 @@ function gitFixture(t: TestContext) {
 
   return { baseCommit, repo, scratch, request, git, commit, changedFile };
 }
+
+test('batched Git blobs retry a Windows process failure and retain path and stderr on exhaustion', async (t) => {
+  const fixture = gitFixture(t);
+  class UnstableGit extends VerificationGit {
+    attempts = 0;
+    constructor(private readonly failures: number) { super(fixture.repo, fixture.scratch); }
+    override run(args: readonly string[], input?: string) {
+      if (args[0] === 'cat-file' && ++this.attempts <= this.failures) {
+        return Promise.reject(new GitCommandError('cat-file', 1073807364, 'object reader interrupted'));
+      }
+      return super.run(args, input);
+    }
+  }
+  const transient = new UnstableGit(1);
+  const entries = await transient.tree(fixture.baseCommit);
+  const blobs = [];
+  for await (const [, content] of transient.blobs([entries.get('src/greet.cjs')!, entries.get('tests/greet.test.cjs')!])) {
+    blobs.push(content.toString());
+  }
+  assert.deepEqual(blobs, [baselineSource, baselineTest]);
+  assert.equal(transient.attempts, 2);
+  const permanent = new UnstableGit(3);
+  await assert.rejects(permanent.blob(entries.get('tests/greet.test.cjs')!), /tests\/greet\.test\.cjs.*exitCode=1073807364.*stderr=object reader interrupted/);
+  assert.equal(permanent.attempts, 3);
+});
+
+test('reference Kotlin files do not require a JUnit run', async (t) => {
+  const fixture = gitFixture(t);
+  const head = fixture.commit({ 'docs/acceptance/night-simulation/NightSimulationTest.kt': 'class NightSimulationTest\n' });
+  const result = await verifyCommit(fixture.request(head, {
+    workflowMode: 'v0_direct',
+    executeClean: async () => assert.fail('the documentation export needs no commands'),
+  }));
+  assert.equal(result.verdict, 'verified', JSON.stringify(result.evidence));
+  assert.equal(result.evidence.fastPath, 'docs_only');
+});
+
+test('new API TypeScript tests match Windows and subpackage-relative reports and execute through node --test', async (t) => {
+  const fixture = gitFixture(t);
+  const path = 'apps/api/test/buyer-order-redline-boundaries.test.ts';
+  const base = fixture.commit({ 'apps/api/index.ts': 'export const value = 1;\n' });
+  const head = fixture.commit({
+    'apps/api/index.ts': 'export const value = 2;\n',
+    [path]: "import { test } from 'node:test'; test('new boundaries', () => {});\n",
+  });
+  const command = { file: process.execPath, args: ['--test', 'test/buyer-order-redline-boundaries.test.ts'], cwd: 'apps/api' };
+  const request = fixture.request(head, { baseCommit: base, workflowMode: 'v1_standard', contract: { commands: [command] } });
+  for (const reported of [path.replaceAll('/', '\\'), '.\\test\\buyer-order-redline-boundaries.test.ts']) {
+    const evidence = { ...command, exitCode: 0, timedOut: false, stderrTail: '', stdoutTail: '', passedTestFiles: [reported] };
+    const result = await verifyCommit({ ...request, executeClean: async () => [evidence] });
+    assert.deepEqual(missingTestFiles([path], [evidence]), []);
+    assert.equal(result.verdict, 'verified', JSON.stringify(result.evidence));
+  }
+  const result = await verifyCommit(request);
+  assert.equal(result.verdict, 'verified', JSON.stringify(result.evidence));
+  assert.deepEqual(result.evidence.commands[0]?.passedTestFiles, [path]);
+
+  const { reporter, report } = await prepareVitestReporter(fixture.scratch, fixture.repo, 0);
+  const { default: Reporter } = await import(pathToFileURL(reporter).href);
+  await new Reporter().onTestRunEnd([{
+    type: 'module', moduleId: join(fixture.repo, path).replaceAll('/', '\\'),
+    errors: () => [],
+    children: [{ type: 'test', name: 'new boundaries', result: () => ({ state: 'passed' }), options: { mode: 'run' } }],
+  }], [], 'passed');
+  assert.deepEqual((await readVitestBaseline(report, 0, [], new Set([path]))).passedFiles, [path]);
+});
+
+test('incremental acceptance scopes unrelated installs and direct heavy checks before dispatch', async (t) => {
+  const fixture = gitFixture(t);
+  const head = fixture.commit({ 'apps/api/index.ts': 'export const n = 2;\n' });
+  const commands = [
+    { file: 'node', args: ['npm-cli.js', '--prefix', 'apps/director-desk', 'ci', '--ignore-scripts'] },
+    { file: 'pnpm', args: ['test'], cwd: 'apps/director-desk' },
+    { file: 'pnpm', args: ['test:e2e'] },
+    { file: 'pnpm', args: ['typecheck'], cwd: 'apps/api' },
+    { file: 'pnpm', args: ['custom-all'], guardedOnly: true },
+  ];
+  for (const [workflowMode, expected] of [
+    ['v0_direct', [commands[3]]], ['v1_standard', [commands[3]]], ['v2_guarded', commands],
+  ] as const) {
+    const result = await verifyCommit(fixture.request(head, {
+      workflowMode, contract: { commands },
+      executeClean: async (_, active) => {
+        assert.deepEqual(active, expected);
+        return active.map(command => ({ ...command, args: [...command.args!], cwd: command.cwd ?? '.',
+          exitCode: 0, timedOut: false, stdoutTail: '', stderrTail: '' }));
+      },
+    }));
+    assert.equal(result.verdict, 'verified', JSON.stringify(result.evidence));
+  }
+  const scope = { changedPaths: ['apps/api/index.ts'], direct: true };
+  const commandsRun: Parameters<typeof runCleanCommands>[5] = [];
+  await runCleanCommands(new VerificationGit(fixture.repo, fixture.scratch), new Map(), commands.slice(0, 2),
+    fixture.scratch, fixture.scratch, commandsRun, new Set(), scope);
+  assert.equal(existsSync(join(fixture.scratch, 'tree')), false);
+  assert.equal(commandsRun.filter(command => command.skipped).length, 2);
+});
+
+test('frozen dependency snapshot is copied privately and dependency input changes disable reuse', async (t) => {
+  const fixture = gitFixture(t);
+  const baseline = fixture.commit({ 'package.json': '{}\n', 'pnpm-lock.yaml': 'lockfileVersion: 9.0\n' });
+  const cache = join(fixture.scratch, 'snapshot-cache');
+  const dependencies = join(cache, `${process.platform}-${process.arch}-${process.versions.node}`, baseline, 'node_modules');
+  mkdirSync(dependencies, { recursive: true });
+  writeFileSync(join(dependencies, 'marker'), 'trusted dependency');
+  const previous = process.env.KERNEL_VERIFY_PNPM_SNAPSHOT;
+  process.env.KERNEL_VERIFY_PNPM_SNAPSHOT = cache;
+  t.after(() => {
+    if (previous === undefined) delete process.env.KERNEL_VERIFY_PNPM_SNAPSHOT;
+    else process.env.KERNEL_VERIFY_PNPM_SNAPSHOT = previous;
+  });
+  const git = new VerificationGit(fixture.repo, fixture.scratch);
+  const entries = await git.tree(baseline);
+  const tree = join(fixture.scratch, 'export');
+  mkdirSync(tree);
+  assert.equal(dependencyInputsUnchanged(['apps/api/test/order.test.ts']), true);
+  assert.equal(dependencyInputsUnchanged(['apps/api/package.json']), false);
+  assert.equal(dependencyInputsUnchanged(['pnpm-lock.yaml']), false);
+  assert.equal(await seedDependencySnapshot(tree, fixture.scratch, entries, baseline), true);
+  writeFileSync(join(tree, 'node_modules', 'marker'), 'modified in export');
+  assert.equal(readFileSync(join(dependencies, 'marker'), 'utf8'), 'trusted dependency');
+});
+
+test('KERNEL_VERIFY_MAX_CONCURRENT limits simultaneous heavy clean verifications', async (t) => {
+  const fixture = gitFixture(t);
+  const head = fixture.commit({ 'src/greet.cjs': baselineSource + '\n// pool check\n' });
+  const prev = process.env.KERNEL_VERIFY_MAX_CONCURRENT;
+  process.env.KERNEL_VERIFY_MAX_CONCURRENT = '1';
+  t.after(() => {
+    if (prev === undefined) delete process.env.KERNEL_VERIFY_MAX_CONCURRENT;
+    else process.env.KERNEL_VERIFY_MAX_CONCURRENT = prev;
+  });
+  const lockFile = join(fixture.scratch, 'active.lock');
+  const script = `const fs = require('node:fs'); const lock = ${JSON.stringify(lockFile)}; `
+    + `fs.writeFileSync(lock, String(process.pid), { flag: 'wx' }); `
+    + `setTimeout(() => { fs.unlinkSync(lock); }, 180);`;
+  const command = { file: process.execPath, args: ['-e', script] };
+  const git = new VerificationGit(fixture.repo, fixture.scratch);
+  const entries = await git.tree(head);
+  const dirA = join(fixture.scratch, 'run-a');
+  const dirB = join(fixture.scratch, 'run-b');
+  mkdirSync(dirA);
+  mkdirSync(dirB);
+  const resultsA: Parameters<typeof runCleanCommands>[5] = [];
+  const resultsB: Parameters<typeof runCleanCommands>[5] = [];
+  await Promise.all([
+    runCleanCommands(git, entries, [command], dirA, fixture.scratch, resultsA),
+    runCleanCommands(git, entries, [command], dirB, fixture.scratch, resultsB),
+  ]);
+  assert.equal(resultsA[0]?.exitCode, 0, JSON.stringify(resultsA));
+  assert.equal(resultsB[0]?.exitCode, 0, JSON.stringify(resultsB));
+});
 
 async function exportLinkFixture(t: TestContext, target: string, escape = false) {
   const { repo, scratch, git, changedFile } = gitFixture(t);

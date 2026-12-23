@@ -23,6 +23,8 @@ export interface VerificationCommand {
   continueAfterFailure?: boolean;
   /** Optional repository-relative path prefixes; when set, runs only if diff or new tests touch a matching path (unless forced full). */
   whenPaths?: readonly string[];
+  /** Full-suite command reserved for v2_guarded and baseline verification. */
+  guardedOnly?: boolean;
   /** Adjacent commands sharing the same parallelGroup run with bounded concurrency while preserving contract order. */
   parallelGroup?: string;
 }
@@ -182,7 +184,8 @@ export interface VerifyCommitRequest {
   attempt?: number;
   onTelemetryError?: (error: unknown) => void;
   reviewer?: CrossModelReviewer;
-  executeClean?: (head: string, commands: readonly VerificationCommand[], addedTests: readonly string[]) => Promise<CommandEvidence[]>;
+  executeClean?: (head: string, commands: readonly VerificationCommand[], addedTests: readonly string[],
+    dependencySnapshotBase?: string) => Promise<CommandEvidence[]>;
   tempRoot?: string;
 }
 

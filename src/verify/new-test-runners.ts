@@ -47,8 +47,8 @@ export function creditNewTestRunners(commands: readonly GeneratedCommand[], evid
   commands.forEach((command, index) => {
     const result = evidence[index];
     if (!result || result.skipped || result.testRun || !passedCommand(result)) return;
-    // A missing Node reporter must not turn a zero exit into proof of execution.
-    if (command.args?.includes('--test')) return;
+    // Supported JS runners must provide a per-file report.
+    if (/\b(?:vitest|jest)\b|--test\b|\b(?:pnpm|npm|yarn)\b[^\n;]*\btest\b/.test([command.file, ...(command.args ?? [])].join(' '))) return;
     result.passedTestFiles = [...new Set([...(result.passedTestFiles ?? []), ...command.creditFiles])].sort();
   });
 }

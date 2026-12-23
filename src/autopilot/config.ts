@@ -66,7 +66,7 @@ export function readAutopilotConfig(env: NodeJS.ProcessEnv): AutopilotConfig {
         ...(typeof route.model === 'string' ? { model: route.model } : {}), ...(typeof route.effort === 'string' ? { effort: route.effort } : {}) } };
     }
   }
-  const maxPerProvider = milliseconds(env, 'KERNEL_AUTOPILOT_MAX_PER_PROVIDER', 10, 1, 64);
+  const maxPerProvider = milliseconds(env, 'KERNEL_AUTOPILOT_MAX_PER_PROVIDER', 24, 1, 64);
   return {
     projectIds,
     intervalMs: milliseconds(env, 'KERNEL_AUTOPILOT_INTERVAL_MS', 20_000, 1000, 3_600_000),
@@ -79,8 +79,8 @@ export function readAutopilotConfig(env: NodeJS.ProcessEnv): AutopilotConfig {
     allowSameProviderReviewFallback: booleanFlag(env, 'KERNEL_AUTOPILOT_ALLOW_SAME_PROVIDER_REVIEW_FALLBACK'),
     fallbackProviders: csv(env.KERNEL_AUTOPILOT_FALLBACK_PROVIDERS ?? 'codex,claude,antigravity'),
     defaultRoutes, maxPerProvider,
-    maxGlobalCoding: milliseconds(env, 'KERNEL_AUTOPILOT_MAX_GLOBAL_CODING', 32, 1, 128),
-    maxPendingReview: milliseconds(env, 'KERNEL_AUTOPILOT_MAX_PENDING_REVIEW', 32, 1, 128),
+    maxGlobalCoding: milliseconds(env, 'KERNEL_AUTOPILOT_MAX_GLOBAL_CODING', 48, 1, 128),
+    maxPendingReview: milliseconds(env, 'KERNEL_AUTOPILOT_MAX_PENDING_REVIEW', 48, 1, 128),
     mailboxWorktree: env.KERNEL_ORCA_MAILBOX_WORKTREE?.trim() || undefined,
   };
 }

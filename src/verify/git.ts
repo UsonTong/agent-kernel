@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { lstat, mkdir, realpath, symlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const decoder = new TextDecoder('utf-8', { fatal: true });
 
@@ -36,9 +37,9 @@ export function isPinnedDependencyLink(path: string, target: unknown): boolean {
   return !!match && path.split('/').length - 1 > match[1]!.length / 3;
 }
 
-class GitCommandError extends Error {
-  constructor(command: string, readonly exitCode: number | undefined, cause: unknown) {
-    super(`Git ${command} failed${exitCode === undefined ? '' : ` with exit ${exitCode}`}`, { cause });
+export class GitCommandError extends Error {
+  constructor(command: string, readonly exitCode: number | string | undefined, stderr: string, cause?: unknown) {
+    super(`Git ${command} failed (exitCode=${exitCode ?? 'none'}, stderr=${stderr.trim().slice(-500) || '(empty)'})`, { cause });
     this.name = 'GitCommandError';
   }
 }
@@ -114,9 +115,58 @@ export class VerificationGit {
     return output.split('\0').map((path) => path.replace(/^\n+/, '')).filter(Boolean);
   }
 
-  blob(entry: TreeEntry): Promise<Buffer> {
-    if (entry.type !== 'blob') throw new Error(`Git submodule ${entry.path} requires an explicitly materialized checkout`);
-    return this.run(['cat-file', 'blob', entry.id]);
+  async blob(entry: TreeEntry): Promise<Buffer> {
+    return (await this.readBlobBatch([entry]))[0]!;
+  }
+
+  async *blobs(entries: readonly TreeEntry[]): AsyncGenerator<[TreeEntry, Buffer]> {
+    for (let offset = 0; offset < entries.length; offset += 64) {
+      const batch = entries.slice(offset, offset + 64);
+      const buffers = await this.readBlobBatch(batch);
+      for (const [index, entry] of batch.entries()) yield [entry, buffers[index]!];
+    }
+  }
+
+  private async readBlobBatch(entries: readonly TreeEntry[]): Promise<Buffer[]> {
+    for (const entry of entries) {
+      if (entry.type !== 'blob' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(entry.id)) {
+        throw new Error(`Invalid Git blob for ${entry.path}`);
+      }
+    }
+    const input = entries.map(({ id }) => id + '\n').join('');
+    let output: Buffer;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        output = await this.run(['cat-file', '--batch'], input);
+        break;
+      } catch (error) {
+        if (error instanceof GitCommandError && error.exitCode === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' && entries.length > 1) {
+          const midpoint = Math.floor(entries.length / 2);
+          return [...await this.readBlobBatch(entries.slice(0, midpoint)), ...await this.readBlobBatch(entries.slice(midpoint))];
+        }
+        if (attempt === 2) {
+          const label = entries.length === 1 ? entries[0]!.path
+            : `${entries[0]!.path} through ${entries.at(-1)!.path} (${entries.length} paths)`;
+          throw new Error(`Git blob batch for ${label}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+        }
+        await delay(attempt === 0 ? 300 : 750);
+      }
+    }
+    let offset = 0;
+    const buffers = entries.map((entry) => {
+      const newline = output.indexOf(10, offset);
+      const header = newline < 0 ? '' : output.toString('ascii', offset, newline);
+      const [id, type, size, extra] = header.split(' ');
+      const length = Number(size);
+      const end = newline + 1 + length;
+      if (id !== entry.id || type !== 'blob' || !size || !/^\d+$/.test(size)
+        || extra !== undefined || output[end] !== 10) throw new Error(`Invalid Git cat-file response for ${entry.path} (${entry.id})`);
+      const content = output.subarray(newline + 1, end);
+      offset = end + 1;
+      return content;
+    });
+    if (offset !== output.length) throw new Error('Unexpected trailing Git cat-file batch output');
+    return buffers;
   }
 
   async diff(base: string, head: string): Promise<string> {
@@ -127,6 +177,7 @@ export class VerificationGit {
     this.assertGitlinks(entries);
     await this.assertDependencyLinks(entries);
     const links: TreeEntry[] = [];
+    const files: TreeEntry[] = [];
     for (const entry of entries.values()) {
       if (entry.mode === '120000') {
         links.push(entry);
@@ -137,17 +188,21 @@ export class VerificationGit {
         await mkdir(absolute, { recursive: true });
         continue;
       }
+      files.push(entry);
+    }
+    for await (const [entry, content] of this.blobs(files)) {
+      const absolute = join(directory, entry.path);
       await mkdir(dirname(absolute), { recursive: true });
-      await writeFile(absolute, await this.blob(entry), { flag: 'wx', mode: entry.mode === '100755' ? 0o755 : 0o644 });
+      await writeFile(absolute, content, { flag: 'wx', mode: entry.mode === '100755' ? 0o755 : 0o644 });
     }
     if (!links.length) return;
     const root = await realpath(directory);
     const pending = [];
     const dependencies = new Set<string>();
     const missingParents = new Set<string>();
-    for (const entry of links) {
+    for await (const [entry, content] of this.blobs(links)) {
       const absolute = join(directory, entry.path);
-      const target = decoder.decode(await this.blob(entry));
+      const target = decoder.decode(content);
       if (!target || target.includes('\0') || target.includes('\\') || target.includes(':') || isAbsolute(target)
         || !isInside(directory, resolve(dirname(absolute), target))) {
         throw new Error(`Commit symlink ${entry.path} points outside the clean checkout`);
@@ -201,16 +256,18 @@ export class VerificationGit {
     }
   }
 
-  private run(args: readonly string[]): Promise<Buffer> {
+  protected run(args: readonly string[], input?: string): Promise<Buffer> {
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^git_/i.test(key)));
     env.GIT_NO_REPLACE_OBJECTS = '1';
     return new Promise((resolve, reject) => {
-      execFile('git', ['-c', `core.hooksPath=${this.hooksDir}`, '-c', 'core.fsmonitor=false', '-C', this.repoPath, ...args], {
+      const child = execFile('git', ['-c', `core.hooksPath=${this.hooksDir}`, '-c', 'core.fsmonitor=false', '-C', this.repoPath, ...args], {
         env, timeout: 30_000, maxBuffer: 64 * 1024 * 1024, encoding: 'buffer', windowsHide: true,
-      }, (error, stdout) => {
-        if (error) reject(new GitCommandError(args[0] ?? 'command', typeof error.code === 'number' ? error.code : undefined, error));
+      }, (error, stdout, stderr) => {
+        if (error) reject(new GitCommandError(args[0] ?? 'command', error.code ?? error.signal ?? undefined, stderr.toString('utf8'), error));
         else resolve(stdout);
       });
+      child.stdin?.on('error', () => { /* execFile reports the process failure. */ });
+      child.stdin?.end(input);
     });
   }
 }

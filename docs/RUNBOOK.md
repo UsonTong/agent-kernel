@@ -56,3 +56,11 @@ npm.cmd run baseline -- --db "$restored" --limit 20 --json
 - 检查新增规则是否关联真实事故和 ADR，记录受影响路径、实际触发与误伤。核对 Prose 是否先记录了适用边界、验收及回滚，再进入 Code。
 - 检查已满 14 天的试用规则。按收益和误伤提出保留、缩小或回滚建议。
 - 检查重复门禁、空转步骤、过期兼容配置和高耗低收益环节，列出证据与候选改动。审计仅产出报告，处置走独立变更。
+
+## 增量验货契约上线
+
+先用 `node scripts/optimize-v1-contracts.mjs --dry-run`（或指定 `--db <只读账本路径>`）只读检查契约裁剪与 24 路并发升级方案（所有活跃业务仓及 `adhoc` 调至 24，`proj-e2e-sandbox` 保持 2）。AIGC 的根 build 会经 Web prebuild 构建 Director Desk，因此把它和独立的 Director Desk 安装绑定到同一范围。Web 改动仍跑 Web Vitest，根或共享改动和守卫档仍覆盖完整 build。艾豆现有 API 契约只跑 typecheck/build，补丁为 `apps/api/test/*.test.ts` 配置按新增文件执行的 Vitest runner。
+
+审批后从最新只读账本用 `--output <已存在的私有目录>` 生成契约请求体与 `concurrency-updates.json`，核对差异。为含已知失败基线的 AIGC 请求补齐 `approval.by` 和 `approval.reason`，再使用现有受认证的 `PUT /api/projects/<id>/contract` 与 `POST /api/projects/<id>/concurrency` 提交变更。应用前保留旧契约与旧并发值用于回退。
+
+本地重验货默认通过 `KERNEL_VERIFY_MAX_CONCURRENT=4`（1..16）限制同时运行的重型干净导出验货数，配合单次验货内 `KERNEL_VERIFY_PARALLEL_MAX=2` 保护 16 核机器在 24 路并发编码时不发生测试进程抖动。可选设置 `KERNEL_VERIFY_PNPM_SNAPSHOT` 为由运维发布的只读目录。子目录按 `<platform>-<arch>-<Node版本>/<基线commit>` 命名，包含在同一平台对该基线执行冻结无脚本安装生成的根和各子包 `node_modules`，保留相对链接与工作区布局。仅发布完整、可迁移、不会嵌入基线工作区源码的安装快照。内核复制或写时复制到验货导出，依赖输入变化、快照缺失或无效时照常安装。
