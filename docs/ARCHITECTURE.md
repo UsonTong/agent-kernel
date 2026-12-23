@@ -26,7 +26,8 @@ flowchart LR
 - `v0_direct` 用于 `adhoc` Scratch 和低风险改动。文档、资源和无适用命令的改动可在 Git 与安全检查后直出，源码运行相关轻量检查，可免跨模型二审。平衡模式下代码改动超过 3 个文件或 150 行会升到 `v1_standard`。
 - `v1_standard` 默认按 `whenPaths` 或可识别的子包目录裁剪，保留轻量跨模型审查。根目录依赖及共享路径改动可扩大增量范围。命中风险路径时升到 `v2_guarded`，执行全量验收（含 `guardedOnly` 命令）与独立跨模型盲审。匹配的可信 pnpm 依赖快照可供增量验收复制到隔离导出。配置见 [运维急救卡](RUNBOOK.md)。
 - MCP `fanout_tasks` 单批原子建最多 24 个子任务并建立 DAG 依赖。运行中的根任务持有效租约，通过 `POST /api/tasks/:id/spawn-subtasks` 或 MCP `spawn_subtasks` 建最多 24 个同项目子任务，可指定 `joinTask` 等全部子任务成功再执行。根层深度 0，子任务和汇总层深度 1（`maxDepth=1`），各根任务仅可提交一批。
-- 项目并发、默认并发策略与单厂商默认上限放宽至 24（单厂商硬上限 64）；全局编码与待决积压默认各 48，项目名额覆盖验收与审查。本地重验货按 `KERNEL_VERIFY_MAX_CONCURRENT`（默认 4）限流防多核抖动。调低项目配额后等待在途任务释放。同一项目内重叠的 `ownedPaths` 互斥，同名 `resourceLock` 跨项目互斥。
+- 只读 `Planner` 支持 GSD 波次与 Phase 0 契约拆解：≤3 耦合文件的小活单任务直出；≥3 独立对象或跨模块大活按 Wave 0（可选共享契约前置）→ Wave 1（最多 24 路零重叠 `ownedPaths` 并行并标明 `workflowMode`）→ Wave 2（`joinTask` 合龙）自动拆单，确定性校验路径重叠/无环依赖/24 路上限后单事务落盘为 SQLite DAG 与 `fanout_parent_id` 扇出树。
+- 项目并发、默认并发策略与单厂商默认上限放宽至 24（单厂商硬上限 64）；全局编码与待决积压默认各 48，项目名额覆盖验收与审查。本地重验货按 `KERNEL_VERIFY_MAX_CONCURRENT`（默认 4）限流防多核抖动。调低项目配额后等待在途任务释放。同一项目内重叠的 `ownedPaths` 互斥，同名 `resourceLock`/`resourceLocks` 跨项目互斥。
 - 实时模型设置可选 `xhigh`。Orca 明确拒收该 effort 时，`OrcaAdapter` 降为 `high` 重试一次。
 
 ## 六条硬红线

@@ -3,9 +3,11 @@ import type { JsonValue } from '../ledger/events.js';
 import type { Ledger } from '../ledger/ledger.js';
 import { writeTransaction } from '../ledger/transaction.js';
 import { TaskStateMachine } from '../state/state-machine.js';
-import type { parsePlan } from './protocol.js';
+import { addTaskEdges, type ProposedEdge } from '../v2/dag.js';
+import { workflowModeToVerifyProfile } from '../v2/workflow-modes.js';
+import { isWaveStructuredPlan, type ParsedPlan, type PlannedTask, type PlanWave } from './protocol.js';
 
-export const statuses = ['queued','planning','needs_clarification','planned','answered','failed','cancelled'];
+export const statuses = ['queued', 'planning', 'needs_clarification', 'planned', 'answered', 'failed', 'cancelled'];
 export const requestFields = `id,project_id AS projectId,prompt,mode,status,round,max_rounds AS maxRounds,
   active_dispatch_id AS activeDispatchId,active_environment AS activeEnvironment,provider,model,
   decision_card_id AS decisionCardId,enqueued_task_ids_json AS enqueuedTaskIds,summary,error,
@@ -49,14 +51,204 @@ export function fenced<T>(ledger: Ledger, request: RequestLease, now: number, op
   });
 }
 
-export function settleRequest(ledger: Ledger, request: RequestLease, now: number, result: ReturnType<typeof parsePlan>) {
+function serializePlannedTaskSpec(task: PlannedTask): string {
+  const spec: Record<string, unknown> = {
+    kind: task.kind,
+    goal: task.goal,
+    acceptance: task.acceptance,
+    constraints: task.constraints,
+  };
+  if (task.ownedPaths !== undefined) spec.ownedPaths = task.ownedPaths;
+  if (task.workflowMode !== undefined) {
+    spec.workflowMode = task.workflowMode;
+    spec.verifyProfile = workflowModeToVerifyProfile(task.workflowMode);
+  }
+  if (task.resourceLocks !== undefined) spec.resourceLocks = task.resourceLocks;
+  if (task.wave !== undefined) spec.wave = task.wave;
+  if (task.id !== undefined) spec.planTaskId = task.id;
+  return JSON.stringify(spec);
+}
+
+interface PlannedNode {
+  taskId: string;
+  wave: PlanWave;
+  task: PlannedTask;
+  isJoinTask: boolean;
+}
+
+export interface SettledPlanMeta {
+  taskIds: string[];
+  wavePlan: boolean;
+  fanoutParentId: string | null;
+  joinTaskId: string | null;
+  edgeCount: number;
+}
+
+function enqueuePlannedTasks(
+  ledger: Ledger,
+  requestId: string,
+  projectId: string,
+  now: number,
+  result: Extract<ParsedPlan, { action: 'enqueue' }>,
+): SettledPlanMeta {
+  const state = new TaskStateMachine(ledger);
+  const wavePlan = isWaveStructuredPlan(result);
+
+  // Single task with no joinTask: direct standalone enqueue, zero join overhead.
+  if (result.tasks.length === 1 && !result.joinTask) {
+    const [single] = result.tasks;
+    const taskId = randomUUID();
+    state.enqueue({
+      id: taskId,
+      projectId,
+      title: single!.title,
+      spec: serializePlannedTaskSpec(single!),
+      priority: 0,
+      maxRework: 2,
+    }, now);
+    return { taskIds: [taskId], wavePlan: false, fanoutParentId: null, joinTaskId: null, edgeCount: 0 };
+  }
+
+  // Legacy flat multi-task plan (no wave/join/dependsOn/ownedPaths/workflowMode/resourceLocks).
+  if (!wavePlan) {
+    const taskIds: string[] = [];
+    for (const task of result.tasks) {
+      const taskId = randomUUID();
+      state.enqueue({
+        id: taskId,
+        projectId,
+        title: task.title,
+        spec: serializePlannedTaskSpec(task),
+        priority: 0,
+        maxRework: 2,
+      }, now);
+      taskIds.push(taskId);
+    }
+    return { taskIds, wavePlan: false, fanoutParentId: null, joinTaskId: null, edgeCount: 0 };
+  }
+
+  // Wave / fanout structured plan: atomically persist tasks, lineage (fanout_parent_id/fanout_depth) and DAG edges.
+  const nodes: PlannedNode[] = result.tasks.map(task => ({
+    taskId: randomUUID(),
+    wave: task.wave ?? 1,
+    task,
+    isJoinTask: false,
+  }));
+  if (result.joinTask) {
+    nodes.push({
+      taskId: randomUUID(),
+      wave: 2,
+      task: result.joinTask,
+      isJoinTask: true,
+    });
+  }
+
+  const wave0 = nodes.filter(node => node.wave === 0);
+  const wave1 = nodes.filter(node => node.wave === 1);
+  const wave2 = nodes.filter(node => node.wave === 2);
+  const orderedNodes = [...wave0, ...wave1, ...wave2];
+
+  // Choose the depth-0 root anchor for fanout_parent_id (satisfying FK tasks(id) and depth CHECK 0/1):
+  // - Wave 0 present (1 task): Wave 0 is the depth-0 root; Wave 1 & Wave 2 are depth-1 children.
+  // - No Wave 0, single Wave 2 joinTask: joinTask is the depth-0 root; Wave 1 parallel subtasks are depth-1 children.
+  let anchor: PlannedNode | undefined;
+  if (wave0.length === 1 && (wave1.length > 0 || wave2.length > 0)) {
+    anchor = wave0[0];
+  } else if (wave2.length === 1 && (wave1.length > 0 || wave0.length > 1)) {
+    anchor = wave2[0];
+  }
+
+  // Insert anchor first so fanout_parent_id foreign key always resolves inside the transaction.
+  const insertOrder = anchor
+    ? [anchor, ...orderedNodes.filter(node => node !== anchor)]
+    : orderedNodes;
+
+  for (const node of insertOrder) {
+    const fanoutParentId = anchor && node !== anchor ? anchor.taskId : undefined;
+    state.enqueue({
+      id: node.taskId,
+      projectId,
+      title: node.task.title,
+      spec: serializePlannedTaskSpec(node.task),
+      priority: 0,
+      maxRework: 2,
+      ...(fanoutParentId ? { fanoutParentId } : {}),
+    }, now);
+  }
+
+  const planIdToTaskId = new Map<string, string>();
+  for (const node of orderedNodes) {
+    if (node.task.id) planIdToTaskId.set(node.task.id, node.taskId);
+  }
+
+  const seenEdges = new Set<string>();
+  const proposedEdges: ProposedEdge[] = [];
+  const pushEdge = (fromTaskId: string, toTaskId: string) => {
+    const key = `${fromTaskId}->${toTaskId}`;
+    if (seenEdges.has(key)) return;
+    seenEdges.add(key);
+    proposedEdges.push({ fromTaskId, toTaskId, kind: 'depends_on', joinPolicy: 'all' });
+  };
+
+  // Explicit dependsOn edges declared in the plan.
+  for (const node of orderedNodes) {
+    for (const depId of node.task.dependsOn ?? []) {
+      const fromTaskId = planIdToTaskId.get(depId);
+      if (!fromTaskId) throw new Error(`Invalid Planner dependsOn: unknown task id "${depId}"`);
+      pushEdge(fromTaskId, node.taskId);
+    }
+  }
+
+  // Implicit wave barrier: Wave 0 -> Wave 1.
+  for (const w0 of wave0) {
+    for (const w1 of wave1) pushEdge(w0.taskId, w1.taskId);
+  }
+
+  // Implicit wave barrier: Wave 1 (or Wave 0 if no Wave 1) -> Wave 2 join node(s).
+  const upstreamForJoin = wave1.length > 0 ? wave1 : wave0;
+  for (const w2 of wave2) {
+    for (const up of upstreamForJoin) pushEdge(up.taskId, w2.taskId);
+  }
+
+  const edges = addTaskEdges(ledger.db, proposedEdges, now);
+  const taskIds = orderedNodes.map(node => node.taskId);
+  const joinTaskId = wave2[0]?.taskId ?? null;
+  const fanoutParentId = anchor?.taskId ?? null;
+
+  if (anchor || edges.length > 0) {
+    ledger.appendEvent({
+      ts: now,
+      entityType: 'workflow',
+      entityId: `plan-${requestId}`,
+      eventType: 'workflow.fanout_created',
+      payload: {
+        batchId: `plan-${requestId}`,
+        requestId,
+        projectId,
+        taskIds,
+        joinTaskId,
+        edgeCount: edges.length,
+        waves: {
+          wave0: wave0.map(node => node.taskId),
+          wave1: wave1.map(node => node.taskId),
+          wave2: wave2.map(node => node.taskId),
+        },
+        ...(fanoutParentId ? { fanoutParentId, fanoutDepth: 1 } : {}),
+      },
+    });
+  }
+
+  return { taskIds, wavePlan: true, fanoutParentId, joinTaskId, edgeCount: edges.length };
+}
+
+export function settleRequest(ledger: Ledger, request: RequestLease, now: number, result: ParsedPlan): SettledPlanMeta | undefined {
   const { id, projectId, round } = request;
-  fenced(ledger, request, now, () => {
+  return fenced(ledger, request, now, () => {
     if (result.action === 'clarify' && round >= request.maxRounds) throw new Error('Clarification round limit reached');
     if (request.mode === 'grill' && round === 1 && result.action !== 'clarify') throw new Error('Missing grill clarification');
     const { db } = ledger;
     const status = result.action === 'enqueue' ? 'planned' : result.action === 'answer' ? 'answered' : 'needs_clarification';
-    const taskIds: string[] = [];
+    let settledMeta: SettledPlanMeta = { taskIds: [], wavePlan: false, fanoutParentId: null, joinTaskId: null, edgeCount: 0 };
     let cardId = null;
     if (result.action === 'clarify') {
       cardId = randomUUID();
@@ -67,17 +259,23 @@ export function settleRequest(ledger: Ledger, request: RequestLease, now: number
         payload: { kind: 'plan_clarification', requestId: id, projectId, round } });
       requestEvent(ledger, id, now, 'request.clarification_requested', { decisionCardId: cardId, round, ...result });
     } else if (result.action === 'enqueue') {
-      const state = new TaskStateMachine(ledger);
-      for (const { title, ...spec } of result.tasks) {
-        const taskId = randomUUID();
-        state.enqueue({ id: taskId, projectId, title, spec: JSON.stringify(spec), priority: 0, maxRework: 2 }, now);
-        taskIds.push(taskId);
-      }
-      requestEvent(ledger, id, now, 'request.planned', { round, summary: result.summary, stateNote: result.stateNote, enqueuedTaskIds: taskIds },
-        id + ' · ' + result.stateNote + ' · 已入队 ' + taskIds.join(', '));
+      settledMeta = enqueuePlannedTasks(ledger, id, projectId, now, result);
+      requestEvent(ledger, id, now, 'request.planned', {
+        round,
+        summary: result.summary,
+        stateNote: result.stateNote,
+        enqueuedTaskIds: settledMeta.taskIds,
+        ...(settledMeta.wavePlan ? {
+          wavePlan: true,
+          fanoutParentId: settledMeta.fanoutParentId,
+          joinTaskId: settledMeta.joinTaskId,
+          edgeCount: settledMeta.edgeCount,
+        } : {}),
+      }, id + ' · ' + result.stateNote + ' · 已入队 ' + settledMeta.taskIds.join(', '));
     } else requestEvent(ledger, id, now, 'request.answered', { round, summary: result.summary });
     db.prepare(`UPDATE plan_requests SET status=?,summary=?,decision_card_id=?,enqueued_task_ids_json=?,lease_owner=NULL,
       lease_expires_at=NULL,updated_at=? WHERE id=?`).run(status, result.action === 'clarify' ? null : result.summary, cardId,
-        JSON.stringify(taskIds), now, id);
+        JSON.stringify(settledMeta.taskIds), now, id);
+    return settledMeta;
   });
 }

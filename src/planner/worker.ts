@@ -309,11 +309,18 @@ export class Planner {
         throw new Unavailable([reply.stopReason, reply.subject, reply.body].join(' '));
       }
       const plan = parsePlan(reply.body ?? '');
-      settleRequest(this.ledger, r, this.now(), plan);
+      const settled = settleRequest(this.ledger, r, this.now(), plan);
       await this.recordPlanningUsage(r, 'succeeded', {
         event: reply,
         ...(settledRow ? { workerRow: settledRow } : {}),
-        meta: { action: plan.action },
+        meta: {
+          action: plan.action,
+          ...(settled && plan.action === 'enqueue' ? {
+            enqueuedCount: settled.taskIds.length,
+            wavePlan: settled.wavePlan,
+            edgeCount: settled.edgeCount,
+          } : {}),
+        },
       });
     } catch (error) {
       if (!finished && !(error instanceof Unavailable) && this.now() - r.updatedAt < stall) throw error;
