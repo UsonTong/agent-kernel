@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { KernelApiService } from '../src/api/service.js';
-import { Autopilot, buildWorkerBrief, createKernelApiServer, Ledger, OrcaCommandError, recordProviderCooldown, Scheduler, TaskStateMachine,
+import { Autopilot, buildWorkerBrief, createKernelApiServer, Ledger, OrcaCommandError, recordProviderCooldown, resolveDocsDir, Scheduler, TaskStateMachine,
   type AutopilotOrca, type WorkerStartRequest, type OrcaWorkerEvent } from '../src/index.js';
 import { writeDoc, readMemory, flushMemory } from '../src/planner/memory.js';
 import { migratePlanner } from '../src/planner/schema.js';
@@ -310,8 +311,11 @@ test('pending memory survives a failed write and replay after rename is idempote
   const event = f.ledger.appendEvent({ entityType:'request',entityId:'id',eventType:'request.planned' });
   const save = () => f.ledger.db.prepare('INSERT INTO project_notes VALUES (?,?,?)').run(event.seq,'test','replay note');
   save();
-  rmSync(join(f.docs,'test','STATE.md'));
+  const statePath = join(f.docs,'test','STATE.md');
+  rmSync(statePath);
+  mkdirSync(statePath);
   assert.throws(() => flushMemory(f.ledger));
+  rmSync(statePath, { recursive: true, force: true });
   writeDoc(f.docs,'test','STATE','repaired');
   flushMemory(f.ledger);
   save();
@@ -724,4 +728,143 @@ test('Scheduler enforces resourceLocks array and buildWorkerBrief includes spawn
   assert.doesNotMatch(spawnedRootBrief, /spawn_subtasks/);
   const childBrief = buildWorkerBrief({ ...baseBrief, fanoutDepth: 1, hasSpawnedSubtasks: false });
   assert.doesNotMatch(childBrief, /spawn_subtasks/);
+});
+
+test('readMemory and flushMemory auto-initialize missing project directory and default memory docs', t => {
+  const root = mkdtempSync(join(process.cwd(), '.test-tmp-planner-autoinit-'));
+  const docs = join(root, 'projects');
+  const ledger = new Ledger(join(root, 'ledger.sqlite'), docs);
+  migratePlanner(ledger);
+  t.after(() => {
+    ledger.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  // Brand-new project with neither root docsDir nor project subdirectory created yet.
+  const initial = readMemory(docs, 'fresh-project');
+  assert.equal(initial.projectId, 'fresh-project');
+  assert.equal(initial.profile, '# PROFILE (fresh-project)\n');
+  assert.equal(initial.state, '# STATE (fresh-project)\n');
+  assert.equal(initial.decisions, '# DECISIONS (fresh-project)\n');
+  assert.deepEqual(readdirSync(join(docs, 'fresh-project')).sort(), ['DECISIONS.md', 'PROFILE.md', 'STATE.md']);
+
+  // flushMemory on a second brand-new project with no pre-created docs initializes safely and appends notes.
+  const stateEvent = ledger.appendEvent({ entityType: 'request', entityId: 'r1', eventType: 'request.planned' });
+  const decisionEvent = ledger.appendEvent({ entityType: 'request', entityId: 'r1', eventType: 'request.clarification_answered' });
+  ledger.db.prepare('INSERT INTO project_notes VALUES (?,?,?)').run(stateEvent.seq, 'auto-flush-project', 'first state note');
+  ledger.db.prepare('INSERT INTO project_notes VALUES (?,?,?)').run(decisionEvent.seq, 'auto-flush-project', 'first decision note');
+
+  flushMemory(ledger, 'auto-flush-project');
+  const flushed = readMemory(docs, 'auto-flush-project');
+  assert.equal(flushed.profile, '# PROFILE (auto-flush-project)\n');
+  assert.ok(flushed.state.startsWith('# STATE (auto-flush-project)\n'));
+  assert.ok(flushed.state.includes('first state note'));
+  assert.ok(flushed.decisions.startsWith('# DECISIONS (auto-flush-project)\n'));
+  assert.ok(flushed.decisions.includes('first decision note'));
+  assert.equal(ledger.db.prepare('SELECT COUNT(*) AS n FROM project_notes WHERE project_id=?').get('auto-flush-project')?.n, 0);
+});
+
+test('project memory still rejects symlinks, non-regular files and invalid projectId traversal', t => {
+  const root = mkdtempSync(join(process.cwd(), '.test-tmp-planner-sec-'));
+  const docs = join(root, 'projects');
+  const outsideDir = join(root, 'outside');
+  mkdirSync(docs, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  const outsideFile = join(outsideDir, 'secret.md');
+  writeFileSync(outsideFile, 'secret');
+  const ledger = new Ledger(join(root, 'ledger.sqlite'), docs);
+  migratePlanner(ledger);
+  t.after(() => {
+    ledger.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  // Invalid projectId / path traversal
+  for (const badId of ['', '..', '../escape', 'a/b', 'a\\b', '.hidden', 'trailing.']) {
+    assert.throws(() => readMemory(docs, badId), /Invalid project directory/);
+    assert.throws(() => writeDoc(docs, badId, 'STATE', 'nope'), /Invalid project directory/);
+  }
+
+  // Symlink / junction as project directory
+  const linkedProjectDir = join(docs, 'linked-proj');
+  symlinkSync(outsideDir, linkedProjectDir, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(() => readMemory(docs, 'linked-proj'), /Expected project directory/);
+  assert.throws(() => writeDoc(docs, 'linked-proj', 'PROFILE', 'nope'), /Expected project directory/);
+
+  const event = ledger.appendEvent({ entityType: 'request', entityId: 'r-link', eventType: 'request.planned' });
+  ledger.db.prepare('INSERT INTO project_notes VALUES (?,?,?)').run(event.seq, 'linked-proj', 'blocked note');
+  assert.throws(() => flushMemory(ledger, 'linked-proj'), /Project memory update pending/);
+  ledger.db.prepare('DELETE FROM project_notes WHERE project_id=?').run('linked-proj');
+
+  // Non-regular document (directory masquerading as PROFILE.md)
+  const dirDocProject = join(docs, 'dir-doc-proj');
+  mkdirSync(join(dirDocProject, 'PROFILE.md'), { recursive: true });
+  assert.throws(() => readMemory(docs, 'dir-doc-proj'), /Invalid project document/);
+  assert.throws(() => writeDoc(docs, 'dir-doc-proj', 'PROFILE', 'nope'), /Invalid project document/);
+
+  // File symlink as PROFILE.md (skip only if host OS denies unprivileged file symlinks with EPERM)
+  const fileLinkProject = join(docs, 'file-link-proj');
+  mkdirSync(fileLinkProject, { recursive: true });
+  const linkedDoc = join(fileLinkProject, 'PROFILE.md');
+  let fileSymlinkCreated = false;
+  try {
+    symlinkSync(outsideFile, linkedDoc, 'file');
+    fileSymlinkCreated = true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
+  }
+  if (fileSymlinkCreated) {
+    assert.throws(() => readMemory(docs, 'file-link-proj'), /Invalid project document/);
+    assert.throws(() => writeDoc(docs, 'file-link-proj', 'PROFILE', 'nope'), /Invalid project document/);
+  }
+});
+
+test('Ledger derives default docsDir from KERNEL_DATA_DIR or dirname(dbPath)/projects without Windows /srv fallback', t => {
+  const root = mkdtempSync(join(process.cwd(), '.test-tmp-ledger-docsdir-'));
+  const dbPath = join(root, 'nested', 'ledger.sqlite');
+  mkdirSync(dirname(dbPath), { recursive: true });
+  const dataDir = join(root, 'data-dir');
+  const explicitDocs = join(root, 'explicit-docs');
+  const envDocs = join(root, 'env-docs');
+  const savedDocs = process.env.KERNEL_PROJECT_DOCS_DIR;
+  const savedData = process.env.KERNEL_DATA_DIR;
+  t.after(() => {
+    if (savedDocs === undefined) delete process.env.KERNEL_PROJECT_DOCS_DIR;
+    else process.env.KERNEL_PROJECT_DOCS_DIR = savedDocs;
+    if (savedData === undefined) delete process.env.KERNEL_DATA_DIR;
+    else process.env.KERNEL_DATA_DIR = savedData;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  // 1. Neither env var set: derives dirname(dbPath)/projects
+  delete process.env.KERNEL_PROJECT_DOCS_DIR;
+  delete process.env.KERNEL_DATA_DIR;
+  const byDbDir = new Ledger(dbPath);
+  try {
+    assert.equal(byDbDir.docsDir, join(dirname(resolve(dbPath)), 'projects'));
+  } finally { byDbDir.close(); }
+
+  // 2. KERNEL_DATA_DIR set (and KERNEL_PROJECT_DOCS_DIR unset): derives KERNEL_DATA_DIR/projects
+  process.env.KERNEL_DATA_DIR = dataDir;
+  const byDataDir = new Ledger(dbPath);
+  try {
+    assert.equal(byDataDir.docsDir, join(resolve(dataDir), 'projects'));
+  } finally { byDataDir.close(); }
+
+  // 3. KERNEL_PROJECT_DOCS_DIR overrides KERNEL_DATA_DIR
+  process.env.KERNEL_PROJECT_DOCS_DIR = envDocs;
+  const byEnvDocs = new Ledger(dbPath);
+  try {
+    assert.equal(byEnvDocs.docsDir, resolve(envDocs));
+  } finally { byEnvDocs.close(); }
+
+  // 4. Explicit constructor docsDir has highest priority
+  const byExplicit = new Ledger(dbPath, explicitDocs);
+  try {
+    assert.equal(byExplicit.docsDir, explicitDocs);
+  } finally { byExplicit.close(); }
+
+  // 5. :memory: fallback with no env vars stays safe per platform
+  assert.equal(resolveDocsDir(':memory:', undefined, {}, 'win32'), join(tmpdir(), 'agent-kernel', 'projects'));
+  assert.equal(resolveDocsDir(':memory:', undefined, {}, 'linux'), '/srv/kernel/projects');
 });

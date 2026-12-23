@@ -15,7 +15,7 @@ import { createKernelApiServer } from './api/server.js';
 import { acceptanceContract, object, stringField } from './api/service.js';
 import { ProcessRegistry } from './control/process-registry.js';
 import type { JsonValue } from './ledger/events.js';
-import { Ledger } from './ledger/ledger.js';
+import { Ledger, resolveDocsDir } from './ledger/ledger.js';
 import { PolicyStore } from './policy/policy.js';
 import {
   backfillStepUsage, exportStepUsageCsv, formatUsageReportTable, getUsageAnalytics, isStepRole, isStepStage, listStepUsage,
@@ -74,7 +74,8 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   const config = readAutopilotConfig(env);
   const projectOrigins = readProjectOrigins(env.KERNEL_PROJECT_ORIGINS);
   const targets = hostTargets(env);
-  const ledger = new ObservableLedger(dbPath, env.KERNEL_PROJECT_DOCS_DIR);
+  const docsDir = resolveDocsDir(dbPath, env.KERNEL_PROJECT_DOCS_DIR, env);
+  const ledger = new ObservableLedger(dbPath, docsDir);
   const policyStore = new PolicyStore(explicitNative ? nativeConfig.policyPath : env.KERNEL_POLICY_PATH);
   const processRegistry = new ProcessRegistry();
   const limits = {

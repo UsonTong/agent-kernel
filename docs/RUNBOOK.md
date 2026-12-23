@@ -6,6 +6,7 @@
 2. 若本机正常而厂商请求超时，检查 FlClash TUN 虚拟网卡状态、默认路由、DNS 和分流。用 `Resolve-DnsName` 和 `Test-NetConnection -Port 443` 检查受影响厂商的域名和端口。确保本机环回由本地处理，再区分代理连通性、厂商故障和身份验证问题。
 3. 若环回不通，用 `Get-ScheduledTask -TaskName AgentKernelWinV2` 和 `Get-ScheduledTaskInfo -TaskName AgentKernelWinV2` 检查状态、上次结果和下次触发时间。启动脚本在进程退出后等待 3 秒再拉起。计划任务每 5 分钟执行保活巡检，两者均在生产部署侧。对照 `%LOCALAPPDATA%\agent-kernel\logs\kernel-win-v2.log` 和任务计划程序历史定位反复退出。
 4. 若服务正常而队列不动，先看项目开关、依赖、路径锁、资源锁、并发配额和待决卡，再核对 provider 冷却及运行环境。手动停启生产服务属于授权维护操作。
+5. 若 Planner 提示项目文档目录或 `PROFILE.md` / `STATE.md` / `DECISIONS.md` 不可用：未显式配置 `KERNEL_PROJECT_DOCS_DIR` 时，项目文档根目录默认跟随 `KERNEL_DATA_DIR/projects`（否则跟随 `dirname(dbPath)/projects`，在 Windows 原生默认落到 `%LOCALAPPDATA%\agent-kernel\projects`），首次读写会自动创建缺失目录与极简三件套模板；若仍报错，优先排查目标路径是否存在符号链接、同名目录或异常权限。
 
 ## SQLite 备份、恢复和补采
 
