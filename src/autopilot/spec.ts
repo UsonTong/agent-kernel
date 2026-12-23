@@ -15,11 +15,18 @@ export interface TaskSpec {
   model?: string;
   effort?: string;
   verifyProfile: VerifyProfile;
+  waveRole?: 'intermediate' | 'join';
+  allowNoRepoChanges?: true;
   workflowMode?: WorkflowMode;
   workspaceKind?: WorkspaceKind;
   cwd?: string;
   /** False for specs the autopilot must never dispatch, such as read-only pilot probes. */
   dispatchable: boolean;
+}
+
+export function allowsReadOnlyDelivery(spec: TaskSpec): boolean {
+  return spec.waveRole !== 'join' &&
+    (spec.kind === 'research' || (spec.workflowMode === 'v0_direct' && spec.allowNoRepoChanges === true));
 }
 
 const routeToken = /^[A-Za-z0-9][\w.:/@+-]{0,99}$/;
@@ -57,7 +64,8 @@ export function parseTaskSpec(spec: JsonValue, title: string): TaskSpec {
   const workflowMode = isWorkflowMode(data.workflowMode) ? data.workflowMode : undefined;
   const workspaceKind = isWorkspaceKind(data.workspaceKind) ? data.workspaceKind : undefined;
   const cwd = text(data.cwd, 2000);
-  const verifyProfile: VerifyProfile = workflowMode
+  const waveRole = data.waveRole === 'intermediate' || data.waveRole === 'join' ? data.waveRole : undefined;
+  const verifyProfile: VerifyProfile = workflowMode && !waveRole
     ? (workflowMode === 'v0_direct' ? 'fast' : 'standard')
     : (data.verifyProfile === 'fast' ? 'fast' : 'standard');
   const constraints = list(data.constraints);
@@ -72,6 +80,8 @@ export function parseTaskSpec(spec: JsonValue, title: string): TaskSpec {
     ...(model ? { model } : {}),
     ...(effort ? { effort } : {}),
     verifyProfile,
+    ...(waveRole ? { waveRole } : {}),
+    ...(data.readOnly === true && data.allowNoRepoChanges === true ? { allowNoRepoChanges: true } : {}),
     ...(workflowMode ? { workflowMode } : {}),
     ...(workspaceKind ? { workspaceKind } : {}),
     ...(cwd ? { cwd } : {}),

@@ -362,6 +362,7 @@ async function acquireVerifySlot(signal?: AbortSignal): Promise<() => void> {
 }
 
 export interface CleanCommandScope {
+  waveIntermediate?: boolean;
   changedPaths: readonly string[];
   alwaysFullPaths?: readonly string[];
   forceFull?: boolean;
@@ -386,7 +387,7 @@ function commandSkips(commands: readonly VerificationCommand[], newTests: Readon
   const skips = commands.map((command, index) => {
     if (index >= (scope.contractCommandCount ?? commands.length)) return undefined;
     const whenPaths = commandPaths(command);
-    if (whenPaths && !shouldRunCommand({ whenPaths }, scope.changedPaths, newTests, scope.alwaysFullPaths)) {
+    if (!scope.waveIntermediate && whenPaths && !shouldRunCommand({ whenPaths }, scope.changedPaths, newTests, scope.alwaysFullPaths)) {
       return `Scoped skip: no changed paths matched whenPaths (${whenPaths.join(', ')})`;
     }
     if (command.guardedOnly || [command.file, ...(command.args ?? [])].some(arg =>
@@ -492,17 +493,22 @@ export async function runCleanCommands(
 
 export function missingTestFiles(addedTests: readonly string[], commands: readonly CommandEvidence[],
   entries?: ReadonlyMap<string, TreeEntry>): string[] {
-  const expected = new Set(addedTests);
+  const normalize = (path: string) => {
+    const clean = path.replaceAll('\\', '/').replace(/^\.\//, '');
+    return process.platform === 'win32' ? clean.toLowerCase() : clean;
+  };
+  const expected = new Set(addedTests.map(normalize));
+  const known = entries ? new Set([...entries.keys()].map(normalize)) : expected;
   const repoPath = (reported: string, cwd: string) => {
-    const path = reported.replaceAll('\\', '/').replace(/^\.\//, '');
-    if (!isRepoPath(path) || expected.has(path) || entries?.has(path)) return path;
-    const base = cwd.replaceAll('\\', '/');
+    const path = normalize(reported);
+    if (!isRepoPath(path) || known.has(path)) return path;
+    const base = normalize(cwd);
     return isRepoPath(base) ? `${base}/${path}` : path;
   };
   const passed = new Set(commands.filter(command => !command.skipped && passedCommand(command))
     .flatMap(({ cwd, passedTestFiles }) => (passedTestFiles ?? []).map(path => repoPath(path, cwd))));
   for (const command of commands) for (const path of command.incompleteTestFiles ?? []) passed.delete(repoPath(path, command.cwd));
-  return addedTests.filter((file) => !passed.has(file));
+  return addedTests.filter((file) => !passed.has(normalize(file)));
 }
 
 export function missingTestDetail(commands: readonly CommandEvidence[]): string {
@@ -559,9 +565,10 @@ function countDiffChangedLines(diffText: string): number {
 
 export async function verifyCommit(request: VerifyCommitRequest): Promise<VerificationResult> {
   const requestedWorkflowMode = request.workflowMode;
-  const verifyProfile: VerifyProfile = requestedWorkflowMode
+  const verifyProfile: VerifyProfile = requestedWorkflowMode && !request.waveRole
     ? (requestedWorkflowMode === 'v0_direct' ? 'fast' : 'standard')
     : (request.verifyProfile === 'fast' ? 'fast' : 'standard');
+  const fastIntermediate = request.waveRole === 'intermediate' && verifyProfile === 'fast';
   const evidence: VerificationEvidence = {
     baseCommit: request.baseCommit, headCommit: request.headCommit,
     checks: checks.map((id) => ({ id, status: 'not_run', detail: 'Awaiting earlier checks' })),
@@ -656,6 +663,11 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     const [base, head] = await waitForGit([git.resolveCommit(request.baseCommit), git.resolveCommit(request.headCommit)]);
     evidence.baseCommit = base;
     evidence.headCommit = head;
+    if (base === head && request.cleanReadOnlySubmission && request.waveRole !== 'join') {
+      evidence.fastPath = 'read_only';
+      evidence.review.summary = 'Read-only submission at the clean baseline';
+      return finish('verified', 'Read-only exemption: clean workspace with zero repository changes');
+    }
     if (base === head || !(await git.isAncestor(base, head))) {
       return finish('falsified', 'The candidate must be a new descendant of the baseline commit');
     }
@@ -686,7 +698,10 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
       diffCache ??= await git.diff(base, head);
       return diffCache;
     };
-    const workflowDecision = requestedWorkflowMode
+    const workflowDecision = fastIntermediate
+      ? evaluateWorkflowEscalation({ requestedMode: 'v0_direct', changedPaths: changed,
+          isCodeRepo: false, escalatedByRiskPaths: [], trustMode: policy.trustMode })
+      : requestedWorkflowMode
       ? evaluateWorkflowEscalation({
           requestedMode: requestedWorkflowMode,
           changedPaths: changed,
@@ -708,13 +723,15 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
       if (workflowDecision.scaleThresholdExceeded) evidence.scaleThresholdExceeded = true;
       if (workflowDecision.reasons.length) evidence.escalationReasons = workflowDecision.reasons;
     }
-    if (escalatedByRiskPaths.length) {
+    if (escalatedByRiskPaths.length && !fastIntermediate) {
       evidence.escalatedByRiskPaths = escalatedByRiskPaths;
       evidence.reviewMode = 'strict_v2';
       setCheck('passed', `Risk paths touched (${escalatedByRiskPaths.length}); escalated to strict V2 review without blocking edits`, escalatedByRiskPaths);
     } else {
       evidence.reviewMode = workflowDecision.reviewMode;
-      setCheck('passed', 'Protected file SHA-256 fingerprints match the baseline');
+      setCheck('passed', fastIntermediate && escalatedByRiskPaths.length
+        ? 'Protected baseline intact. Final join verifies risk paths at guarded rigor'
+        : 'Protected file SHA-256 fingerprints match the baseline', fastIntermediate && escalatedByRiskPaths.length ? escalatedByRiskPaths : undefined);
     }
     const protectedNotes = [
       ...(protectedFiles.addedTests.length ? [`new test files allowed: ${protectedFiles.addedTests.join(', ')}`] : []),
@@ -742,7 +759,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
       const entry = headTree.get(path);
       return !entry || (entry.type === 'blob' && entry.mode === '100644');
     });
-    const docsOnly = !workflowDecision.forceFullCommands
+    const docsOnly = !fastIntermediate && !workflowDecision.forceFullCommands
       && escalatedByRiskPaths.length === 0
       && protectedFiles.addedTests.length === 0
       && safeRegularDiff
@@ -752,7 +769,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     if (docsOnly) {
       evidence.fastPath = 'docs_only';
       setCheck('passed', 'Docs-only fast path: skipped build/test commands');
-    } else if (!contract.commands.length && requestedWorkflowMode && workflowDecision.allowZeroCommands
+    } else if (!fastIntermediate && !contract.commands.length && requestedWorkflowMode && workflowDecision.allowZeroCommands
       && safeRegularDiff && !protectedFiles.addedTests.length) {
       setCheck('passed', 'v0_direct workflow: no acceptance commands required');
     } else {
@@ -764,7 +781,8 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
         changedPaths: changed,
         ...(contract.alwaysFullPaths ? { alwaysFullPaths: contract.alwaysFullPaths } : {}),
         ...(workflowDecision.forceFullCommands ? { forceFull: true } : {}),
-        direct: workflowDecision.allowZeroCommands,
+        direct: !fastIntermediate && workflowDecision.allowZeroCommands,
+        ...(fastIntermediate ? { waveIntermediate: true } : {}),
         contractCommandCount: contract.commands.length,
       };
       const runtime: CommandRuntimeContext = {
@@ -807,7 +825,12 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
       const missingTests = missingTestFiles(protectedFiles.addedTests, evidence.commands, headTree);
       pending = missingTests.filter((file) => contract.externalTestDirectories?.some((dir) => file.startsWith(`${dir}/`)));
       const missingLocal = missingTests.filter((file) => !pending.includes(file));
-      if (missingLocal.length) return finish('unverified', missingTestDetail(evidence.commands), missingLocal);
+      if (missingLocal.length) {
+        const android = missingLocal.filter(file => /\.(?:kt|java)$/i.test(file) && /\/src\/(?:test|androidTest)\//i.test(file));
+        const reportHint = android.length ? `Configure a Gradle junitTestReport that covers the affected module(s): ${android
+          .map(file => file.split(/\/src\//i)[0]).filter((path, i, all) => all.indexOf(path) === i).join(', ')}. ` : '';
+        return finish('unverified', reportHint + missingTestDetail(evidence.commands), missingLocal);
+      }
       if (pending.length) evidence.pendingExternalTests = pending;
       setCheck('passed', skips.every(Boolean) ? 'No acceptance commands matched this change' : 'All selected acceptance commands passed in the clean commit export');
     }
@@ -816,7 +839,8 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
 
     current = 'cross_model_review';
     if (!workflowDecision.requiresCrossModelReview) {
-      const fastDetail = requestedWorkflowMode === 'v0_direct'
+      const fastDetail = fastIntermediate ? 'Intermediate wave: deterministic gates passed. Final join runs cross-model review.'
+        : requestedWorkflowMode === 'v0_direct'
         ? 'v0_direct workflow: skipped second-model review after direct checks passed'
         : 'Fast verify profile: skipped second-model review after all deterministic gates passed';
       evidence.review.summary = fastDetail;

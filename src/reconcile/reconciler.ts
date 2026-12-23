@@ -9,6 +9,7 @@ import { TaskStateMachine } from '../state/state-machine.js';
 import type { TaskStatus } from '../state/status.js';
 import { followDispatch } from '../orca/observation.js';
 import type { ObservedWorker, ReconcileOrca } from './orca.js';
+import { isStopUnknown } from '../orca/runner.js';
 import { pruneManagedWorktrees } from './worktree-cleanup.js';
 
 export type ReconcileReason = 'periodic' | 'wake_from_sleep' | 'startup';
@@ -139,8 +140,11 @@ export class Reconciler {
       FROM executions e JOIN tasks t ON t.id=e.task_id JOIN projects p ON p.id=t.project_id
       WHERE e.dispatch_id IS NOT NULL ORDER BY e.started_at,e.id
     `).all() as unknown as (ExecutionRow & { executionStatus: string; kind: string | null; workspaceKind: string | null })[];
+    // Historical records from a different runtime remain in the ledger after cutover.
+    const configured = known.filter(row => row.executionEnvironment === this.localEnvironment
+      || this.options.targets?.has(row.executionEnvironment));
     const inventories = new Map<string, Map<string, ObservedWorker>>();
-    const environments = new Set([this.localEnvironment, ...known.map((row) => row.executionEnvironment)]);
+    const environments = new Set([this.localEnvironment, ...configured.map((row) => row.executionEnvironment)]);
     await Promise.all([...environments].map(async (environment) => {
       try {
         const client = this.client(environment);
@@ -149,12 +153,13 @@ export class Reconciler {
     }));
     const duplicates = new Set<string>();
     const ids = new Set<string>();
-    for (const { dispatchId, executionEnvironment } of known) {
+    for (const { dispatchId, executionEnvironment } of configured) {
       const key = executionEnvironment + '/' + dispatchId;
       if (ids.has(key)) duplicates.add(key);
       ids.add(key);
     }
-    for (const execution of known) {
+    const liveWorktrees = new Set<string>();
+    for (const execution of configured) {
       const { dispatchId, executionId, taskId, executionToken } = execution;
       if (duplicates.has(execution.executionEnvironment + '/' + dispatchId)) continue;
       const active = execution.executionStatus === 'starting' || execution.executionStatus === 'running';
@@ -174,7 +179,13 @@ export class Reconciler {
             }
           }
         }
-        if (!worker) continue;
+        if (!worker) {
+          if (execution.worktreePath && !inventories.has(execution.executionEnvironment)) liveWorktrees.add(execution.worktreePath);
+          continue;
+        }
+        if (execution.worktreePath && (worker.state === 'live' || worker.state === 'unknown')) {
+          liveWorktrees.add(execution.worktreePath);
+        }
         const current = this.state.getTask(taskId);
         if (current.status === 'verifying' && current.fencingToken === executionToken && execution.runId) continue;
         const probe = execution.kind === 'read_only_probe';
@@ -196,11 +207,16 @@ export class Reconciler {
           if (this.state.reconcileLostExecution({ taskId, executionId, dispatchId, fencingToken: executionToken },
             proof.completed ? 'completed' : 'reconciled_lost', { ...proof, orcaState: worker.state }, this.clock())) report.settledExecutions.push(executionId);
         }
-      } catch (error) { reportError(dispatchId, error); }
+      } catch (error) {
+        if (execution.worktreePath) liveWorktrees.add(execution.worktreePath);
+        reportError(dispatchId, error);
+      }
     }
     try {
       const pruned = await pruneManagedWorktrees(this.ledger, {
         orca: this.orca,
+        environment: this.localEnvironment,
+        protectedWorktrees: liveWorktrees,
         clock: this.clock,
         ...(this.options.tempRoot ? { tempRoot: this.options.tempRoot } : {}),
         onError: (error) => reportError('worktree_prune', error),
@@ -227,7 +243,20 @@ export class Reconciler {
     const recorded = this.ledger.db.prepare(`SELECT 1 FROM events WHERE entity_type='dispatch' AND entity_id=?
       AND task_id=? AND event_type='reconcile.orphan_worker_cleaned' LIMIT 1`).get(worker.dispatchId, execution.taskId);
     if (recorded) return false;
-    if (worker.state === 'live' && !(await this.client(execution.executionEnvironment).stopWorker(worker.dispatchId))) return false;
+    if (worker.state === 'live') {
+      const stopUnknown = this.ledger.db.prepare(`SELECT 1 FROM events WHERE entity_type='dispatch' AND entity_id=?
+        AND task_id=? AND event_type='reconcile.orphan_stop_unknown' LIMIT 1`).get(worker.dispatchId, execution.taskId);
+      if (stopUnknown) return false;
+      try {
+        if (!(await this.client(execution.executionEnvironment).stopWorker(worker.dispatchId))) return false;
+      } catch (error) {
+        if (!isStopUnknown(error)) throw error;
+        this.ledger.appendEvent({ entityType: 'dispatch', entityId: worker.dispatchId, taskId: execution.taskId,
+          fencingToken: execution.executionToken, ts: this.clock(), eventType: 'reconcile.orphan_stop_unknown',
+          payload: { executionId: execution.executionId } });
+        return false;
+      }
+    }
     if (!(await this.client(execution.executionEnvironment).releaseWorker(worker.dispatchId))) return false;
     this.ledger.appendEvent({ entityType: 'dispatch', entityId: worker.dispatchId, taskId: execution.taskId,
       fencingToken: execution.executionToken, ts: this.clock(), eventType: 'reconcile.orphan_worker_cleaned',

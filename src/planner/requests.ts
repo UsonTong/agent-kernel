@@ -51,7 +51,7 @@ export function fenced<T>(ledger: Ledger, request: RequestLease, now: number, op
   });
 }
 
-function serializePlannedTaskSpec(task: PlannedTask): string {
+function serializePlannedTaskSpec(task: PlannedTask, waveRole?: 'intermediate' | 'join'): string {
   const spec: Record<string, unknown> = {
     kind: task.kind,
     goal: task.goal,
@@ -59,10 +59,14 @@ function serializePlannedTaskSpec(task: PlannedTask): string {
     constraints: task.constraints,
   };
   if (task.ownedPaths !== undefined) spec.ownedPaths = task.ownedPaths;
-  if (task.workflowMode !== undefined) {
-    spec.workflowMode = task.workflowMode;
-    spec.verifyProfile = workflowModeToVerifyProfile(task.workflowMode);
-  }
+  const workflowMode = task.workflowMode ?? (waveRole === 'join' ? 'v2_guarded' : undefined);
+  if (workflowMode) spec.workflowMode = workflowMode;
+  const verifyProfile = task.verifyProfile ?? (waveRole === 'intermediate' ? 'fast'
+    : waveRole === 'join' ? 'standard' : workflowMode && workflowModeToVerifyProfile(workflowMode));
+  if (verifyProfile) spec.verifyProfile = verifyProfile;
+  if (waveRole) spec.waveRole = waveRole;
+  if (task.readOnly) spec.readOnly = true;
+  if (task.allowNoRepoChanges) spec.allowNoRepoChanges = true;
   if (task.resourceLocks !== undefined) spec.resourceLocks = task.resourceLocks;
   if (task.wave !== undefined) spec.wave = task.wave;
   if (task.id !== undefined) spec.planTaskId = task.id;
@@ -169,7 +173,7 @@ function enqueuePlannedTasks(
       id: node.taskId,
       projectId,
       title: node.task.title,
-      spec: serializePlannedTaskSpec(node.task),
+      spec: serializePlannedTaskSpec(node.task, wave2.length ? (node.wave === 2 ? 'join' : 'intermediate') : undefined),
       priority: 0,
       maxRework: 2,
       ...(fanoutParentId ? { fanoutParentId } : {}),

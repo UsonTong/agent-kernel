@@ -1540,3 +1540,83 @@ test('contracts validate appendOnlyPaths and newTestRunners', () => {
     assert.throws(() => acceptanceContract({ commands, ...bad }), /Invalid/, JSON.stringify(bad));
   }
 });
+
+test('fast intermediate keeps deterministic gates and leaves guarded commands and review to the join', async t => {
+  const f = gitFixture(t);
+  const head = f.commit({ 'src/greet.cjs': legalSource });
+  const calls: string[] = [];
+  const commands = [{ file: 'unit', whenPaths: ['other-package/'] }, { file: 'assembleRelease', guardedOnly: true }];
+  const run = (waveRole?: 'intermediate' | 'join', workflowMode = 'v1_standard' as 'v1_standard' | 'v2_guarded') =>
+    verifyCommit(f.request(head, {
+      verifyProfile: 'fast', workflowMode, ...(waveRole ? { waveRole } : {}),
+      contract: { commands, riskPaths: ['src/greet.cjs'] },
+      executeClean: async (_, active) => active.map(({ file }) => {
+        calls.push(file);
+        return { file, cwd: '.', args: [], exitCode: 0, timedOut: false, stdoutTail: '', stderrTail: '' };
+      }),
+      reviewer: async () => { calls.push('review'); return { decision: 'approve' }; },
+    }));
+  const light = await run('intermediate');
+  assert.equal(light.verdict, 'verified');
+  assert.deepEqual(calls.splice(0), ['unit']);
+  assert.equal(light.evidence.commands[1]?.skipped, true);
+  assert.equal(light.evidence.review.status, 'not_run');
+  assert.equal((await run('join', 'v2_guarded')).verdict, 'verified');
+  assert.deepEqual(calls.splice(0), ['unit', 'assembleRelease', 'review']);
+  const solo = await run();
+  assert.equal(solo.evidence.effectiveWorkflowMode, 'v2_guarded');
+  assert.deepEqual(calls.splice(0), ['unit', 'assembleRelease', 'review']);
+  const tampered = f.commit({ 'tests/greet.test.cjs': '// erased' });
+  assertBlocked(await verifyCommit(f.request(tampered, { waveRole: 'intermediate', verifyProfile: 'fast' })), 'protected_files');
+});
+
+test('a proven clean read-only submission can complete at its baseline', async t => {
+  const f = gitFixture(t);
+  const readOnly = await verifyCommit(f.request(f.baseCommit, { cleanReadOnlySubmission: true }));
+  assert.equal(readOnly.verdict, 'verified');
+  assert.equal(readOnly.evidence.fastPath, 'read_only');
+  assert.equal(readOnly.evidence.checks[0]?.status, 'passed');
+  assert.deepEqual(readOnly.evidence.commands, []);
+  assert.equal(readOnly.evidence.review.status, 'not_run');
+  const head = f.commit({ 'src/greet.cjs': legalSource });
+  const committed = await verifyCommit(f.request(head, { cleanReadOnlySubmission: true }));
+  assert.equal(committed.evidence.commands.length, 1);
+  assert.equal(committed.evidence.review.status, 'approved');
+});
+
+test('Gradle reports correlate classes with their own module and Kotlin source root', async t => {
+  const f = gitFixture(t);
+  const android = 'apps/native-android';
+  const source = (module: string) => `${android}/${module}/src/test/kotlin/com/example/AddedTest.kt`;
+  const buyer = source('app-buyer');
+  const merchant = source('app-merchant');
+  const head = f.commit({ [buyer]: 'package com.example\nclass AddedTest', [merchant]: 'package com.example\nclass AddedTest' });
+  const report = (module: string) => `${android}/${module}/build/test-results/testDebugUnitTest`;
+  const testCase = '<testcase classname="com.example.AddedTest" name="works"/>';
+  const run = (modules: string[], failed = false) => verifyCommit(f.request(head, { contract: { commands: [{
+    file: process.execPath,
+    args: ['-e', 'const fs=require("node:fs");' + modules.map(module => {
+      const directory = report(module);
+      const cases = failed && module === 'app-merchant' ? testCase.replace('/>', '><skipped/></testcase>') : testCase;
+      return `fs.mkdirSync(${JSON.stringify(directory)}, {recursive:true});fs.writeFileSync(${JSON.stringify(directory + '/TEST-AddedTest.xml')}, ${JSON.stringify('<testsuite tests="1">' + cases + '</testsuite>')});`;
+    }).join('')],
+    junitTestReport: { directory: report('app-buyer'), sourceDirectories: [`${android}/app-buyer/src/test/java`] },
+  }] } }));
+  assert.equal((await run(['app-buyer', 'app-merchant'])).verdict, 'verified');
+  for (const result of [await run(['app-buyer']), await run(['app-buyer', 'app-merchant'], true)]) {
+    assert.equal(result.verdict, 'unverified');
+    assert.deepEqual(result.evidence.checks.find(check => check.id === 'clean_commands')?.paths, [merchant]);
+  }
+});
+
+test('a narrow new-test runner expands source and test directories within its package', async t => {
+  const f = gitFixture(t);
+  const added = 'apps/api/src/features/quote.test.cjs';
+  const head = f.commit({ [added]: 'require("node:test").test("quote", () => {});' });
+  const result = await verifyCommit(f.request(head, { contract: {
+    commands: [{ file: process.execPath, args: ['-e', ''] }],
+    newTestRunners: [{ cwd: 'apps/api', pattern: 'apps/api/test/unit/*.test.cjs', file: process.execPath, args: ['--test', '{files}'] }],
+  } }));
+  assert.equal(result.verdict, 'verified');
+  assert.deepEqual(result.evidence.commands[1]?.args, ['--test', 'src/features/quote.test.cjs']);
+});

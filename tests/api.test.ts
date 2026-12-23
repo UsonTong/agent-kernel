@@ -214,6 +214,11 @@ test('dynamic fanout writes lineage and join edges, enforces locks, 24-task cap 
   assert.deepEqual(spawned.body.taskIds, ['one', 'two', 'three', 'four']);
   assert.equal(spawned.body.joinTaskId, 'join');
   const join = (await http(port, '/api/tasks/join', { headers: auth })).body;
+  assert.equal(join.spec.workflowMode, 'v2_guarded');
+  assert.equal(join.spec.verifyProfile, 'standard');
+  const first = (await http(port, '/api/tasks/one', { headers: auth })).body;
+  assert.equal(first.spec.waveRole, 'intermediate');
+  assert.equal(first.spec.verifyProfile, 'fast');
   assert.equal(join.fanoutDepth, 1);
   assert.equal(join.fanoutParentId, 'root');
   assert.deepEqual(join.blockedBy.sort(), ['four', 'one', 'three', 'two']);

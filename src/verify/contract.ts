@@ -114,7 +114,7 @@ export type VerificationEvidence = {
   review: ReviewEvidence;
   externalVerification?: string[];
   pendingExternalTests?: string[];
-  fastPath?: 'docs_only';
+  fastPath?: 'docs_only' | 'read_only';
   verifyProfile?: VerifyProfile;
   workflowMode?: WorkflowMode;
   effectiveWorkflowMode?: WorkflowMode;
@@ -170,6 +170,9 @@ export interface VerifyCommitRequest {
   allowSameProviderReview?: boolean;
   /** Verification rigor profile: 'standard' runs second-model review; 'fast' runs all deterministic gates and skips second-model review unless escalated by riskPaths. */
   verifyProfile?: VerifyProfile;
+  waveRole?: 'intermediate' | 'join';
+  /** The caller verified the task worktree is clean at the submitted baseline. */
+  cleanReadOnlySubmission?: boolean;
   /** Optional V2 three-tier workflow mode ('v0_direct' | 'v1_standard' | 'v2_guarded'). */
   workflowMode?: WorkflowMode;
   /** Opt-in legacy regex tamper check (retired and disabled by default in V2). */

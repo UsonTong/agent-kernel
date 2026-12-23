@@ -145,7 +145,9 @@ export async function prepareLegacyTestRunners(
         if (passed.length) result.passedTestFiles = passed;
       }
       if (junit && result.exitCode === 0) {
-        result.passedTestFiles = await junit().catch(() => []);
+        const { passed, incomplete } = await junit();
+        result.passedTestFiles = passed;
+        if (incomplete.length) result.incompleteTestFiles = incomplete;
       }
     },
     cleanup: async () => {
