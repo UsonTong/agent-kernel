@@ -6,13 +6,14 @@ import { ExecFileOrcaCommandRunner, record, string, type OrcaCommandRunner } fro
 
 export type WindowsJob = { repo: string } & (
   | { action: 'inspect' }
-  | { action: 'accept'; commit: string; commands: readonly VerificationCommand[]; addedTests: readonly string[] }
+  | { action: 'accept'; commit: string; commands: readonly VerificationCommand[]; addedTests: readonly string[]; dependencySnapshotBase?: string }
 );
 export type Inspection = { branch: string; head: string; clean: boolean; files: number };
 export interface HostRunner {
   readonly reviewExchange?: Pick<WindowsConfig, 'exchange' | 'distro'>;
   inspect(repo: string): Promise<Inspection>;
-  accept(repo: string, commit: string, commands: readonly VerificationCommand[], addedTests: readonly string[]): Promise<CommandEvidence[]>;
+  accept(repo: string, commit: string, commands: readonly VerificationCommand[], addedTests: readonly string[],
+    dependencySnapshotBase?: string): Promise<CommandEvidence[]>;
 }
 
 export type WindowsConfig = {
@@ -35,8 +36,10 @@ export class WindowsRunner implements HostRunner {
     return result;
   }
 
-  async accept(repo: string, commit: string, commands: readonly VerificationCommand[], addedTests: readonly string[]) {
-    const result = await this.run({ action: 'accept', repo, commit, commands, addedTests }) as { commit: string; commands: CommandEvidence[] };
+  async accept(repo: string, commit: string, commands: readonly VerificationCommand[], addedTests: readonly string[],
+    dependencySnapshotBase?: string) {
+    const result = await this.run({ action: 'accept', repo, commit, commands, addedTests,
+      ...(dependencySnapshotBase ? { dependencySnapshotBase } : {}) }) as { commit: string; commands: CommandEvidence[] };
     if (result.commit !== commit || !Array.isArray(result.commands) || !result.commands.length ||
       result.commands.some((c, i) => typeof c.timedOut !== 'boolean' || (c.exitCode !== null && !Number.isInteger(c.exitCode))
         || c.file !== commands[i]?.file || c.cwd !== (commands[i]?.cwd ?? '.')

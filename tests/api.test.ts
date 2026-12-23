@@ -179,20 +179,20 @@ test('runs project, task, decision and cursor operations through SQLite REST end
   assert.deepEqual(rest.map((event: { eventType: string }) => event.eventType), ['task.deferred', 'task.transitioned', 'task.transitioned', 'decision.answered']);
 });
 
-test('PATCH project hot-applies concurrency and rejects values outside 1..8', async (t) => {
+test('PATCH project hot-applies concurrency and rejects values outside 1..24', async (t) => {
   const { port, ledger } = await fixture(t);
   await http(port, '/api/tasks', { headers: auth, method: 'POST', body: { id: 'adhoc-a', title: 'Adhoc task' } });
   const patch = (body: unknown) => http(port, '/api/projects/adhoc', { headers: auth, method: 'PATCH', body });
-  assert.equal((await patch({ maxConcurrency: 8, autopilotEnabled: true })).body.maxConcurrency, 8);
-  for (const value of [0, 1.5, 9, '8']) assert.equal((await patch({ maxConcurrency: value })).status, 400);
+  assert.equal((await patch({ maxConcurrency: 24, autopilotEnabled: true })).body.maxConcurrency, 24);
+  for (const value of [0, 1.5, 25, '24']) assert.equal((await patch({ maxConcurrency: value })).status, 400);
   assert.equal((await patch({ maxConcurrency: 5, autopilotEnabled: 'invalid' })).status, 400);
-  assert.equal(ledger.db.prepare("SELECT max_concurrency FROM projects WHERE id='adhoc'").get()?.max_concurrency, 8);
-  for (let i = 0; i < 7; i++) await http(port, '/api/tasks', { headers: auth, method: 'POST', body: { title: `Extra ${i}` } });
-  const scheduler = new Scheduler(ledger, { maxGlobalCoding: 32, maxPerProvider: 10 });
-  assert.equal(scheduler.tick(Date.now()).dispatches.length, 8);
+  assert.equal(ledger.db.prepare("SELECT max_concurrency FROM projects WHERE id='adhoc'").get()?.max_concurrency, 24);
+  for (let i = 0; i < 23; i++) await http(port, '/api/tasks', { headers: auth, method: 'POST', body: { title: `Extra ${i}` } });
+  const scheduler = new Scheduler(ledger, { maxGlobalCoding: 48, maxPerProvider: 24 });
+  assert.equal(scheduler.tick(Date.now()).dispatches.length, 24);
 });
 
-test('dynamic fanout writes lineage and join edges, enforces locks and cascades cancellation', async (t) => {
+test('dynamic fanout writes lineage and join edges, enforces locks, 24-task cap and cascades cancellation', async (t) => {
   const { port, ledger } = await fixture(t);
   const post = (path: string, body: unknown) => http(port, path, { headers: auth, method: 'POST', body });
   await post('/api/tasks', { id: 'root', title: 'Root' });
@@ -202,7 +202,7 @@ test('dynamic fanout writes lineage and join edges, enforces locks and cascades 
   const lease = state.claimTask('root', 'test', 60_000, now);
   state.transitionTask('root', 'running', { ownerId: 'test', fencingToken: lease.fencingToken, nowMs: now });
   const route = '/api/tasks/root/spawn-subtasks';
-  assert.equal((await post(route, { tasks: Array.from({ length: 9 }, () => ({ title: 'extra' })) })).status, 400);
+  assert.equal((await post(route, { tasks: Array.from({ length: 25 }, () => ({ title: 'extra' })) })).status, 400);
   assert.equal((await post(route, { tasks: [{ title: 'Invalid', ownedPaths: ['../escaped'] }] })).status, 400);
   const spawned = await post(route, { tasks: [
     { id: 'one', title: 'First', ownedPaths: ['src'], resourceLock: 'browser:jimeng' },
@@ -227,6 +227,21 @@ test('dynamic fanout writes lineage and join edges, enforces locks and cascades 
   assert.deepEqual(scheduler.tick(Date.now()).dispatches.map(({ taskId }) => taskId), ['one', 'four']);
   assert.equal((await post('/api/tasks/root/cancel', {})).status, 200);
   assert.deepEqual(ledger.db.prepare('SELECT DISTINCT status FROM tasks').all().map(({ status }) => status), ['cancelled']);
+
+  // Exact boundary: 24 subtasks succeed on a fresh running root while 25 is rejected.
+  await post('/api/tasks', { id: 'root-24', title: 'Root 24' });
+  const lease24 = state.claimTask('root-24', 'test', 60_000, now + 10);
+  state.transitionTask('root-24', 'running', { ownerId: 'test', fencingToken: lease24.fencingToken, nowMs: now + 10 });
+  assert.equal((await post('/api/tasks/root-24/spawn-subtasks', {
+    tasks: Array.from({ length: 25 }, (_, i) => ({ title: `TooMany ${i}` })),
+  })).status, 400);
+  const spawned24 = await post('/api/tasks/root-24/spawn-subtasks', {
+    tasks: Array.from({ length: 24 }, (_, i) => ({ id: `sub-${i}`, title: `Sub ${i}` })),
+    joinTask: { id: 'join-24', title: 'Join 24' },
+  });
+  assert.equal(spawned24.status, 201);
+  assert.equal(spawned24.body.taskIds.length, 24);
+  assert.equal(spawned24.body.joinTaskId, 'join-24');
 });
 
 test('project concurrency wakes scheduling, preserves contract bytes and admits three Codex authors', async (t) => {
@@ -239,14 +254,15 @@ test('project concurrency wakes scheduling, preserves contract bytes and admits 
     execution_environment,orca_repo,pilot_since FROM projects WHERE id='p'`).get();
   const before = protectedFields();
   const path = '/api/projects/p/concurrency';
-  for (const maxConcurrency of [0, -1, 1.5, 9, '3', true, null, undefined]) {
+  for (const maxConcurrency of [0, -1, 1.5, 25, '3', true, null, undefined]) {
     assert.equal((await post(path, { maxConcurrency })).status, 400);
   }
   assert.equal((await post('/api/projects/missing/concurrency', { maxConcurrency: 3 })).status, 404);
   assert.equal(wakes, 0);
   const key = 'KERNEL_AUTOPILOT_MAX_PER_PROVIDER';
-  assert.equal(readAutopilotConfig({}).maxPerProvider, 10);
-  assert.equal(readAutopilotConfig({ [key]: '10' }).maxPerProvider, 10);
+  assert.equal(readAutopilotConfig({}).maxPerProvider, 24);
+  assert.equal(readAutopilotConfig({}).maxGlobalCoding, 48);
+  assert.equal(readAutopilotConfig({ [key]: '24' }).maxPerProvider, 24);
   assert.throws(() => readAutopilotConfig({ [key]: '65' }), /MAX_PER_PROVIDER/);
   const scheduler = new Scheduler(ledger, { maxPerProvider: readAutopilotConfig({ [key]: '3' }).maxPerProvider });
   for (const id of ['a', 'b', 'c', 'd']) {
@@ -261,10 +277,14 @@ test('project concurrency wakes scheduling, preserves contract bytes and admits 
   assert.equal(ledger.db.prepare("SELECT count(*) AS n FROM tasks WHERE status='claimed'").get()?.n, 3);
   const events = ledger.db.prepare("SELECT payload_json FROM events WHERE event_type='project.concurrency_updated'").all();
   assert.deepEqual(events.map(e => JSON.parse(String(e.payload_json))), [{ previousMaxConcurrency: 1, maxConcurrency: 3 }]);
+  const { stdout: raised } = await promisify(execFile)(process.execPath,
+    ['dist/src/cli.js', 'set-project-concurrency', '--project', 'p', '--max-concurrency', '24'],
+    { env: { ...process.env, AGENT_KERNEL_CLIENT_CONFIG: undefined, AGENT_KERNEL_URL: `http://127.0.0.1:${port}`, AGENT_KERNEL_TOKEN: token } });
+  assert.deepEqual(JSON.parse(raised), { projectId: 'p', previousMaxConcurrency: 3, maxConcurrency: 24 });
   const { stdout } = await promisify(execFile)(process.execPath,
     ['dist/src/cli.js', 'set-project-concurrency', '--project', 'p', '--max-concurrency', '1'],
     { env: { ...process.env, AGENT_KERNEL_CLIENT_CONFIG: undefined, AGENT_KERNEL_URL: `http://127.0.0.1:${port}`, AGENT_KERNEL_TOKEN: token } });
-  assert.deepEqual(JSON.parse(stdout), { projectId: 'p', previousMaxConcurrency: 3, maxConcurrency: 1 });
+  assert.deepEqual(JSON.parse(stdout), { projectId: 'p', previousMaxConcurrency: 24, maxConcurrency: 1 });
   assert.equal(ledger.db.prepare("SELECT count(*) AS n FROM tasks WHERE status='claimed'").get()?.n, 3);
   assert.deepEqual(protectedFields(), before);
 });

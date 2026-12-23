@@ -6,7 +6,7 @@ import type { AcceptanceContract, CommandEvidence, VerificationCheck, Verificati
 import { isInside, VerificationGit } from '../verify/git.js';
 import { buildNewTestRunnerCommands, creditNewTestRunners, withEntryCoverage } from '../verify/new-test-runners.js';
 import { checkProtectedFiles, sensitivePaths } from '../verify/protected-tests.js';
-import { enforceBashPipefail, missingTestFiles, runCleanCommands, verifyCommit } from '../verify/runner.js';
+import { enforceBashPipefail, missingTestDetail, missingTestFiles, runCleanCommands, verifyCommit } from '../verify/runner.js';
 import { passedCommand } from '../verify/vitest-baseline.js';
 import type { KernelGit } from './git.js';
 
@@ -118,8 +118,8 @@ export async function verifyCheckpoint(git: KernelGit, repoPath: string, baseCom
     const failure = result.evidence.commands.find((command) => !passedCommand(command));
     if (failure?.exitCode === null) return finish('unverified', `Acceptance command did not complete (${failure.error ?? 'process error'})`);
     if (failure) return finish('falsified', failure.testRun?.reason ?? `Acceptance command exited ${failure.exitCode}`);
-    const missing = missingTestFiles(protection.addedTests, result.evidence.commands);
-    if (missing.length) return finish('unverified', 'New test files lack a passing run in the acceptance reports', missing);
+    const missing = missingTestFiles(protection.addedTests, result.evidence.commands, headTree);
+    if (missing.length) return finish('unverified', missingTestDetail(result.evidence.commands), missing);
     return finish('verified', 'All acceptance commands passed in the clean commit export');
   } catch (error) {
     return finish('unverified', error instanceof Error ? error.message : String(error));

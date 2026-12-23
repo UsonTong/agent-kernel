@@ -33,7 +33,7 @@ export const WorkflowHooksSchema = z.object({
 }).strict();
 
 export const WorkflowMdFrontmatterSchema = z.object({
-  concurrency: z.number().int().min(1).max(6).optional(),
+  concurrency: z.number().int().min(1).max(24).optional(),
   defaultMode: z.enum(WORKFLOW_MODES).optional(),
   workspaceKind: z.enum(WORKSPACE_KINDS).optional(),
   riskPaths: z.array(z.string().min(1).max(500)).max(100).optional(),

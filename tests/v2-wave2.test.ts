@@ -140,6 +140,20 @@ test('DAG dependsOn blocking, DFS cycle rejection, fanout join unlock, and upstr
   const tick3 = scheduler.tick(1400);
   assert.deepEqual(tick3.dispatches.map((d) => d.taskId), ['join-all']);
 
+  // 1b. Fanout enforces 1..24 single-batch boundary (24 admitted, 25 rejected)
+  const fanoutTooMany = await post('/api/workflows/fanout', {
+    projectId: 'dag-proj',
+    tasks: Array.from({ length: 25 }, (_, i) => ({ title: `Overflow ${i}` })),
+  });
+  assert.equal(fanoutTooMany.status, 400);
+  const fanout24 = await post('/api/workflows/fanout', {
+    batchId: 'batch-24',
+    projectId: 'dag-proj',
+    tasks: Array.from({ length: 24 }, (_, i) => ({ id: `f24-${i}`, title: `Fanout 24 #${i}` })),
+  });
+  assert.equal(fanout24.status, 201, JSON.stringify(fanout24.body));
+  assert.equal(fanout24.body.taskIds.length, 24);
+
   // 2. Upstream failure with join_policy='all': default cancels downstream, onUpstreamFailure='block' marks blocked
   const failFanout = JSON.parse((await rpc('fanout_tasks', {
     projectId: 'dag-proj',

@@ -24,7 +24,8 @@ async function execute(directory: string) {
     if (commit !== job.commit) throw new Error('Windows commit mismatch');
     const commands: CommandEvidence[] = [];
     await runCleanCommands(source, await source.tree(commit), job.commands, git.directory, git.hooksDir,
-      commands, new Set(job.addedTests));
+      commands, new Set(job.addedTests), undefined,
+      job.dependencySnapshotBase ? { dependencySnapshotBase: job.dependencySnapshotBase } : undefined);
     return { commit, commands };
   });
 }

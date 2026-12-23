@@ -87,14 +87,14 @@ export async function prepareNodeReporter(scratch: string, tree: string, sequenc
   await mkdir(reports);
   await writeFile(reporter, `
 import { writeFile } from 'node:fs/promises';
-import { relative, sep, join } from 'node:path';
+import { relative, resolve, sep, join } from 'node:path';
 export default async function* kernelReporter(source) {
   const tests = [];
   const names = [];
   const files = [];
   let fault = false;
   let complete = false;
-  const pathOf = file => relative(${JSON.stringify(tree)}, file).split(sep).join('/');
+  const pathOf = file => relative(${JSON.stringify(tree)}, resolve(file.split(String.fromCharCode(92)).join('/'))).split(sep).join('/');
   for await (const { type, data } of source) {
     if (type === 'test:start') names[data.nesting] = data.name;
     if (type === 'test:summary') {
@@ -114,7 +114,7 @@ export default async function* kernelReporter(source) {
     const state = data.skip ? 'skip' : data.todo ? 'todo' : type === 'test:pass' ? 'pass' : 'fail';
     // Node also emits a passing file wrapper when the file registered no test cases.
     const fileOnly = data.nesting === 0 && data.line === 1 && data.column === 1
-      && data.name === relative(process.cwd(), data.file);
+      && pathOf(data.name) === pathOf(data.file);
     tests.push({ file: pathOf(data.file), title: [...names.slice(0, data.nesting), data.name].join(' '), state, fileOnly });
   }
   await writeFile(join(${JSON.stringify(reports)}, process.pid + '.json'),

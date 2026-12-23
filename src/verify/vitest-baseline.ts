@@ -14,12 +14,35 @@ export async function prepareVitestReporter(scratch: string, tree: string, seque
   const reporter = join(scratch, `vitest-${sequence}.mjs`);
   await writeFile(reporter, `
 import { writeFile } from 'node:fs/promises';
-import { relative, sep } from 'node:path';
+import { relative, resolve, sep } from 'node:path';
+
+const pathOf = file => relative(${JSON.stringify(tree)}, resolve(file.split(String.fromCharCode(92)).join('/'))).split(sep).join('/');
 
 export default class KernelReporter {
   // Vitest 4+ removed onFinished. During the transition both hooks may fire.
   async onTestRunEnd(modules, errors, reason) {
-    await this.onFinished(modules.map(module => module.task), errors, reason);
+    if (!modules.every(module => module.type === 'module' && module.children)) {
+      return this.onFinished(modules.map(module => module.task), errors, reason);
+    }
+    if (this.reported) return;
+    this.reported = true;
+    const tests = [];
+    let fault = reason === 'interrupted' || errors.length > 0;
+    function collect(suite, file, parents) {
+      if (suite.errors().length) fault = true;
+      for (const child of suite.children) {
+        if (child.type === 'suite') {
+          collect(child, file, [...parents, child.name]);
+          continue;
+        }
+        const state = child.result().state;
+        if (state === 'pending') fault = true;
+        tests.push({ file, title: [...parents, child.name].join(' ').trim(),
+          state: state === 'passed' ? 'pass' : state === 'failed' ? 'fail' : child.options.mode === 'todo' ? 'todo' : 'skip' });
+      }
+    }
+    for (const module of modules) collect(module, pathOf(module.moduleId), []);
+    await writeFile(${JSON.stringify(report)}, JSON.stringify({ tests, fault }), { flag: 'wx' });
   }
   async onFinished(files, errors, reason) {
     if (this.reported) return;
@@ -38,7 +61,7 @@ export default class KernelReporter {
       for (const child of task.tasks) collect(child, file, task.filepath ? parents : [...parents, task.name]);
     }
     for (const file of files ?? []) {
-      const name = relative(${JSON.stringify(tree)}, file.filepath).split(sep).join('/');
+      const name = pathOf(file.filepath);
       collect(file, name, []);
     }
     await writeFile(${JSON.stringify(report)}, JSON.stringify({ tests, fault }), { flag: 'wx' });

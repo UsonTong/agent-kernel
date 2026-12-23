@@ -12,6 +12,11 @@ const testFiles = /\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)test_[^/]*\.py$|_test\
 const supportDirectories = /(?:^|\/)(?:__mocks__|mocks?|__fixtures__|fixtures?|__snapshots__|snapshots?|test[_-]?(?:data|fixtures?|utils?|helpers?|support|harness))\//i;
 const supportFiles = /(?:^|\/)(?:conftest\.py|(?:setup[_-]?tests?|test[_-]?(?:setup|utils?|helpers?|support|harness))\.[cm]?[jt]sx?|(?:spec_helper|rails_helper)\.rb)$/i;
 const testSupportPath = /(?:^|\/)(?:helpers?|resources|support|utils?)\//i;
+const referencePath = /^(?:(?:docs|examples|fixtures|deliverables|archives?)\/|README[^/]*(?:\/|$))/i;
+
+export function isReferencePath(path: string): boolean {
+  return referencePath.test(path);
+}
 const checkConfigs = [
   /(?:^|\/)(?:vitest|jest|playwright|cypress|karma|eslint|prettier)\.(?:config|conf|setup|workspace)\.[^/]+$/i,
   /(?:^|\/)(?:\.mocharc|\.eslintrc|\.prettierrc|\.flake8|\.rspec)(?:\.[^/]+)?$/i,
@@ -75,17 +80,26 @@ export async function checkProtectedFiles(
   const appendOnly = new Set(options.appendOnlyPaths);
   const regular = (entry: TreeEntry): boolean => entry.type === 'blob' && (entry.mode === '100644' || entry.mode === '100755');
   const matchesRunner = (path: string) => options.newTestRunners?.some(({ pattern }) => posix.matchesGlob(path, pattern)) ?? false;
-  for (const [path, entry] of baseTree) {
-    if (!isTestPath(path) && !matchesExplicit(path) && !appendOnly.has(path) && !matchesRunner(path)) continue;
-    const before = entry.type === 'commit' ? Buffer.from(entry.id) : await git.blob(entry);
-    const fingerprint = createHash('sha256').update(before).digest('hex');
-    fingerprints[path] = fingerprint;
+  const protectedEntries = [...baseTree.values()].filter(({ path }) =>
+    isTestPath(path) || matchesExplicit(path) || appendOnly.has(path) || matchesRunner(path));
+  for (const { path, id, type } of protectedEntries) {
+    if (type === 'commit') fingerprints[path] = createHash('sha256').update(id).digest('hex');
+  }
+  for (const { path, id, mode, type } of protectedEntries) {
     const candidate = headTree.get(path);
-    if (!candidate || candidate.mode !== entry.mode || candidate.type !== entry.type) {
+    if (!candidate || candidate.mode !== mode || candidate.type !== type) {
       changed.push(path);
-    } else if (candidate.id !== entry.id) {
-      if (appendOnly.has(path) && regular(entry) && !(pins.length && path === '.gitmodules')
-        && isPureAppend(before, await git.blob(candidate))) appendedFiles.push(path);
+    } else if (candidate.id !== id && !(appendOnly.has(path) && regular(candidate) && !(pins.length && path === '.gitmodules'))) {
+      changed.push(path);
+    }
+  }
+  for await (const [entry, before] of git.blobs(protectedEntries.filter(({ type }) => type === 'blob'))) {
+    const { path } = entry;
+    fingerprints[path] = createHash('sha256').update(before).digest('hex');
+    const candidate = headTree.get(path);
+    if (candidate && candidate.id !== entry.id && candidate.mode === entry.mode
+      && appendOnly.has(path) && regular(candidate) && !(pins.length && path === '.gitmodules')) {
+      if (isPureAppend(before, await git.blob(candidate))) appendedFiles.push(path);
       else changed.push(path);
     }
   }
@@ -95,7 +109,7 @@ export async function checkProtectedFiles(
     sourceChanged ??= [...new Set([...baseTree.keys(), ...headTree.keys()])].some((path) => {
       const before = baseTree.get(path);
       const after = headTree.get(path);
-      return before?.id !== after?.id && regular((after ?? before)!) && isSourcePath(path)
+      return before?.id !== after?.id && regular((after ?? before)!) && !isReferencePath(path) && isSourcePath(path)
         && !appendOnly.has(path) && !matchesRunner(path) && !matchesExplicit(path);
     });
     return sourceChanged;
@@ -107,6 +121,7 @@ export async function checkProtectedFiles(
       continue;
     }
     const explicit = prefixes.filter((prefix) => path === prefix || path.startsWith(`${prefix}/`));
+    if (isReferencePath(path) && testFiles.test(path) && !explicit.length && !appendOnly.has(path)) continue;
     const config = isVerificationConfig(path);
     const ordinary = !config && !dependencyPath.test(path) && regular(entry)
       && explicit.every((prefix) => path !== prefix && testDirectories.test(`${prefix}/`));
