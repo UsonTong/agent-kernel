@@ -167,6 +167,99 @@ test('rejects each inactive mailbox terminal state before adopting a handle', as
 
 const inactiveMailbox = new OrcaCommandError('invalid_argument', 'The coordinator terminal has no stable pane identity.');
 const replacementMailbox = { command: 'terminal create', reply: { terminal: { handle: 'term_replacement' } } };
+const runMismatch = new OrcaCommandError('consumer_fenced', 'This caller is bound to Run run_new, not Run run_old. Nothing changed.');
+
+test('cross-Run peek orders unread worker mail and remembers the mismatch until the mailbox closes', async () => {
+  const payload = { taskId: 'task_old', dispatchId: 'ctx_old' };
+  const inbox: Step = {
+    command: 'orchestration inbox',
+    inspect: (args) => assert.deepEqual(args, [
+      'orchestration', 'inbox', '--terminal', 'run:run_old', '--limit', '100', '--full', '--json',
+    ]),
+    reply: { messages: [
+      { id: 'done', type: 'worker_done', read: 0, sequence: 30, payload: JSON.stringify(payload) },
+      { id: 'read', type: 'question', read: 1, handled: false, sequence: 25, payload },
+      { id: 'status', type: 'status', read: 0, sequence: 24, payload },
+      { id: 'answered', type: 'question', handled: true, sequence: 23, payload },
+      { id: 'question', type: 'question', read: 0, sequence: 20, subject: 'Question', body: 'Body', payload },
+      { id: 'malformed', type: 'worker_done', read: 0, sequence: 15, payload: '{invalid' },
+      { id: 'escalation', type: 'escalation', handled: false, sequence: 10, payload },
+    ] },
+  };
+  const { adapter, runner } = adapterFor([
+    mailbox, { command: 'orchestration check', reply: runMismatch }, inbox, inbox,
+    { command: 'terminal close', reply: {} }, replacementMailbox,
+    { command: 'orchestration check', reply: { messages: [] },
+      inspect: (args) => assert.equal(argument(args, '--terminal'), 'term_replacement') },
+  ]);
+  const events = await adapter.peekRunMessages('run_old');
+  assert.deepEqual(events.map(({ id }) => id), ['escalation', 'question', 'done']);
+  assert.deepEqual(events[2]?.payload, payload);
+  assert.equal(events[1]?.subject, 'Question');
+  assert.equal(events[1]?.body, 'Body');
+  assert.deepEqual(await adapter.peekRunMessages('run_old'), events);
+  await adapter.closeMailboxTerminal();
+  assert.deepEqual(await adapter.peekRunMessages('run_old'), []);
+  runner.assertFinished();
+});
+
+test('cross-Run poll retries inbox until its dispatch appears and reverses rows without a sequence', async () => {
+  const other = { id: 'other', type: 'worker_done', read: 0, payload: { dispatchId: 'ctx_other' } };
+  const target = (id: string) => ({ id, type: 'question', read: 0, payload: { dispatchId: 'ctx_target' } });
+  const { adapter, runner } = adapterFor([
+    mailbox,
+    { command: 'orchestration check', reply: runMismatch, inspect: (args) => assert.ok(args.includes('--wait')) },
+    { command: 'orchestration inbox', reply: { messages: [other] } },
+    { command: 'orchestration inbox', reply: { messages: [target('newest'), other, target('oldest')] } },
+  ]);
+  assert.deepEqual((await adapter.pollEvents('run_old', 'ctx_target', 500)).map(({ id }) => id), ['oldest', 'newest']);
+  runner.assertFinished();
+});
+
+test('ambiguous Run mismatch results are surfaced without retry', async () => {
+  for (const failure of [{ timedOut: true }, { response: { ok: true } }]) {
+    const error = new OrcaCommandError(runMismatch.code, runMismatch.message, failure);
+    const { adapter, runner } = adapterFor([mailbox, { command: 'orchestration check', reply: error }]);
+    await assert.rejects(adapter.peekRunMessages('run_old'), error);
+    runner.assertFinished();
+  }
+});
+
+test('reply recovers the inactive mailbox and answers a different Run through a temporary coordinator', async () => {
+  const { adapter, runner } = adapterFor([
+    mailbox, { command: 'orchestration reply', reply: inactiveMailbox }, replacementMailbox,
+    { command: 'orchestration reply', reply: runMismatch },
+    { command: 'terminal create', reply: { terminal: { handle: 'term_temporary' } } },
+    { command: 'orchestration run-use', reply: {}, inspect: (args) => assert.deepEqual(args, [
+      'orchestration', 'run-use', '--id', 'run_old', '--from', 'term_temporary', '--json',
+    ]) },
+    { command: 'orchestration reply', reply: { replied: true }, inspect: (args) => assert.deepEqual(args, [
+      'orchestration', 'reply', '--from', 'term_temporary', '--id', 'msg_old', '--body', 'Answer', '--run', 'run_old', '--json',
+    ]) },
+    { command: 'terminal close', reply: {}, inspect: (args) => assert.equal(argument(args, '--terminal'), 'term_temporary') },
+  ]);
+  assert.deepEqual(await adapter.replyToMessage('msg_old', 'Answer'), { replied: true });
+  assert.equal(argument(runner.calls[3]!, '--from'), 'term_replacement');
+  assert.equal(await adapter.mailboxTerminalHandle(), 'term_replacement');
+  runner.assertFinished();
+});
+
+test('dispatch mail closes its temporary coordinator even if the cross-Run send fails', async () => {
+  const rejected = new OrcaCommandError('dispatch_inactive', 'Dispatch settled');
+  const { adapter, runner } = adapterFor([
+    mailbox, { command: 'orchestration send', reply: runMismatch },
+    { command: 'terminal create', reply: { terminal: { handle: 'term_temporary' } } },
+    { command: 'orchestration run-use', reply: {} },
+    { command: 'orchestration send', reply: rejected, inspect: (args) => {
+      assert.equal(argument(args, '--from'), 'term_temporary');
+      assert.equal(argument(args, '--run'), 'run_old');
+      assert.equal(argument(args, '--to'), 'dispatch:ctx_old');
+    } },
+    { command: 'terminal close', reply: {}, inspect: (args) => assert.equal(argument(args, '--terminal'), 'term_temporary') },
+  ]);
+  await assert.rejects(adapter.sendToDispatch('ctx_old', 'Subject', 'Body'), rejected);
+  runner.assertFinished();
+});
 
 test('concurrent peek and poll failures rebuild the adopted mailbox once in its original worktree', async () => {
   const check = (handle: string) => (args: readonly string[]) => assert.equal(argument(args, '--terminal'), handle);
