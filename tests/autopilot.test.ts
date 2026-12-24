@@ -505,6 +505,34 @@ function makeOrigin(root: string, mirror: string) {
   return { repoPath, origin, projectOrigins: new Map([['p1', origin]]) };
 }
 
+test('explicit baseRef starts the worktree and verifies against the same release commit', async (t) => {
+  const f = fixture(t);
+  const { repoPath, projectOrigins } = makeOrigin(f.root, f.repo);
+  git(repoPath, 'switch', '-c', 'release');
+  const base = commitFiles(repoPath, { 'tests/app.test.mjs': testSource + '// release baseline\n' }, 'release test update');
+  git(repoPath, 'switch', 'main');
+  const api = new KernelApiService(f.ledger, undefined, undefined, { projectOrigins });
+  for (const baseRef of ['--help', 'release branch', 'a..b', 'a~1', 'a@{0}', 'a\\b', 'missing-ref']) {
+    assert.throws(() => api.enqueueTask({ id: 'invalid-ref', projectId: 'p1', title: 'Invalid ref', baseRef }), /baseRef/);
+  }
+  assert.equal(f.ledger.db.prepare("SELECT id FROM tasks WHERE id='invalid-ref'").get(), undefined);
+  api.enqueueTask({ id: 'release-work', projectId: 'p1', title: 'Release work', baseRef: 'release' });
+  const autopilot = f.make(f.orca, { projectOrigins });
+  await pass(autopilot);
+  const dispatchId = 'ctx_1';
+  assert.equal(f.orca.authorStarts()[0]?.baseBranch, base);
+  assert.equal(git(f.orca.worktrees.get(dispatchId)!, 'rev-parse', 'HEAD'), base);
+  assert.equal(git(f.repo, 'rev-parse', 'HEAD'), f.baseCommit);
+  const commit = f.orca.commit(dispatchId, { 'src/app.mjs': fixedSource });
+  f.orca.post(dispatchId, 'worker_done', `COMMIT=${commit}`);
+  await pass(autopilot);
+  assert.deepEqual(f.status('release-work'), { status: 'done', reworkCount: 0, verdict: 'verified' });
+  const events = f.ledger.queryEvents({ taskId: 'release-work' });
+  const verified = events.find((event) => event.eventType === 'task.verification_started')?.payload as Record<string, unknown>;
+  assert.equal(verified.baseCommit, base);
+  assert.equal(verified.headCommit, commit);
+});
+
 test('syncs the original integration ref without changing its checkout or refs and uses the local branch before its fallback', async (t) => {
   const f = fixture(t);
   const { origin, repoPath } = makeOrigin(f.root, f.repo);

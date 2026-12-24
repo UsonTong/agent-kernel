@@ -250,6 +250,19 @@ test('zero-config 1-line project registration and idempotent project_rules API/M
   assert.ok(ledger.queryEvents().some((e) => e.eventType === 'project.rule_deleted'));
 });
 
+test('coding brief delegates full regression to the kernel for standard and guarded workflows', () => {
+  for (const workflowMode of ['v0_direct', 'v1_standard', 'v2_guarded'] as const) {
+    const brief = buildWorkerBrief({
+      taskId: 'task', title: 'Add endpoint', spec: parseTaskSpec({ workflowMode }, 'Add endpoint'),
+      projectName: 'project', defaultBranch: 'main', branch: 'task-branch', contract: { commands: [] },
+    });
+    const expected = workflowMode !== 'v0_direct';
+    assert.equal(brief.includes('精准单测、类型检查或目标文件测试'), expected);
+    assert.equal(brief.includes('严禁在工位重跑整仓全量回归测试'), expected);
+    assert.equal(brief.includes('verifying 关口仅运行一次'), expected);
+  }
+});
+
 test('AgentAdapter enforces Grok ban, subtask depth <= 3, explicit model/effort resolution, and protocol-specific steer/cancel', async (t) => {
   const dir = mkdtempSync(join(process.cwd(), '.test-tmp-v2-adapter-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

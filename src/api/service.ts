@@ -2,7 +2,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { ZodError } from 'zod';
+import { checkTaskBaseRef, type ProjectOrigin } from '../autopilot/origin.js';
 import { ProcessRegistry } from '../control/process-registry.js';
+import { isTaskBaseRef } from '../handoff/base-ref.js';
+import { KernelGit } from '../handoff/git.js';
 import type { JsonValue } from '../ledger/events.js';
 import type { Ledger } from '../ledger/ledger.js';
 import { writeTransaction } from '../ledger/transaction.js';
@@ -36,6 +39,7 @@ import { appendProjectRule, deleteProjectRule, listProjectRules, loadWorkflowMd 
 import type { AcceptanceContract, NewTestRunner, TestIdentity, VerifyProfile } from '../verify/contract.js';
 import { isPinnedDependencyLink, isRepoPath } from '../verify/git.js';
 import { validateNewTestRunner } from '../verify/new-test-runners.js';
+import { verifyLimits } from '../verify/slots.js';
 import { testKey, vitestReporterArg } from '../verify/vitest-baseline.js';
 
 export class ApiError extends Error {
@@ -348,6 +352,7 @@ export interface KernelApiHooks {
   policyUpdated?: (policy: KernelPolicy) => void;
   deliverSteer?: (request: SteerDispatchRequest) => Promise<{ delivered: boolean; detail?: string }>;
   cancelDispatch?: (request: CancelDispatchRequest) => Promise<void>;
+  projectOrigins?: ReadonlyMap<string, ProjectOrigin>;
 }
 
 export class KernelApiService {
@@ -387,7 +392,8 @@ export class KernelApiService {
       planRequests[String(status)] = Number(count);
     }
     const schedulerLimits = this.hooks.getSchedulerLimits?.() ?? this.scheduler.limits();
-    return { status: 'ok', runtimeMode: this.runtimeMode, platform: process.platform, planRequests, now: new Date().toISOString(), ...counts, autopilotProjects, projects: activeProjects, schedulerLimits };
+    return { status: 'ok', runtimeMode: this.runtimeMode, platform: process.platform, planRequests, now: new Date().toISOString(),
+      ...counts, autopilotProjects, projects: activeProjects, schedulerLimits, verifyLimits: verifyLimits() };
   }
 
   triggerAutopilot(data: Record<string, unknown> = {}) {
@@ -409,6 +415,7 @@ export class KernelApiService {
     const mode = data.mode === undefined ? 'auto' : data.mode;
     if (mode !== 'auto' && mode !== 'grill') throw new ApiError(400, 'Invalid mode');
     const maxRounds = integer(data.maxRounds ?? 5, 'maxRounds', mode === 'grill' ? 2 : 1, 20);
+    const baseRef = this.validateBaseRef(projectId, data.baseRef);
     const id = randomUUID();
     const now = Date.now();
     const result = writeTransaction(this.ledger.db, () => {
@@ -417,7 +424,7 @@ export class KernelApiService {
       }
       this.ledger.db.prepare(`INSERT INTO plan_requests(id,project_id,prompt,mode,max_rounds,created_at,updated_at)
         VALUES (?,?,?,?,?,?,?)`).run(id, projectId, prompt, mode, maxRounds, now, now);
-      requestEvent(this.ledger, id, now, 'request.submitted', { projectId, mode, maxRounds });
+      requestEvent(this.ledger, id, now, 'request.submitted', { projectId, mode, maxRounds, ...(baseRef ? { baseRef } : {}) });
       return this.getRequest(id);
     });
     this.notify();
@@ -733,7 +740,23 @@ export class KernelApiService {
     });
   }
 
-  private normalizeTaskSpecInput(data: Record<string, unknown>, projectId: string, waveRole?: 'intermediate' | 'join'): {
+  private validateBaseRef(projectId: string, value: unknown, workspaceKind?: WorkspaceKind): string | undefined {
+    if (value === undefined) return undefined;
+    if (!isTaskBaseRef(value)) throw new ApiError(400, 'Invalid baseRef');
+    if (workspaceKind === 'scratch') throw new ApiError(400, 'baseRef requires a Git worktree');
+    const project = this.ledger.db.prepare('SELECT repo_path FROM projects WHERE id=?').get(projectId);
+    if (!project) throw new ApiError(404, 'Project not found');
+    const repo = String(project.repo_path);
+    try {
+      checkTaskBaseRef(new KernelGit(repo), repo, value, this.hooks.projectOrigins?.get(projectId));
+    } catch {
+      throw new ApiError(400, `Could not resolve baseRef ${value} to a commit`);
+    }
+    return value;
+  }
+
+  private normalizeTaskSpecInput(data: Record<string, unknown>, projectId: string, waveRole?: 'intermediate' | 'join',
+    defaultBaseRef?: string): {
     specJson: string;
     dependsOn: string[];
     joinPolicy: JoinPolicy;
@@ -758,6 +781,13 @@ export class KernelApiService {
       workspaceKind = rawWorkspaceKind;
     } else if (projectId === ADHOC_PROJECT_ID) {
       workspaceKind = 'scratch';
+    }
+    const specBaseRef = rawSpec !== null && typeof rawSpec === 'object' && !Array.isArray(rawSpec)
+      ? (rawSpec as Record<string, unknown>).baseRef : undefined;
+    const baseRef = this.validateBaseRef(projectId, data.baseRef !== undefined ? data.baseRef
+      : specBaseRef !== undefined ? specBaseRef : defaultBaseRef, workspaceKind);
+    if (baseRef && (rawSpec === null || typeof rawSpec !== 'object' || Array.isArray(rawSpec))) {
+      throw new ApiError(400, 'baseRef requires an object spec');
     }
 
     const rawCwd = data.cwd ?? (rawSpec && typeof rawSpec === 'object' && !Array.isArray(rawSpec)
@@ -787,6 +817,7 @@ export class KernelApiService {
     }
     if (rawSpec !== null && typeof rawSpec === 'object' && !Array.isArray(rawSpec)) {
       const specRecord = { ...(rawSpec as Record<string, unknown>) };
+      if (baseRef) specRecord.baseRef = baseRef;
       if (waveRole) specRecord.waveRole = waveRole;
       else delete specRecord.waveRole;
       if (waveRole === 'join') workflowMode ??= 'v2_guarded';
@@ -863,6 +894,14 @@ export class KernelApiService {
 
   enqueueTask(data: Record<string, unknown>) {
     const id = data.id === undefined ? randomUUID() : stringField(data, 'id', 200);
+    const rawSupersedes = data.supersedesTaskIds;
+    if (rawSupersedes !== undefined && (!Array.isArray(rawSupersedes) || rawSupersedes.some((value) => typeof value !== 'string'))) {
+      throw new ApiError(400, 'Invalid supersedesTaskIds');
+    }
+    const supersedes = [...new Set<string>(rawSupersedes ?? [])].filter((oldId) => oldId.trim() && oldId !== id);
+    const reason = `superseded_by:${id}`;
+    const superseded = new Set<string>();
+    const active: string[] = [];
     const projectId = data.projectId === undefined ? ADHOC_PROJECT_ID : stringField(data, 'projectId', 200);
     const title = stringField(data, 'title', 500);
     const { specJson: spec, dependsOn, joinPolicy } = this.normalizeTaskSpecInput(data, projectId);
@@ -885,12 +924,42 @@ export class KernelApiService {
         }));
         addTaskEdges(this.ledger.db, edges, now);
       }
+      for (const oldId of supersedes) {
+        const status = this.ledger.db.prepare('SELECT status FROM tasks WHERE id=?').get(oldId)?.status;
+        if (status === 'queued' || status === 'rework_queued' || status === 'paused') {
+          // A paused or requeued task may still have a dispatch to stop.
+          if (this.processRegistry.getByTask(oldId).length || this.taskExecutionContext(oldId).activeDispatch) {
+            active.push(oldId);
+          } else {
+            this.state.forceCancelTask(oldId, { reason, nowMs: now,
+              receipt: { terminatedPids: [], indexLockCleaned: false, worktreePreserved: true, elapsedMs: 0 } });
+            superseded.add(oldId);
+          }
+        } else if (status === 'claimed' || status === 'running' || status === 'verifying' || status === 'needs_decision') {
+          active.push(oldId);
+        }
+      }
       const task = this.ledger.db.prepare(`SELECT ${taskFields} FROM tasks WHERE id=?`).get(id)!;
       return { ...task, spec: jsonColumn(task.spec), verdictEvidence: null, ...this.enrichTaskDag(task) };
     });
-    this.notify();
-    this.hooks.taskEnqueued?.();
-    return result;
+    const finish = (failed: string[] = []) => {
+      this.notify();
+      this.hooks.taskEnqueued?.();
+      return { ...result, ...(rawSupersedes !== undefined ? { supersededTaskIds: supersedes.filter((oldId) => superseded.has(oldId)) } : {}),
+        ...(failed.length ? { supersedeFailedTaskIds: failed } : {}) };
+    };
+    if (!active.length) return finish();
+    return Promise.all(active.map(async (oldId) => {
+      try {
+        await this.withTaskCancellation(oldId, () => this.cancelOneTask(oldId, reason));
+        superseded.add(oldId);
+      } catch (error) {
+        // A task can finish while its process is being stopped.
+        if (error instanceof InvalidStateTransitionError) return null;
+        return oldId;
+      }
+      return null;
+    })).then((failed) => finish(failed.filter((oldId) => oldId !== null)));
   }
 
   spawnSubtasks(parentId: string, data: Record<string, unknown>) {
@@ -950,6 +1019,8 @@ export class KernelApiService {
     }
     const batchId = data.batchId === undefined ? `batch-${randomUUID()}` : stringField(data, 'batchId', 200);
     const now = Date.now();
+    const baseRef = data.baseRef;
+    if (baseRef !== undefined && !isTaskBaseRef(baseRef)) throw new ApiError(400, 'Invalid baseRef');
 
     const result = writeTransaction(this.ledger.db, () => {
       if (projectId === ADHOC_PROJECT_ID) {
@@ -974,7 +1045,8 @@ export class KernelApiService {
         if (this.ledger.db.prepare('SELECT 1 FROM tasks WHERE id=?').get(id)) {
           throw new ApiError(409, `Task ${id} already exists`);
         }
-        const { specJson, dependsOn, joinPolicy } = this.normalizeTaskSpecInput(item, itemProjectId, data.joinTask == null ? undefined : 'intermediate');
+        const { specJson, dependsOn, joinPolicy } = this.normalizeTaskSpecInput(item, itemProjectId,
+          data.joinTask == null ? undefined : 'intermediate', baseRef);
         const priority = integer(item.priority ?? 0, 'priority', -Number.MAX_SAFE_INTEGER);
         const maxRework = integer(item.maxRework ?? 2, 'maxRework', 0);
         this.state.enqueue({ id, projectId: itemProjectId, title, spec: specJson, priority, maxRework,
@@ -999,7 +1071,7 @@ export class KernelApiService {
         if (this.ledger.db.prepare('SELECT 1 FROM tasks WHERE id=?').get(joinTaskId)) {
           throw new ApiError(409, `Task ${joinTaskId} already exists`);
         }
-        const { specJson, dependsOn, joinPolicy } = this.normalizeTaskSpecInput(joinObj, joinProjectId, 'join');
+        const { specJson, dependsOn, joinPolicy } = this.normalizeTaskSpecInput(joinObj, joinProjectId, 'join', baseRef);
         const priority = integer(joinObj.priority ?? 0, 'priority', -Number.MAX_SAFE_INTEGER);
         const maxRework = integer(joinObj.maxRework ?? 2, 'maxRework', 0);
         this.state.enqueue({ id: joinTaskId, projectId: joinProjectId, title: joinTitle, spec: specJson, priority, maxRework,
@@ -1190,10 +1262,14 @@ export class KernelApiService {
   async cancelTask(id: string, data: Record<string, unknown> = {}) {
     const reason = data.reason === undefined ? 'Cancelled by operator' : stringField(data, 'reason').trim();
     if (!reason || reason.length > 4000 || reason.includes('\0')) throw new ApiError(400, 'Invalid reason');
+    return this.withTaskCancellation(id, () => this.cancelTaskGroup(id, reason));
+  }
+
+  private async withTaskCancellation<T>(id: string, cancel: () => Promise<T>): Promise<T> {
     if (this.cancellingTasks.has(id)) throw new ApiError(409, 'Task cancellation is already in progress');
     this.cancellingTasks.add(id);
     try {
-      return await this.cancelTaskGroup(id, reason);
+      return await cancel();
     } finally {
       this.cancellingTasks.delete(id);
     }

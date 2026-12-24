@@ -13,6 +13,12 @@ export const requestFields = `id,project_id AS projectId,prompt,mode,status,roun
   decision_card_id AS decisionCardId,enqueued_task_ids_json AS enqueuedTaskIds,summary,error,
   created_at AS createdAt,updated_at AS updatedAt`;
 
+export function requestBaseRef(ledger: Ledger, requestId: string): string | undefined {
+  const row = ledger.db.prepare(`SELECT json_extract(payload_json, '$.baseRef') AS baseRef FROM events
+    WHERE entity_type='request' AND entity_id=? AND event_type='request.submitted' ORDER BY seq LIMIT 1`).get(requestId);
+  return typeof row?.baseRef === 'string' ? row.baseRef : undefined;
+}
+
 export function requestRow(row: Record<string, unknown>) {
   return { ...row, id: String(row.id), status: String(row.status), round: Number(row.round),
     decisionCardId: row.decisionCardId as string | null, enqueuedTaskIds: JSON.parse(String(row.enqueuedTaskIds)) as string[] };
@@ -63,7 +69,7 @@ export function fenced<T>(ledger: Ledger, request: RequestLease, now: number, op
   });
 }
 
-function serializePlannedTaskSpec(task: PlannedTask, waveRole?: 'intermediate' | 'join'): string {
+function serializePlannedTaskSpec(task: PlannedTask, baseRef: string | undefined, waveRole?: 'intermediate' | 'join'): string {
   const spec: Record<string, unknown> = {
     kind: task.kind,
     goal: task.goal,
@@ -71,6 +77,7 @@ function serializePlannedTaskSpec(task: PlannedTask, waveRole?: 'intermediate' |
     constraints: task.constraints,
   };
   if (task.ownedPaths !== undefined) spec.ownedPaths = task.ownedPaths;
+  if (baseRef !== undefined) spec.baseRef = baseRef;
   const workflowMode = task.workflowMode ?? (waveRole === 'join' ? 'v2_guarded' : undefined);
   if (workflowMode) spec.workflowMode = workflowMode;
   const verifyProfile = task.verifyProfile ?? (waveRole === 'intermediate' ? 'fast'
@@ -109,6 +116,7 @@ function enqueuePlannedTasks(
 ): SettledPlanMeta {
   const state = new TaskStateMachine(ledger);
   const wavePlan = isWaveStructuredPlan(result);
+  const baseRef = requestBaseRef(ledger, requestId);
 
   // Single task with no joinTask: direct standalone enqueue, zero join overhead.
   if (result.tasks.length === 1 && !result.joinTask) {
@@ -118,7 +126,7 @@ function enqueuePlannedTasks(
       id: taskId,
       projectId,
       title: single!.title,
-      spec: serializePlannedTaskSpec(single!),
+      spec: serializePlannedTaskSpec(single!, baseRef),
       priority: 0,
       maxRework: 2,
     }, now);
@@ -134,7 +142,7 @@ function enqueuePlannedTasks(
         id: taskId,
         projectId,
         title: task.title,
-        spec: serializePlannedTaskSpec(task),
+        spec: serializePlannedTaskSpec(task, baseRef),
         priority: 0,
         maxRework: 2,
       }, now);
@@ -185,7 +193,7 @@ function enqueuePlannedTasks(
       id: node.taskId,
       projectId,
       title: node.task.title,
-      spec: serializePlannedTaskSpec(node.task, wave2.length ? (node.wave === 2 ? 'join' : 'intermediate') : undefined),
+      spec: serializePlannedTaskSpec(node.task, baseRef, wave2.length ? (node.wave === 2 ? 'join' : 'intermediate') : undefined),
       priority: 0,
       maxRework: 2,
       ...(fanoutParentId ? { fanoutParentId } : {}),

@@ -1,3 +1,4 @@
+import { resolveWorkflowMode } from '../v2/workflow-modes.js';
 import type { AcceptanceContract } from '../verify/contract.js';
 import { allowsReadOnlyDelivery, type TaskSpec } from './spec.js';
 import { complexBrief, tokenBrief } from './token-budget.js';
@@ -29,6 +30,7 @@ const dynamicFanoutHint = [
   '若进仓勘察后发现改动明确横跨 ≥3 个互不重叠子模块或独立目标且尚未拆单，可调用 `spawn_subtasks`（最多 24 路非重叠 `ownedPaths` 子任务 + 可选 `joinTask`）动态并行扇出，避免单兵串行磨洋工。',
   '小活（≤3 个耦合文件或单模块）直接单兵完成，不要硬拆。',
 ].join('\n');
+const developmentChecks = '开发期只运行与本次改动直接相关的精准单测、类型检查或目标文件测试，控制在秒级到 1 分钟内。严禁在工位重跑整仓全量回归测试。提交后，由内核 verifying 关口仅运行一次适用的验货契约。';
 const sensitive = ['.claude/', '.vscode/', '.mcp.json'];
 
 function commandLine(command: AcceptanceContract['commands'][number]): string {
@@ -53,8 +55,9 @@ export function buildWorkerBrief(input: WorkerBriefInput): string {
     `## Goal\n${spec.goal}`,
     `## Acceptance criteria\n${bullets(spec.acceptance, 'The project acceptance commands below pass on a clean export of your commit.')}`,
     `## Constraints\n${bullets(spec.constraints, 'None beyond the fixed rules.')}`,
-    `## Project acceptance contract\nThe kernel reruns these commands on a clean export of your commit; they must exit 0:\n${
+    `## Project acceptance contract\nThe kernel runs the applicable commands on a clean export of your commit; they must exit 0:\n${
       bullets(contract.commands.map((command) => `\`${commandLine(command)}\``), 'No commands configured.')}`,
+    ...(resolveWorkflowMode(spec) !== 'v0_direct' ? [developmentChecks] : []),
     ...(contract.externalVerification?.length ? [
       `## Checks assigned to the project manager\n${bullets(contract.externalVerification, '')}`,
     ] : []),
@@ -107,6 +110,7 @@ export function buildReworkMessage(input: ReworkFeedbackInput): string {
       commands: c.contract.commands.map(commandLine), external: c.contract.externalVerification,
       protected: c.contract.protectedPaths, delta: input.verdict, next: 'fix-and-independently-verify' })] : []),
     `Kernel acceptance ${input.verdict === 'falsified' ? 'rejected' : 'could not verify'} your delivery (rework ${input.attempt} of ${input.maxRework}).`,
+    ...(c && resolveWorkflowMode(c.spec) !== 'v0_direct' ? [developmentChecks] : []),
     'Reasons:',
     ...input.reasons.map((reason) => `- ${reason}`),
     `Fix these on branch \`${input.branch}\` with a new commit. Preserve baseline tests and other protected files, and ensure acceptance runs and passes any new tests. Do not merge or push.`,

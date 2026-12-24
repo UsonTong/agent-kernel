@@ -36,7 +36,7 @@ import { passedCommand } from '../verify/vitest-baseline.js';
 import { pruneManagedWorktrees } from '../reconcile/worktree-cleanup.js';
 import { buildReworkMessage, buildWorkerBrief } from './brief.js';
 import { projectModels, readModelSettings } from './model-settings.js';
-import { BranchDeliveryError, deliverVerifiedBranch, importHostBranch, syncProjectBaseline, type ProjectOrigin } from './origin.js';
+import { BranchDeliveryError, deliverVerifiedBranch, importHostBranch, prepareTaskBase, syncProjectBaseline, type ProjectOrigin } from './origin.js';
 import { DEFAULT_REVIEWER_EXCLUDE, DEFAULT_WORKER_START_TIMEOUT_MS } from './config.js';
 import { resolveProjectList, type AutopilotProjectList } from './projects.js';
 import { applySameProviderNotice, createOrcaReviewer, type ReviewContext, type ReviewSettlementInfo } from './reviewer.js';
@@ -1005,7 +1005,7 @@ export class Autopilot {
     const origin = this.options.projectOrigins?.get(task.projectId);
     const remote = !this.isLocalEnvironment(task.executionEnvironment);
     let baseline: Awaited<ReturnType<typeof syncProjectBaseline>> | undefined;
-    if (origin) {
+    if (origin && !spec.baseRef) {
       try {
         const synced = await syncProjectBaseline(task.repoPath, task.defaultBranch, origin, this.options.tempRoot);
         baseline = synced;
@@ -1028,7 +1028,17 @@ export class Autopilot {
       }
     }
     try {
-      const baseCommit = baseline?.commit ?? previous?.baseCommit ?? await withKernelGit(this.options.tempRoot, (git) =>
+      const explicitBase = spec.baseRef
+        ? previous?.baseCommit ?? await prepareTaskBase(task.repoPath, spec.baseRef, origin, this.options.tempRoot)
+        : undefined;
+      if (explicitBase && !previous) baseBranch = explicitBase;
+      if (explicitBase && previous) {
+        const prior = remote && origin ? await importHostBranch(task.repoPath, origin, previous.branch, this.options.tempRoot)
+          : 'refs/heads/' + previous.branch;
+        const containsBase = await withKernelGit(this.options.tempRoot, (git) => git.isAncestor(task.repoPath, explicitBase, prior));
+        if (!containsBase) throw new Error(`Prior attempt ${previous.branch} does not contain baseRef commit ${explicitBase}`);
+      }
+      const baseCommit = explicitBase ?? baseline?.commit ?? previous?.baseCommit ?? await withKernelGit(this.options.tempRoot, (git) =>
         git.commitOid(task.repoPath, `refs/heads/${task.defaultBranch}`));
       execution.baseCommit = baseCommit;
       writeTransaction(this.ledger.db, () => {
@@ -1142,7 +1152,7 @@ export class Autopilot {
           eventType: 'task.dispatched', payload: { dispatchId: worker.dispatchId, runId: worker.runId ?? null, provider: effectiveProvider,
             model: effectiveModel, effort: effectiveEffort, routeSource: route.source, fallbackFrom: route.fallbackFrom ?? null,
             executionEnvironment: task.executionEnvironment, kind: spec.kind, branch, worktreePath, baseBranch: effectiveBaseBranch,
-            baseCommit: effectiveBaseCommit, attempt, ...(baseline ? { baseline } : {}),
+            baseCommit: effectiveBaseCommit, attempt, ...(baseline ? { baseline } : {}), ...(spec.baseRef ? { baseRef: spec.baseRef } : {}),
             ...(adopted ? { adopted: true, adoptedFromExecutionId: adopted.previous.executionId, adoptedFromFencingToken: adopted.previous.executionToken } : {}) } });
       });
       if (this.isLocalEnvironment(task.executionEnvironment)) {
@@ -2022,28 +2032,37 @@ export class Autopilot {
         ? host.inspect(worktreePath).then(info => info.head === headCommit && info.clean)
         : withKernelGit(this.options.tempRoot, async git =>
           await git.commitOid(worktreePath, 'HEAD') === headCommit && await git.isClean(worktreePath))).catch(() => false);
-      result = await verifyCommit({ repoPath: host ? task.repoPath : worktreePath, baseCommit, headCommit, contract,
-        projectId: task.projectId, policy: activePolicy, processRegistry: this.processRegistry, taskId,
-        ledger: this.ledger, executionId: execution.executionId,
-        attempt: Math.max(1, (summary.attempt ?? 1) + task.reworkCount),
-        ...(this.options.onError ? { onTelemetryError: this.options.onError } : {}),
-        ...(readOnly && headCommit !== baseCommit ? { workflowMode: 'v2_guarded' as const } : {
-          ...(spec.workflowMode ? { workflowMode: spec.workflowMode } : {}),
-          ...(spec.waveRole ? { waveRole: spec.waveRole } : {}),
-        }),
-        cleanReadOnlySubmission,
-        ...(host ? { executeClean: async (commit, commands, tests, dependencySnapshotBase) => {
-          try { return await host.accept(worktreePath, commit, commands, tests, dependencySnapshotBase); }
-          catch (error) {
-            const first = commands[0]!;
-            return [{ file: first.file, args: [...(first.args ?? [])], cwd: first.cwd ?? '.', timedOut: false,
-              exitCode: null, error: message(error), stdoutTail: '', stderrTail: '' }];
-          }
-        } } : {}),
-        authorProvider: execution.provider, reviewerProvider, verifyProfile,
-        ...(allowSameProviderReview ? { allowSameProviderReview: true } : {}),
-        ...(reviewer ? { reviewer } : {}),
-        ...(this.options.tempRoot ? { tempRoot: this.options.tempRoot } : {}) });
+      const latest = this.task(taskId);
+      if (latest.status !== 'verifying' || latest.fencingToken !== task.fencingToken || latest.leaseOwner !== this.ownerId) return;
+      const abortController = new AbortController();
+      const unregister = this.processRegistry.register({ taskId, kind: 'verify', abortController });
+      try {
+        result = await verifyCommit({ signal: abortController.signal, repoPath: host ? task.repoPath : worktreePath, baseCommit, headCommit, contract,
+          projectId: task.projectId, policy: activePolicy, processRegistry: this.processRegistry, taskId,
+          ledger: this.ledger, executionId: execution.executionId,
+          attempt: Math.max(1, (summary.attempt ?? 1) + task.reworkCount),
+          ...(this.options.onError ? { onTelemetryError: this.options.onError } : {}),
+          ...(readOnly && headCommit !== baseCommit ? { workflowMode: 'v2_guarded' as const } : {
+            ...(spec.workflowMode ? { workflowMode: spec.workflowMode } : {}),
+            ...(spec.waveRole ? { waveRole: spec.waveRole } : {}),
+          }),
+          cleanReadOnlySubmission,
+          ...(host ? { executeClean: async (commit, commands, tests, dependencySnapshotBase) => {
+            try { return await host.accept(worktreePath, commit, commands, tests, dependencySnapshotBase, abortController.signal); }
+            catch (error) {
+              const first = commands[0]!;
+              return [{ file: first.file, args: [...(first.args ?? [])], cwd: first.cwd ?? '.', timedOut: false,
+                exitCode: null, error: message(error), stdoutTail: '', stderrTail: '' }];
+            }
+          } } : {}),
+          authorProvider: execution.provider, reviewerProvider, verifyProfile,
+          ...(allowSameProviderReview ? { allowSameProviderReview: true } : {}),
+          ...(reviewer ? { reviewer } : {}),
+          ...(this.options.tempRoot ? { tempRoot: this.options.tempRoot } : {}) });
+      } finally {
+        unregister();
+      }
+      if (abortController.signal.aborted) return;
       result.evidence.review.reviewerProvider = result.evidence.review.status === 'not_run' ? '' : used.provider;
       if (reviewerError && result.evidence.review.status !== 'not_run') result.evidence.review.summary = `Model settings could not be read: ${reviewerError}`;
     }

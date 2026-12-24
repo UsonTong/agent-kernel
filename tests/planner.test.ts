@@ -98,6 +98,21 @@ test('project memory atomically replaces files, returns timestamps and rejects t
   assert.throws(() => writeDoc(docs,'../test','PROFILE','overwrite'));
 });
 
+test('fanout persists the batch baseRef for children and join, with validated task overrides', (t) => {
+  const f = fixture(t);
+  const repo = join(f.root, 'repo');
+  f.git('-C', repo, 'tag', 'release');
+  const commit = f.git('-C', repo, 'rev-parse', 'HEAD').toString().trim();
+  const batch = f.api.fanoutTasks({ projectId: 'test', baseRef: 'release',
+    tasks: [{ title: 'Inherited' }, { title: 'Pinned', baseRef: commit }], joinTask: { title: 'Join' } });
+  const specFor = (id: string) => JSON.parse(String(f.ledger.db.prepare('SELECT spec_json FROM tasks WHERE id=?').get(id)?.spec_json));
+  assert.equal(specFor(batch.taskIds[0]!).baseRef, 'release');
+  assert.equal(specFor(batch.taskIds[1]!).baseRef, commit);
+  assert.equal(specFor(batch.joinTaskId!).baseRef, 'release');
+  assert.throws(() => f.api.fanoutTasks({ projectId: 'test', baseRef: '-bad', tasks: [{ title: 'Invalid' }] }), /baseRef/);
+  assert.throws(() => f.api.submitRequest({ projectId: 'test', prompt: 'Invalid ref', baseRef: 'missing' }), /baseRef/);
+});
+
 test('strict output rejects malformed envelopes, unknown keys, invalid questions, indices and task specs', () => {
   for (const value of [{}, { ...answer, tasks: [] }, { ...clarify, recommended: 0 }, { ...clarify, question: 'English?' },
     { ...clarify, options: ['one'] }, { ...clarify, question: '问'.repeat(140)+'？' }, { ...plan, tasks: [] },
@@ -438,8 +453,12 @@ test('GSD plannerBrief teaches 4 wave rules and small single task keeps zero joi
 test('GSD 3-wave plan atomically persists DAG/fanout lineage, unlocks by wave in Scheduler, and feeds GET /api/tasks', async t => {
   const f = fixture(t);
   f.api.setProjectConcurrency('test', { maxConcurrency: 6 });
-  const id = f.submit();
+  const repo = join(f.root, 'repo');
+  f.git('-C', repo, 'branch', 'release');
+  const release = f.git('-C', repo, 'rev-parse', 'release').toString().trim();
+  const id = f.api.submitRequest({ projectId: 'test', prompt: '用户原话', baseRef: 'release' }).id;
   await f.tick();
+  assert.equal(f.starts[0]?.baseBranch, release);
 
   const wavePlan = {
     action: 'enqueue',
@@ -547,6 +566,7 @@ test('GSD 3-wave plan atomically persists DAG/fanout lineage, unlocks by wave in
     assert.equal(child.dagStatus, 'waiting');
   }
   const specFor = (id: string) => JSON.parse(String(f.ledger.db.prepare('SELECT spec_json FROM tasks WHERE id=?').get(id)?.spec_json));
+  for (const taskId of req.enqueuedTaskIds) assert.equal(specFor(taskId).baseRef, 'release');
   assert.equal(specFor(w0Id).verifyProfile, 'fast');
   assert.equal(specFor(w0Id).waveRole, 'intermediate');
   assert.equal(specFor(String(w2Join.id)).verifyProfile, 'standard');

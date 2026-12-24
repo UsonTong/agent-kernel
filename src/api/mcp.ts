@@ -26,7 +26,7 @@ function tools(service: KernelApiService) {
     }, [], (a) => service.updatePolicy(a)),
     get_project_memory: tool('Read profile, state and decisions', { projectId: str }, ['projectId'],
       a => service.getProjectMemory(stringField(a, 'projectId'))),
-    submit_request: tool('Plan a request, optionally clarifying first', { projectId: str, prompt: str,
+    submit_request: tool('Plan a request, optionally clarifying first, with an optional baseRef for planned tasks', { projectId: str, prompt: str, baseRef: str,
       mode: { type: 'string', enum: ['auto','grill'] }, maxRounds: num }, ['projectId','prompt'], a => service.submitRequest(a)),
     list_requests: tool('List planning requests', { projectId: str, status: str, limit: num }, [], a => service.listRequests(a)),
     get_request: tool('Read a planning request', { requestId: str }, ['requestId'], a => service.getRequest(stringField(a, 'requestId'))),
@@ -65,8 +65,9 @@ function tools(service: KernelApiService) {
     }, [], (a) => service.listTasks({ ...a, compact: a.includeEvidence === true ? false : true })),
     get_task: tool('Read a single task including full verdict evidence', { taskId: str }, ['taskId'],
       (a) => service.getTask(stringField(a, 'taskId'))),
-    enqueue_task: tool('Enqueue a task in a registered project (or built-in adhoc project when omitted)', {
-      id: str, projectId: str, title: str, spec: obj, priority: num, maxRework: num,
+    enqueue_task: tool('Enqueue a task in a registered project (or built-in adhoc project when omitted). Optionally cancel replaced tasks and return the IDs actually cancelled.', {
+      id: str, projectId: str, title: str, spec: obj, priority: num, maxRework: num, baseRef: str,
+      supersedesTaskIds: { type: 'array', items: str, description: 'IDs of active tasks replaced by this task' },
       verifyProfile: { type: 'string', enum: ['standard', 'fast'] },
       workflowMode: { type: 'string', enum: ['v0_direct', 'v1_standard', 'v2_guarded'] },
       workspaceKind: { type: 'string', enum: ['git-worktree', 'scratch', 'host', 'wsl-sandbox'] },
@@ -78,6 +79,7 @@ function tools(service: KernelApiService) {
     fanout_tasks: tool('Atomically create up to 24 parallel subtasks and an optional join task with DAG dependency edges', {
       batchId: str,
       projectId: str,
+      baseRef: str,
       tasks: { type: 'array', items: obj, minItems: 1, maxItems: 24 },
       joinTask: obj,
     }, ['tasks'], (a) => service.fanoutTasks(a)),

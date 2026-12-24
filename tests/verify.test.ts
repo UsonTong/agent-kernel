@@ -13,6 +13,7 @@ import { checkProjectBaseline, missingTestFiles, runCleanCommands } from '../src
 import { dependencyInputsUnchanged, seedDependencySnapshot } from '../src/verify/dependency-snapshot.js';
 import { prepareVitestReporter, readVitestBaseline } from '../src/verify/vitest-baseline.js';
 import { shrinkProjectBaseline } from '../src/verify/project-contract.js';
+import { acquireVerifySlot, verifyLimits } from '../src/verify/slots.js';
 import { Ledger } from '../src/ledger/ledger.js';
 
 const baselineSource = "exports.greet = (input) => input.toLowerCase();\n";
@@ -229,6 +230,44 @@ test('KERNEL_VERIFY_MAX_CONCURRENT limits simultaneous heavy clean verifications
   ]);
   assert.equal(resultsA[0]?.exitCode, 0, JSON.stringify(resultsA));
   assert.equal(resultsB[0]?.exitCode, 0, JSON.stringify(resultsB));
+});
+
+test('verification queues the same project and lets other projects use free global slots', async (t) => {
+  const previousGlobal = process.env.KERNEL_VERIFY_MAX_CONCURRENT;
+  const previousProject = process.env.KERNEL_VERIFY_MAX_PER_PROJECT;
+  t.after(() => {
+    if (previousGlobal === undefined) delete process.env.KERNEL_VERIFY_MAX_CONCURRENT;
+    else process.env.KERNEL_VERIFY_MAX_CONCURRENT = previousGlobal;
+    if (previousProject === undefined) delete process.env.KERNEL_VERIFY_MAX_PER_PROJECT;
+    else process.env.KERNEL_VERIFY_MAX_PER_PROJECT = previousProject;
+  });
+  process.env.KERNEL_VERIFY_MAX_CONCURRENT = '2';
+  for (const invalid of ['0', '-1', '1.5', '1e3', '9007199254740992']) {
+    process.env.KERNEL_VERIFY_MAX_PER_PROJECT = invalid;
+    assert.equal(verifyLimits().maxConcurrentVerifyPerProject, 1);
+  }
+  process.env.KERNEL_VERIFY_MAX_PER_PROJECT = '2';
+  assert.equal(verifyLimits().maxConcurrentVerifyPerProject, 2);
+  delete process.env.KERNEL_VERIFY_MAX_PER_PROJECT;
+
+  const releaseFirst = await acquireVerifySlot('canvas');
+  let secondStarted = false;
+  const second = acquireVerifySlot('canvas').then((release) => {
+    secondStarted = true;
+    return release;
+  });
+  const abort = new AbortController();
+  const cancelled = acquireVerifySlot('canvas', abort.signal);
+  abort.abort();
+  await assert.rejects(cancelled, { name: 'AbortError' });
+
+  const releaseOther = await acquireVerifySlot('hotel', AbortSignal.timeout(2000));
+  assert.equal(secondStarted, false);
+  releaseFirst();
+  const releaseSecond = await second;
+  assert.equal(secondStarted, true);
+  releaseSecond();
+  releaseOther();
 });
 
 async function exportLinkFixture(t: TestContext, target: string, escape = false) {

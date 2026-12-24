@@ -64,4 +64,4 @@ npm.cmd run baseline -- --db "$restored" --limit 20 --json
 
 审批后从最新只读账本用 `--output <已存在的私有目录>` 生成契约请求体与 `concurrency-updates.json`，核对差异。为含已知失败基线的 AIGC 请求补齐 `approval.by` 和 `approval.reason`，再使用现有受认证的 `PUT /api/projects/<id>/contract` 与 `POST /api/projects/<id>/concurrency` 提交变更。应用前保留旧契约与旧并发值用于回退。
 
-本地重验货默认通过 `KERNEL_VERIFY_MAX_CONCURRENT=4`（1..16）限制同时运行的重型干净导出验货数，配合单次验货内 `KERNEL_VERIFY_PARALLEL_MAX=2` 保护 16 核机器在 24 路并发编码时不发生测试进程抖动。可选设置 `KERNEL_VERIFY_PNPM_SNAPSHOT` 为由运维发布的只读目录。子目录按 `<platform>-<arch>-<Node版本>/<基线commit>` 命名，包含在同一平台对该基线执行冻结无脚本安装生成的根和各子包 `node_modules`，保留相对链接与工作区布局。仅发布完整、可迁移、不会嵌入基线工作区源码的安装快照。内核复制或写时复制到验货导出，依赖输入变化、快照缺失或无效时照常安装。
+重验货受全局 `KERNEL_VERIFY_MAX_CONCURRENT=4`（1..16）和项目级 `KERNEL_VERIFY_MAX_PER_PROJECT=1`（正整数）限制。可在 `/health` 的 `verifyLimits` 核对生效值。等待名额期间验货命令尚未启动计时。单次本地验货内的并行组由 `KERNEL_VERIFY_PARALLEL_MAX=2` 控制。可选设置 `KERNEL_VERIFY_PNPM_SNAPSHOT` 为由运维发布的只读目录。子目录按 `<platform>-<arch>-<Node版本>/<基线commit>` 命名，包含在同一平台对该基线执行冻结无脚本安装生成的根和各子包 `node_modules`，保留相对链接与工作区布局。仅发布完整、可迁移、不会嵌入基线工作区源码的安装快照。内核复制或写时复制到验货导出，依赖输入变化、快照缺失或无效时照常安装。

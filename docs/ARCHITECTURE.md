@@ -32,7 +32,10 @@ Orca 邮箱重建后，适配器按邮箱缓存 Run 绑定拒绝，直接从目�
 - 有合龙的波次默认中间任务用 `fast`，仍执行敏感路径、基线和确定性验收。合龙默认用 `v2_guarded` 执行重构建与独立审查。单兵任务沿用风险升档。原生 Android / iOS 强类型对接归 `backend`。
 - 调研任务及显式只读的 `v0_direct` 任务在工作树干净且 HEAD 等于基线时可以零提交结案。新增测试需要真实的逐文件通过证据，Gradle 结果按独立模块归属。
 - Windows 调和只轮询已配置的执行环境，并对终态和被覆盖的受管工作树使用长路径清理，保护活动工作区与主检出并避开目录联接。磁盘余量低于 `KERNEL_MIN_FREE_DISK_GB`（默认 5 GiB）时按卷暂缓派单并去重告警，空间恢复后自动继续。
-- 项目并发、默认并发策略与单厂商默认上限放宽至 24（单厂商硬上限 64）；全局编码与待决积压默认各 48，项目名额覆盖验收与审查。本地重验货按 `KERNEL_VERIFY_MAX_CONCURRENT`（默认 4）限流防多核抖动。调低项目配额后等待在途任务释放。同一项目内重叠的 `ownedPaths` 互斥，同名 `resourceLock`/`resourceLocks` 跨项目互斥。
+- 项目并发、默认并发策略与单厂商默认上限放宽至 24（单厂商硬上限 64）。全局编码与待决积压默认各 48，项目名额覆盖验收与审查。验货命令同时受 `KERNEL_VERIFY_MAX_CONCURRENT`（默认 4）和 `KERNEL_VERIFY_MAX_PER_PROJECT`（默认 1，接受正整数）限制，`/health` 的 `verifyLimits` 显示生效值。等待名额的任务保持续租，命令启动后才计时。调低项目配额后等待在途任务释放。同一项目内重叠的 `ownedPaths` 互斥，同名 `resourceLock`/`resourceLocks` 跨项目互斥。
+- 使用统一验货的非 `v0_direct` 编码工位只运行精准自测，内核在提交后执行适用的验货契约。
+- `POST /api/tasks` 和 MCP `enqueue_task` 可用 `supersedesTaskIds` 声明被新单替代的任务，响应返回实际取消的 `supersededTaskIds`。取消事件记录 `superseded_by:<newTaskId>`。规划请求可能仅答疑或生成多项交付任务，替代关系应由明确入队的任务声明。
+- `enqueue_task`、`fanout_tasks` 和 `submit_request` 支持 `baseRef`。扇出和规划产生的子任务与合龙任务继承该值。内核在主仓解析分支、标签或提交，首派用完整提交 ID 创建工作树并记录为验货基准。后续尝试沿用已记录的基准。任务规格与规划提交事件保存 `baseRef`。
 - 实时模型设置可选 `xhigh`。Orca 明确拒收该 effort 时，`OrcaAdapter` 降为 `high` 重试一次。
 - 任务连续失联回收默认 3 次挂卡，继续重试须明确清零；Planner 同轮连续失败或卡顿默认 3 次结案。
 - 代码和 Scratch worker 默认 20 分钟无进度即停止续租，核对 Orca 身份、回执和进度后执行 stall 止损。

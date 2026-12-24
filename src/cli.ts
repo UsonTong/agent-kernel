@@ -121,7 +121,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   const startupSummary = autopilot ? startupProjectIds : [];
   const api = createKernelApiServer({ ledger, scheduler, token, port, host: nativeConfig.host, onError, autopilotProjects,
     policyStore, processRegistry, runtimeMode: nativeConfig.runtimeMode,
-    hooks: { taskEnqueued: () => autopilot?.trigger(), decisionAnswered: () => autopilot?.trigger(),
+    hooks: { projectOrigins, taskEnqueued: () => autopilot?.trigger(), decisionAnswered: () => autopilot?.trigger(),
       concurrencyUpdated: () => autopilot?.trigger(), autopilotUpdated: () => autopilot?.trigger(),
       policyUpdated: () => autopilot?.trigger(),
       ...(autopilot ? { triggerAutopilot: () => autopilot.trigger() } : {}),
