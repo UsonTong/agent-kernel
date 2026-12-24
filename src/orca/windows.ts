@@ -13,7 +13,7 @@ export interface HostRunner {
   readonly reviewExchange?: Pick<WindowsConfig, 'exchange' | 'distro'>;
   inspect(repo: string): Promise<Inspection>;
   accept(repo: string, commit: string, commands: readonly VerificationCommand[], addedTests: readonly string[],
-    dependencySnapshotBase?: string): Promise<CommandEvidence[]>;
+    dependencySnapshotBase?: string, signal?: AbortSignal): Promise<CommandEvidence[]>;
 }
 
 export type WindowsConfig = {
@@ -37,9 +37,9 @@ export class WindowsRunner implements HostRunner {
   }
 
   async accept(repo: string, commit: string, commands: readonly VerificationCommand[], addedTests: readonly string[],
-    dependencySnapshotBase?: string) {
+    dependencySnapshotBase?: string, signal?: AbortSignal) {
     const result = await this.run({ action: 'accept', repo, commit, commands, addedTests,
-      ...(dependencySnapshotBase ? { dependencySnapshotBase } : {}) }) as { commit: string; commands: CommandEvidence[] };
+      ...(dependencySnapshotBase ? { dependencySnapshotBase } : {}) }, signal) as { commit: string; commands: CommandEvidence[] };
     if (result.commit !== commit || !Array.isArray(result.commands) || !result.commands.length ||
       result.commands.some((c, i) => typeof c.timedOut !== 'boolean' || (c.exitCode !== null && !Number.isInteger(c.exitCode))
         || c.file !== commands[i]?.file || c.cwd !== (commands[i]?.cwd ?? '.')
@@ -47,7 +47,8 @@ export class WindowsRunner implements HostRunner {
     return result.commands;
   }
 
-  private async run(job: WindowsJob): Promise<unknown> {
+  private async run(job: WindowsJob, signal?: AbortSignal): Promise<unknown> {
+    signal?.throwIfAborted();
     const { entry, exchange, distro, mailboxWorktree, javaHome, androidHome, gradleHome } = this.config;
     if (!/^[a-z]:[\\/][\w./\\ -]+\.js$/i.test(entry) || !/^[\w.-]+$/.test(distro) || !exchange.startsWith('/')) {
       throw new Error('Invalid Windows runner configuration');
@@ -60,12 +61,14 @@ export class WindowsRunner implements HostRunner {
       await writeFile(join(dir, 'request.json'), JSON.stringify({ job, javaHome, androidHome, gradleHome }), { mode: 0o640 });
       const path = Buffer.from('\\\\wsl.localhost\\' + distro + dir.replaceAll('/', '\\')).toString('base64url');
       const command = 'node "' + entry + '" ' + path;
+      signal?.throwIfAborted();
       const response = await call('create', '--worktree', mailboxWorktree, '--title', 'kernel-windows-runner', '--command', command);
       handle = string(record(response.terminal)?.handle);
       if (!handle) throw new Error('Missing Windows runner terminal');
       const deadline = Date.now() + 60_000 + (job.action === 'accept'
         ? job.commands.reduce((total, c) => total + (c.timeoutMs ?? 120_000), 0) : 0);
       while (Date.now() < deadline) {
+        signal?.throwIfAborted();
         const text = await readFile(join(dir, 'result.json'), 'utf8').catch((error: NodeJS.ErrnoException) => {
           if (error.code !== 'ENOENT') throw error;
         });
@@ -74,7 +77,7 @@ export class WindowsRunner implements HostRunner {
           if (reply.error) throw new Error(String(reply.error));
           return reply.result;
         }
-        await delay(500);
+        await delay(500, undefined, { signal });
       }
       throw new Error('Windows runner timed out');
     } finally {

@@ -1,4 +1,5 @@
 import type { JsonValue } from '../ledger/events.js';
+import { isTaskBaseRef } from '../handoff/base-ref.js';
 import { isWorkflowMode, isWorkspaceKind, type WorkflowMode, type WorkspaceKind } from '../v2/workflow-modes.js';
 import type { VerifyProfile } from '../verify/contract.js';
 
@@ -20,6 +21,7 @@ export interface TaskSpec {
   workflowMode?: WorkflowMode;
   workspaceKind?: WorkspaceKind;
   cwd?: string;
+  baseRef?: string;
   /** False for specs the autopilot must never dispatch, such as read-only pilot probes. */
   dispatchable: boolean;
 }
@@ -64,6 +66,8 @@ export function parseTaskSpec(spec: JsonValue, title: string): TaskSpec {
   const workflowMode = isWorkflowMode(data.workflowMode) ? data.workflowMode : undefined;
   const workspaceKind = isWorkspaceKind(data.workspaceKind) ? data.workspaceKind : undefined;
   const cwd = text(data.cwd, 2000);
+  const baseRef = data.baseRef;
+  if (baseRef !== undefined && !isTaskBaseRef(baseRef)) throw new Error('Invalid baseRef');
   const waveRole = data.waveRole === 'intermediate' || data.waveRole === 'join' ? data.waveRole : undefined;
   const verifyProfile: VerifyProfile = workflowMode && !waveRole
     ? (workflowMode === 'v0_direct' ? 'fast' : 'standard')
@@ -85,6 +89,7 @@ export function parseTaskSpec(spec: JsonValue, title: string): TaskSpec {
     ...(workflowMode ? { workflowMode } : {}),
     ...(workspaceKind ? { workspaceKind } : {}),
     ...(cwd ? { cwd } : {}),
+    ...(baseRef !== undefined ? { baseRef } : {}),
     dispatchable: data.kind !== 'read_only_probe',
   };
 }

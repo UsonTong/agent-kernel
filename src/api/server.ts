@@ -261,7 +261,7 @@ export function createKernelApiServer(options: KernelApiOptions) {
       }
       if (path === '/api/workflows/fanout') { json(response, 201, service.fanoutTasks(object(await readBody(request)))); return; }
       if (path === '/api/tasks/edges') { json(response, 201, service.addTaskEdge(object(await readBody(request)))); return; }
-      if (path === '/api/tasks') { json(response, 201, service.enqueueTask(object(await readBody(request)))); return; }
+      if (path === '/api/tasks') { json(response, 201, await service.enqueueTask(object(await readBody(request)))); return; }
       const spawn = /^\/api\/tasks\/([^/]+)\/spawn-subtasks$/.exec(path);
       if (spawn) { json(response, 201, service.spawnSubtasks(idFromPath(spawn[1]!), object(await readBody(request)))); return; }
       const postArtifacts = /^\/api\/tasks\/([^/]+)\/artifacts$/.exec(path);

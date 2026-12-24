@@ -21,6 +21,7 @@ import { isInside, isRepoPath, VerificationGit, type TreeEntry } from './git.js'
 import { prepareLegacyTestRunners, seedLegacyPrismaCache } from './legacy-adapters.js';
 import { buildNewTestRunnerCommands, creditNewTestRunners, withEntryCoverage } from './new-test-runners.js';
 import { checkProtectedFiles, isReferencePath, isTestPath, sensitivePaths } from './protected-tests.js';
+import { acquireVerifySlot } from './slots.js';
 import { checkSourceTestRefs } from './tamper.js';
 import { passedCommand } from './vitest-baseline.js';
 
@@ -97,6 +98,7 @@ export function enforceBashPipefail(file: string, args: readonly string[]): stri
 }
 
 export interface CommandRuntimeContext {
+  projectId?: string;
   processRegistry?: ProcessRegistry;
   taskId?: string;
   worktreePath?: string;
@@ -319,48 +321,6 @@ function parallelMax(): number {
   return 2;
 }
 
-function verifyMaxConcurrent(): number {
-  const raw = process.env.KERNEL_VERIFY_MAX_CONCURRENT?.trim();
-  if (raw && /^\d+$/.test(raw)) return Math.min(16, Math.max(1, Number(raw)));
-  return 4;
-}
-
-let activeCleanVerifications = 0;
-const verifyWaiters: Array<() => void> = [];
-
-async function acquireVerifySlot(signal?: AbortSignal): Promise<() => void> {
-  const limit = verifyMaxConcurrent();
-  while (activeCleanVerifications >= limit) {
-    if (signal?.aborted) return () => {};
-    await new Promise<void>((resolveWaiter) => {
-      let settled = false;
-      const done = () => {
-        if (settled) return;
-        settled = true;
-        signal?.removeEventListener('abort', onAbort);
-        resolveWaiter();
-      };
-      const onAbort = () => {
-        const idx = verifyWaiters.indexOf(done);
-        if (idx >= 0) verifyWaiters.splice(idx, 1);
-        done();
-      };
-      verifyWaiters.push(done);
-      signal?.addEventListener('abort', onAbort, { once: true });
-    });
-  }
-  if (signal?.aborted) return () => {};
-  activeCleanVerifications += 1;
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    activeCleanVerifications = Math.max(0, activeCleanVerifications - 1);
-    const next = verifyWaiters.shift();
-    if (next) next();
-  };
-}
-
 export interface CleanCommandScope {
   waveIntermediate?: boolean;
   changedPaths: readonly string[];
@@ -413,17 +373,14 @@ export async function runCleanCommands(
     commands.forEach((command, index) => results.push(skippedCommandEvidence(command, skips[index]!)));
     return;
   }
-  const releaseSlot = await acquireVerifySlot(runtime?.signal);
-  if (runtime?.signal?.aborted) {
-    releaseSlot();
-    return;
-  }
-  const tree = join(directory, 'tree');
-  // A unique home avoids matching common source terms in repository privacy checks.
-  const scratch = await mkdtemp(join(directory, 'home-'));
-  let seededPrisma = false;
+  const releaseSlot = await acquireVerifySlot(runtime?.projectId, runtime?.signal);
+  let prismaScratch: string | undefined;
   try {
-    seededPrisma = await seedLegacyPrismaCache(scratch);
+    runtime?.signal?.throwIfAborted();
+    const tree = join(directory, 'tree');
+    // A unique home avoids matching common source terms in repository privacy checks.
+    const scratch = await mkdtemp(join(directory, 'home-'));
+    if (await seedLegacyPrismaCache(scratch)) prismaScratch = scratch;
     await mkdir(tree);
     await git.exportTree(entries, tree);
     const installs = commands.map((command, index) => !skips[index] && isSnapshotInstall(command));
@@ -484,7 +441,7 @@ export async function runCleanCommands(
     }
   } finally {
     try {
-      if (seededPrisma) await rm(scratch, { recursive: true, force: true, maxRetries: 3 });
+      if (prismaScratch) await rm(prismaScratch, { recursive: true, force: true, maxRetries: 3 });
     } finally {
       releaseSlot();
     }
@@ -789,6 +746,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
         ...(request.processRegistry ? { processRegistry: request.processRegistry } : {}),
         ...(request.taskId ? { taskId: request.taskId } : {}),
         worktreePath: resolve(request.repoPath),
+        ...(request.projectId !== undefined ? { projectId: request.projectId } : {}),
         ...(request.signal ? { signal: request.signal } : {}),
         ...(!scope.forceFull && dependencyInputsUnchanged(changed) ? { dependencySnapshotBase: base } : {}),
       };
@@ -800,9 +758,16 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
       }
       if (request.executeClean) {
         const activeCommands = allCommands.filter((_, i) => !skips[i]);
-        const executed = activeCommands.length
-          ? await request.executeClean(head, activeCommands, protectedFiles.addedTests, runtime.dependencySnapshotBase)
-          : [];
+        let executed: CommandEvidence[] = [];
+        if (activeCommands.length) {
+          const releaseSlot = await acquireVerifySlot(request.projectId, request.signal);
+          try {
+            request.signal?.throwIfAborted();
+            executed = await request.executeClean(head, activeCommands, protectedFiles.addedTests, runtime.dependencySnapshotBase);
+          } finally {
+            releaseSlot();
+          }
+        }
         if (executed.length !== activeCommands.length && executed.every(passedCommand)) {
           return finish('unverified', 'Incomplete acceptance evidence from target');
         }
@@ -817,6 +782,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
       } else {
         await runCleanCommands(git, headTree, allCommands, directory, hooks, evidence.commands, newTests, scope, runtime);
       }
+      request.signal?.throwIfAborted();
       creditNewTestRunners(runnerCommands, evidence.commands.slice(contract.commands.length));
       const failure = evidence.commands.find((command) => !passedCommand(command));
       if (failure?.timedOut) return finish('unverified', 'Acceptance command timed out');

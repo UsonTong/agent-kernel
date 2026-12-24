@@ -1,4 +1,5 @@
 import { isAbsolute } from 'node:path';
+import { taskBaseRevision } from '../handoff/base-ref.js';
 import { KernelGitError, withKernelGit, type KernelGit } from '../handoff/git.js';
 
 export interface ProjectOrigin {
@@ -103,6 +104,24 @@ export async function syncProjectBaseline(repo: string, integrationBranch: strin
     await fetchCommit(git, repo, [], origin.gitDir, baseline.commit);
     createBranch(git, repo, [], `refs/heads/${baseline.branch}`, baseline.commit);
     return baseline;
+  });
+}
+
+export function checkTaskBaseRef(git: KernelGit, repo: string, ref: string, origin?: ProjectOrigin): void {
+  const revision = taskBaseRevision(ref);
+  git.runLocalSync(origin?.gitDir ?? repo, origin ? [...bare, ...revision] : revision);
+}
+
+export async function prepareTaskBase(repo: string, ref: string, origin?: ProjectOrigin, tempRoot?: string): Promise<string> {
+  const revision = taskBaseRevision(ref);
+  return withKernelGit(tempRoot, async (git) => {
+    try {
+      const commit = (await git.run(origin?.gitDir ?? repo, origin ? [...bare, ...revision] : revision, true)).trim();
+      if (origin) await fetchCommit(git, repo, [], origin.gitDir, commit);
+      return commit;
+    } catch (error) {
+      throw new Error(`Could not resolve or import baseRef ${ref}`, { cause: error });
+    }
   });
 }
 

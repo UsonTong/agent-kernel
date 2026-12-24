@@ -555,6 +555,64 @@ test('REST and MCP accept scoped contract fields and normalize verifyProfile on 
   assert.equal(mcpFast.spec.kind, 'frontend');
 });
 
+test('REST and MCP enqueue supersede only listed active tasks and audit the replacement', async (t) => {
+  const stopped: string[] = [];
+  const { port, ledger } = await fixture(t, { hooks: {
+    cancelDispatch: async ({ dispatchId }) => { stopped.push(dispatchId); },
+  } });
+  const post = (path: string, body?: unknown) => http(port, path, { headers: auth, method: 'POST', body });
+  const rpc = (method: string, params?: unknown) => post('/mcp', { jsonrpc: '2.0', id: 1, method, params });
+  await post('/api/projects', { id: 'p', name: 'Project', repoPath: '/repo', verifyCommand: 'test' });
+  const enqueue = (id: string, extra = {}) => post('/api/tasks', { id, projectId: 'p', title: id, ...extra });
+  for (const id of ['queued', 'paused', 'running', 'already-cancelled', 'unrelated']) {
+    const response = await enqueue(id);
+    assert.equal(response.status, 201);
+    assert.equal(Object.hasOwn(response.body, 'supersededTaskIds'), false);
+  }
+  await post('/api/tasks/already-cancelled/cancel');
+  const state = new TaskStateMachine(ledger);
+  const nowMs = Date.now();
+  for (const id of ['running', 'paused']) {
+    const { fencingToken } = state.claimTask(id, 'kernel', 60_000, nowMs);
+    const guard = { ownerId: 'kernel', fencingToken, nowMs };
+    state.transitionTask(id, 'running', guard);
+    state.recordExecution(id, { id: `exec-${id}`, dispatchId: `worker-${id}`, provider: 'codex',
+      status: 'running', startedAt: nowMs }, guard);
+    if (id === 'paused') {
+      assert.equal((await post('/api/tasks/paused/pause', { ownerId: 'kernel', fencingToken })).status, 200);
+    }
+  }
+
+  assert.equal((await enqueue('invalid', { supersedesTaskIds: ['queued', 1] })).status, 400);
+  assert.equal((await enqueue('unrelated', { supersedesTaskIds: ['queued'] })).status, 409);
+  assert.equal(state.getTask('queued').status, 'queued');
+  const response = await enqueue('replacement', {
+    supersedesTaskIds: ['running', 'queued', 'paused', 'queued', '', ' ', 'replacement', 'already-cancelled', 'missing'],
+  });
+  assert.equal(response.status, 201);
+  assert.deepEqual(response.body.supersededTaskIds, ['running', 'queued', 'paused']);
+  assert.deepEqual(stopped.sort(), ['worker-paused', 'worker-running']);
+  for (const id of response.body.supersededTaskIds) {
+    assert.equal(state.getTask(id).status, 'cancelled');
+    const event = ledger.queryEvents({ taskId: id }).find((entry) => entry.eventType === 'task.cancelled');
+    assert.equal((event?.payload as { reason: string }).reason, 'superseded_by:replacement');
+  }
+  assert.equal(state.getTask('replacement').status, 'queued');
+  assert.equal(state.getTask('unrelated').status, 'queued');
+
+  const listed = (await rpc('tools/list')).body.result.tools;
+  const schema = listed.find((tool: { name: string }) => tool.name === 'enqueue_task').inputSchema;
+  assert.equal(schema.properties.supersedesTaskIds.items.type, 'string');
+  assert.equal(schema.required.includes('supersedesTaskIds'), false);
+  const mcp = await rpc('tools/call', { name: 'enqueue_task',
+    arguments: { id: 'mcp', title: 'MCP replacement', projectId: 'p', supersedesTaskIds: ['replacement'] } });
+  assert.deepEqual(JSON.parse(mcp.body.result.content[0].text).supersededTaskIds, ['replacement']);
+  assert.equal(state.getTask('replacement').status, 'cancelled');
+
+  const health = await http(port, '/health', { headers: auth });
+  assert.ok(health.body.verifyLimits.maxConcurrentVerifyPerProject >= 1);
+});
+
 test('MCP list_tasks returns compact summaries by default while GET /api/tasks/:id and get_task return full verdictEvidence', async (t) => {
   const { port, ledger } = await fixture(t);
   const post = (path: string, body?: unknown) => http(port, path, { headers: auth, method: 'POST', body });
