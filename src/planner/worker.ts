@@ -16,7 +16,7 @@ import { chooseRoute, type ProviderAvailability, type RouteChoice } from '../rou
 import { collectAndRecordStepUsage, mapFailureToOutcome, type StepOutcome } from '../telemetry/step-usage.js';
 import { flushMemory, readMemory } from './memory.js';
 import { parsePlan, plannerBrief } from './protocol.js';
-import { fenced, requestEvent, settleRequest, type RequestLease } from './requests.js';
+import { fenced, plannerCircuitReason, plannerRetryCount, requestEvent, settleRequest, type RequestLease } from './requests.js';
 import { migratePlanner } from './schema.js';
 
 type Project = { id: string; repo: string; branch: string; target: string; selector: string | null };
@@ -143,9 +143,14 @@ export class Planner {
       if (current.status !== 'planning') return this.cleanup(current);
       if (current.expires <= now) {
         writeTransaction(db, () => {
-          if (db.prepare(`UPDATE plan_requests SET status='queued',lease_owner=NULL,lease_expires_at=NULL,updated_at=?
-            WHERE id=? AND status='planning' AND fencing_token=? AND lease_expires_at<=?`).run(now, current.id, current.token, now).changes) {
-            requestEvent(this.ledger, current.id, now, 'request.lease_expired', {});
+          const count = plannerRetryCount(this.ledger, current.id) + 1;
+          const tripped = count >= (this.options.plannerMaxStallRetries ?? 3);
+          const reason = tripped ? plannerCircuitReason(count) : null;
+          if (db.prepare(`UPDATE plan_requests SET status=?,error=?,lease_owner=NULL,lease_expires_at=NULL,updated_at=?
+            WHERE id=? AND status='planning' AND fencing_token=? AND lease_expires_at<=?`)
+            .run(tripped ? 'failed' : 'queued', reason, now, current.id, current.token, now).changes) {
+            requestEvent(this.ledger, current.id, now, tripped ? 'request.failed' : 'request.lease_expired',
+              { reason, round: current.round, consecutiveFailures: count, circuitTripped: tripped });
           }
         });
         return;
@@ -161,6 +166,14 @@ export class Planner {
         AND NOT EXISTS (SELECT 1 FROM plan_requests WHERE project_id=? AND (status='planning' OR active_dispatch_id IS NOT NULL))
         ORDER BY created_at,rowid LIMIT 1`).get(project.id, project.id);
       if (!row) return;
+      const count = plannerRetryCount(this.ledger, String(row.id));
+      if (count >= (this.options.plannerMaxStallRetries ?? 3)) {
+        const reason = plannerCircuitReason(count);
+        db.prepare("UPDATE plan_requests SET status='failed',error=?,updated_at=? WHERE id=?").run(reason, now, row.id!);
+        requestEvent(this.ledger, String(row.id), now, 'request.failed',
+          { reason, consecutiveFailures: count, circuitTripped: true });
+        return;
+      }
       const { route: choice, blocked } = route(this.options, project.id, this.available);
       if (!choice) return;
       const r = db.prepare(`UPDATE plan_requests SET status='planning',fencing_token=fencing_token+1,lease_owner=?,
@@ -348,17 +361,21 @@ export class Planner {
       const classification = classifyFailure({ provider: r.provider, message,
         ...(/\b429\b/.test(message) ? { httpStatus: 429 } : {}) }).category;
       const category = status === '403' ? 'auth_invalid' : classification === 'unknown' ? 'provider_unavailable' : classification;
+      const count = retry ? plannerRetryCount(this.ledger, r.id) + 1 : 0;
+      const tripped = count >= (this.options.plannerMaxStallRetries ?? 3);
       if (retry) {
         const times = this.options.cooldownMs;
         const delay = category === 'quota_exhausted' ? times?.quota : category === 'rate_limited' ? times?.rateLimit : times?.circuit;
         recordProviderCooldown(this.ledger, r.provider, now + (delay ?? 900_000), now, { reason: category, role: 'planner', httpStatus: status ? Number(status) : null });
       }
-      const detail = retry ? category : /^(Invalid Planner|Planner violated|Clarification round|Missing grill)/.test(message)
+      const detail = tripped ? plannerCircuitReason(count) : retry ? category : /^(Invalid Planner|Planner violated|Clarification round|Missing grill)/.test(message)
         ? message : 'Planner setup or validation failed';
+      const requeue = retry && !tripped;
       db.prepare(`UPDATE plan_requests SET status=?,lease_owner=NULL,lease_expires_at=NULL,error=?,updated_at=?,
         active_dispatch_id=?,workspace=?,active_environment=? WHERE id=?`)
-        .run(retry ? 'queued' : 'failed', retry ? null : detail, now, r.dispatch, r.workspace, r.dispatch ? r.environment : null, r.id);
-      requestEvent(this.ledger, r.id, now, retry ? 'request.retry' : 'request.failed', { reason: detail, provider: r.provider });
+        .run(requeue ? 'queued' : 'failed', requeue ? null : detail, now, r.dispatch, r.workspace, r.dispatch ? r.environment : null, r.id);
+      requestEvent(this.ledger, r.id, now, requeue ? 'request.retry' : 'request.failed',
+        { reason: detail, provider: r.provider, round: r.round, consecutiveFailures: count, circuitTripped: tripped });
     });
   }
 

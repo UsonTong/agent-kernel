@@ -200,6 +200,35 @@ test('autopilot runs adhoc scratch without a Git repository or verify commands',
   assert.equal(f.ledger.db.prepare("SELECT count(*) AS n FROM step_token_usage WHERE task_id='scratch'").get()?.n, 1);
 });
 
+test('an idle adhoc scratch worker in Orca ready state is stopped and loses its lease', async (t) => {
+  const f = fixture(t, { workerStallMs: 60_000, leaseDurationMs: 90_000, maxAutomaticRetries: 0 });
+  f.service.enqueueTask({ id: 'zombie', title: 'Prepare a report', workspaceKind: 'scratch', workflowMode: 'v0_direct' });
+  f.ledger.db.prepare("UPDATE projects SET repo_path=? WHERE id='adhoc'").run(join(f.root, 'scratch-root'));
+  const environment = process.platform === 'win32' ? 'win-native' : 'wsl-local';
+  let polls = 0;
+  const orca = Object.assign(f.orca, {
+    async showWorker(dispatchId: string) { return { dispatchId, runId: 'run_scratch', state: 'ready', updatedAt: ++polls }; },
+    async stopWorker(dispatchId: string) { f.orca.stopped.push(dispatchId); return { dispatchId, state: 'stopped' }; },
+  });
+  const autopilot = f.make(orca, { projectIds: ['adhoc'], localEnvironment: environment });
+  await pass(autopilot);
+  await pass(autopilot);
+  f.advance(46_000);
+  await pass(autopilot);
+  assert.equal(f.events('zombie').filter(e => e === 'lease.heartbeat').length, 1);
+  f.advance(46_000);
+  await pass(autopilot);
+  assert.deepEqual(orca.stopped, ['ctx_1']);
+  assert.deepEqual(orca.released, ['ctx_1']);
+  assert.equal(f.status('zombie').status, 'needs_decision');
+  assert.equal(f.ledger.db.prepare("SELECT lease_expires_at FROM tasks WHERE id='zombie'").get()?.lease_expires_at, null);
+  assert.equal(f.ledger.db.prepare("SELECT failure_class FROM executions WHERE task_id='zombie'").get()?.failure_class, 'stalled');
+  f.advance(10 * 60 * 60_000);
+  await pass(autopilot);
+  assert.equal(f.events('zombie').filter(e => e === 'lease.heartbeat').length, 1);
+  assert.equal(orca.starts.length, 1);
+});
+
 for (const command of ['check', 'worker-show']) {
   test(`a pending Orca ${command} timeout does not hold new claims`, async (t) => {
     const f = fixture(t);
@@ -1257,6 +1286,9 @@ test('diagnostic collection classifies failed balance reports without changing t
 test('a stalled worker is fenced, cooled and retried after restart without spending a rework', async (t) => {
   assert.equal(readAutopilotConfig({}).workerStallMs, 1_200_000);
   assert.throws(() => readAutopilotConfig({ KERNEL_AUTOPILOT_WORKER_STALL_MS: '0' }));
+  const thresholds = readAutopilotConfig({ KERNEL_MAX_CONSECUTIVE_RECONCILE_LOST: '4', KERNEL_PLANNER_MAX_STALL_RETRIES: '5' });
+  assert.equal(thresholds.maxConsecutiveReconcileLost, 4);
+  assert.equal(thresholds.plannerMaxStallRetries, 5);
   const f = fixture(t, { workerStallMs: 10_000 });
   const { orca } = observed(f);
   f.enqueue('stall');
@@ -1518,7 +1550,7 @@ test('worker activity changes count as progress but a ticking relative age and o
     { activity: 'working', lastActivity: '4m ago' },
   ]) {
     rows.set('ctx_1', update);
-    f.advance(12_000);
+    f.advance(update.lastActivity === '3m ago' ? 1_000 : 12_000);
     await pass(loop);
     assert.deepEqual(orca.stopped, []);
   }

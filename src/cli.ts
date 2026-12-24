@@ -85,7 +85,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   const orcaOptions = buildLocalOrcaOptions(nativeConfig);
   const localEnvironment = nativeConfig.executionEnvironment;
   const orca = new OrcaReconcileClient(orcaOptions);
-  const reconciler = new Reconciler(ledger, orca, { onError, localEnvironment,
+  const reconciler = new Reconciler(ledger, orca, { onError, localEnvironment, maxConsecutiveReconcileLost: config.maxConsecutiveReconcileLost,
     targets: new Map([...targets].map(([environment, { host }]) =>
       [environment, { host, orca: new OrcaReconcileClient({ ...orcaOptions, environment }) }])) });
   let autopilot: Autopilot | undefined;
@@ -108,6 +108,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
         ...(process.platform === 'linux' && userInfo().username === 'kernel' ? { reviewReader: env.KERNEL_REVIEW_READER ?? 'agent' } : {}),
         ...(nativeConfig.modelSettingsPath ? { modelSettingsPath: nativeConfig.modelSettingsPath } : {}),
         workerStartTimeoutMs: config.workerStartTimeoutMs, workerStallMs: config.workerStallMs, reviewTimeoutMs: config.reviewTimeoutMs, reviewerProviders: config.reviewerProviders,
+        maxConsecutiveReconcileLost: config.maxConsecutiveReconcileLost, plannerMaxStallRetries: config.plannerMaxStallRetries,
         reviewerExclude: config.reviewerExclude, allowSameProviderReviewFallback: config.allowSameProviderReviewFallback,
         ...limits,
         policyStore,

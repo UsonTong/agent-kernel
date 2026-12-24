@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync 
 import { join, win32 } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { KernelApiService } from '../src/api/service.js';
 import { isSafeManagedWorktreePath, Ledger, Reconciler, runWithWatchdog, StaleFencingTokenError, TaskStateMachine, WorktreeWriterLock,
   type ObservedWorker, type ReconcileOrca } from '../src/index.js';
 
@@ -54,6 +55,52 @@ class FixtureOrca implements ReconcileOrca {
     return true;
   }
 }
+
+test('three consecutive lost workers open one card, and the selected action governs recovery', async (t) => {
+  const f = fixture(t);
+  const api = new KernelApiService(f.ledger);
+  const orca = new FixtureOrca();
+  let now = Date.now();
+  const reconciler = new Reconciler(f.ledger, orca, { clock: () => now, tempRoot: f.scratch });
+  const lose = async (taskId: string, duration = 100) => {
+    const lease = f.state.claimTask(taskId, 'owner', duration, now);
+    const id = taskId + '-' + lease.fencingToken;
+    const credentials = { ownerId: 'owner', fencingToken: lease.fencingToken, nowMs: now };
+    f.state.recordExecution(taskId, { id, provider: 'codex', status: 'running', dispatchId: id, startedAt: now }, credentials);
+    f.state.transitionTask(taskId, 'running', credentials);
+    now += 2;
+    assert.deepEqual((await reconciler.tick()).settledExecutions, [id]);
+  };
+  for (const [taskId, answer, expected] of [
+    ['retry', '继续重试（清零失联计数）', 'rework_queued'], ['pause', '暂停任务', 'paused'], ['fail', '结案为失败', 'failed'],
+  ] as const) {
+    f.task(taskId);
+    await lose(taskId);
+    await lose(taskId);
+    assert.equal(f.state.getTask(taskId).status, 'rework_queued');
+    await lose(taskId, 1);
+    assert.equal(f.state.getTask(taskId).status, 'needs_decision');
+    assert.deepEqual((await reconciler.tick()).settledExecutions, []);
+    const cards = api.listDecisions({}) as unknown as { id: string; question: string }[];
+    assert.equal(cards.length, 1);
+    assert.match(String(cards[0]!.question), /连续失联回收 3 次/);
+    api.answerDecision(String(cards[0]!.id), { answer });
+    assert.equal(f.state.getTask(taskId).status, expected);
+    if (taskId === 'retry') {
+      await lose(taskId);
+      assert.equal(f.state.getTask(taskId).status, 'rework_queued');
+      const lease = f.state.claimTask(taskId, 'owner', 100, now);
+      const credentials = { ownerId: 'owner', fencingToken: lease.fencingToken, nowMs: now };
+      f.state.transitionTask(taskId, 'running', credentials);
+      f.state.transitionTask(taskId, 'verifying', credentials);
+      f.state.releaseForRetry(taskId, { reason: 'verification_failed', countRework: true }, credentials);
+      await lose(taskId);
+      await lose(taskId);
+      assert.equal(f.state.getTask(taskId).status, 'rework_queued');
+      assert.deepEqual(api.listDecisions({}), []);
+    }
+  }
+});
 
 test('detects a clock jump on a live process and across restart using the SQLite cycle record', async (t) => {
   const f = fixture(t);

@@ -14,6 +14,8 @@ export interface AutopilotConfig {
   workerStartTimeoutMs: number;
   reviewTimeoutMs: number;
   workerStallMs: number;
+  maxConsecutiveReconcileLost: number;
+  plannerMaxStallRetries: number;
   reviewerProviders: string[];
   reviewerExclude: string[];
   allowSameProviderReviewFallback: boolean;
@@ -73,6 +75,8 @@ export function readAutopilotConfig(env: NodeJS.ProcessEnv): AutopilotConfig {
     leaseDurationMs: milliseconds(env, 'KERNEL_AUTOPILOT_LEASE_MS', 15 * 60_000, 60_000, 24 * 3_600_000),
     workerStartTimeoutMs: milliseconds(env, 'KERNEL_WORKER_START_TIMEOUT_MS', DEFAULT_WORKER_START_TIMEOUT_MS, 1000, 600_000),
     workerStallMs: milliseconds(env, 'KERNEL_AUTOPILOT_WORKER_STALL_MS', 20 * 60_000, 1000, 24 * 3_600_000),
+    maxConsecutiveReconcileLost: milliseconds(env, 'KERNEL_MAX_CONSECUTIVE_RECONCILE_LOST', 3, 1, Number.MAX_SAFE_INTEGER),
+    plannerMaxStallRetries: milliseconds(env, 'KERNEL_PLANNER_MAX_STALL_RETRIES', 3, 1, Number.MAX_SAFE_INTEGER),
     reviewTimeoutMs: milliseconds(env, 'KERNEL_AUTOPILOT_REVIEW_TIMEOUT_MS', 20 * 60_000, 60_000, 3 * 3_600_000),
     reviewerProviders: csv(env.KERNEL_AUTOPILOT_REVIEWERS ?? 'claude,antigravity,codex'),
     reviewerExclude: csv(env.KERNEL_AUTOPILOT_REVIEWER_EXCLUDE ?? DEFAULT_REVIEWER_EXCLUDE.join(',')),
