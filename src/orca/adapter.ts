@@ -105,6 +105,14 @@ function outputText(result: OrcaRecord): string | undefined {
   return undefined;
 }
 
+function isMailboxInactive(error: unknown): boolean {
+  if (error instanceof OrcaCommandError) {
+    if (error.failure.timedOut || error.failure.response?.ok === true) return false;
+    if (error.code === 'terminal_not_found' || error.code === 'orphaned') return true;
+  }
+  return error instanceof Error && /\b(?:no stable pane identity|terminal_not_found|orphaned)\b/i.test(error.message);
+}
+
 export class OrcaAdapter {
   private readonly runner: OrcaCommandRunner;
   private readonly maxStartAttempts: number;
@@ -209,7 +217,7 @@ export class OrcaAdapter {
     }
 
     const capturedRequest = { ...request };
-    return this.mailboxHandle().then((handle) => {
+    return this.mailboxHandle().then(() => {
       const startedWhileOpening = this.starts.get(leaseKey);
       if (startedWhileOpening) {
         if (startedWhileOpening.fingerprint !== fingerprint) {
@@ -218,17 +226,22 @@ export class OrcaAdapter {
         return startedWhileOpening.promise;
       }
       // Give Orca time to report its own readiness timeout and dispatch receipt before killing its client.
-      const runStartCommand = (command: readonly string[], timeoutMs?: number) => this.command(command,
-        timeoutMs ?? (command[1] === 'worker-start' && request.startTimeoutMs !== undefined ? request.startTimeoutMs + 5000 : undefined));
+      const mailboxRecovery = { retried: false };
+      const runStartCommand = (command: readonly string[], timeoutMs?: number) => {
+        if (command[1] !== 'worker-start') return this.command(command, timeoutMs);
+        const startTimeoutMs = capturedRequest.startTimeoutMs;
+        return this.withMailboxRecovery((handle) => this.command([...command, '--from', handle],
+          timeoutMs ?? (startTimeoutMs === undefined ? undefined : startTimeoutMs + 5000)), mailboxRecovery);
+      };
       const recovery = {
         mode: this.startMode, requestKey, maxAttempts: this.maxStartAttempts, retryDelayMs: this.retryDelayMs,
       };
-      const promise = startWithRecovery(runStartCommand, [...args, '--from', handle], capturedRequest, recovery).catch((error: unknown) => {
+      const promise = startWithRecovery(runStartCommand, args, capturedRequest, recovery).catch((error: unknown) => {
         if (!(error instanceof OrcaEffortRejectedError) || capturedRequest.effort?.toLowerCase() !== 'xhigh') throw error;
         const fallback = { ...capturedRequest, effort: 'high' };
         capturedRequest.onEffortFallback?.('high', error);
         const fallbackKey = `kernel-${createHash('sha256').update(JSON.stringify([requestKey, 'effort', 'high'])).digest('hex')}`;
-        return startWithRecovery(runStartCommand, [...startArgs(fallback), '--from', handle], fallback, { ...recovery, requestKey: fallbackKey });
+        return startWithRecovery(runStartCommand, startArgs(fallback), fallback, { ...recovery, requestKey: fallbackKey });
       }).then((worker) => {
         if (worker.terminalHandle) this.workerTerminals.set(worker.dispatchId, worker.terminalHandle);
         return worker;
@@ -247,11 +260,10 @@ export class OrcaAdapter {
 
   async pollEvents(runId: string, dispatchId: string, timeoutMs = 30_000): Promise<OrcaWorkerEvent[]> {
     validInteger(timeoutMs, 'timeoutMs');
-    const mailbox = await this.mailboxHandle();
-    const result = await this.command([
+    const result = await this.withMailboxRecovery((mailbox) => this.command([
       'orchestration', 'check', '--terminal', mailbox, '--run', runId, '--peek', '--wait',
       '--types', watchedTypes, '--timeout-ms', String(timeoutMs),
-    ], timeoutMs + 5000);
+    ], timeoutMs + 5000));
     if (!Array.isArray(result.messages)) throw new OrcaCommandError('invalid_response', 'Orca check did not return a message list');
     return result.messages.flatMap((row) => {
       const event = parseEvent(row, dispatchId);
@@ -261,8 +273,9 @@ export class OrcaAdapter {
 
   /** Unread worker messages of a Run without consuming them; callers deduplicate by message ID. */
   async peekRunMessages(runId: string): Promise<OrcaWorkerEvent[]> {
-    const mailbox = await this.mailboxHandle();
-    const result = await this.command(['orchestration', 'check', '--terminal', mailbox, '--run', runId, '--peek', '--types', watchedTypes]);
+    const result = await this.withMailboxRecovery((mailbox) => this.command([
+      'orchestration', 'check', '--terminal', mailbox, '--run', runId, '--peek', '--types', watchedTypes,
+    ]));
     if (!Array.isArray(result.messages)) throw new OrcaCommandError('invalid_response', 'Orca check did not return a message list');
     return result.messages.flatMap((row) => {
       const event = parseEvent(row);
@@ -272,9 +285,9 @@ export class OrcaAdapter {
 
   /** Mails a worker Dispatch from the kernel mailbox. A finished worker starts a follow-up turn. */
   async sendToDispatch(dispatchId: string, subject: string, body: string, type: 'question' | 'handoff' | 'status' = 'handoff'): Promise<OrcaRecord> {
-    const mailbox = await this.mailboxHandle();
-    return this.command(['orchestration', 'send', '--from', mailbox, '--to', `dispatch:${dispatchId}`, '--type', type,
-      '--subject', subject, '--body', body]);
+    return this.withMailboxRecovery((mailbox) => this.command([
+      'orchestration', 'send', '--from', mailbox, '--to', `dispatch:${dispatchId}`, '--type', type, '--subject', subject, '--body', body,
+    ]));
   }
 
   /** Answers a worker question by its message ID. */
@@ -314,7 +327,10 @@ export class OrcaAdapter {
     if (this.mailbox || this.closingMailbox) return false;
     try {
       const result = await this.command(['terminal', 'show', '--terminal', handle]);
-      const shown = string(record(result.terminal)?.handle) ?? string(result.handle);
+      const terminal = record(result.terminal) ?? result;
+      if (terminal.orphaned === true || terminal.connected === false || terminal.writable === false || terminal.exitCause != null
+        || (typeof terminal.paneRuntimeId === 'number' && terminal.paneRuntimeId < 0)) return false;
+      const shown = string(terminal.handle) ?? string(result.handle);
       if (shown !== undefined && shown !== handle) return false;
     } catch (error) {
       if (error instanceof OrcaUnavailableError) throw error;
@@ -387,6 +403,21 @@ export class OrcaAdapter {
     if (this.mailbox) return this.mailbox.handle;
     if (this.options.mailboxWorktree) return this.ensureMailboxTerminal(this.options.mailboxWorktree);
     return Promise.reject(new OrcaCommandError('mailbox_required', 'Create an Orca mailbox terminal before dispatch or polling'));
+  }
+
+  private async withMailboxRecovery<T>(run: (handle: string) => Promise<T>, recovery = { retried: false }): Promise<T> {
+    const handle = this.mailboxHandle();
+    const mailbox = this.mailbox;
+    const terminal = await handle;
+    try {
+      return await run(terminal);
+    } catch (error) {
+      if (!mailbox || !this.mailbox || this.closingMailbox || recovery.retried || !isMailboxInactive(error)) throw error;
+      recovery.retried = true;
+      // Concurrent failures against the old mailbox share its replacement.
+      if (this.mailbox === mailbox) this.mailbox = undefined;
+      return run(await this.ensureMailboxTerminal(mailbox.worktree));
+    }
   }
 
   private command(args: readonly string[], timeoutMs?: number): Promise<OrcaRecord> {

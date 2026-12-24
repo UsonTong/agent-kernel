@@ -147,6 +147,74 @@ test('creates and caches one mailbox handle and explicitly closes the same handl
   runner.assertFinished();
 });
 
+test('rejects each inactive mailbox terminal state before adopting a handle', async () => {
+  for (const state of [
+    { orphaned: true }, { connected: false }, { writable: false },
+    { exitCause: { kind: 'operator_close' } }, { paneRuntimeId: -1 },
+  ]) {
+    const terminal = { handle: 'term_stale', ...state };
+    const { adapter, runner } = adapterFor([
+      { command: 'terminal show', reply: { terminal } },
+      { command: 'terminal show', reply: terminal },
+      mailbox,
+    ]);
+    assert.equal(await adapter.adoptMailboxTerminal('current', 'term_stale'), false, JSON.stringify(state));
+    assert.equal(await adapter.adoptMailboxTerminal('current', 'term_stale'), false, JSON.stringify(state));
+    assert.equal(await adapter.ensureMailboxTerminal('current'), 'term_mailbox');
+    runner.assertFinished();
+  }
+});
+
+const inactiveMailbox = new OrcaCommandError('invalid_argument', 'The coordinator terminal has no stable pane identity.');
+const replacementMailbox = { command: 'terminal create', reply: { terminal: { handle: 'term_replacement' } } };
+
+test('concurrent peek and poll failures rebuild the adopted mailbox once in its original worktree', async () => {
+  const check = (handle: string) => (args: readonly string[]) => assert.equal(argument(args, '--terminal'), handle);
+  const { adapter, runner } = adapterFor([
+    { command: 'terminal show', reply: { terminal: { handle: 'term_stale', paneRuntimeId: 0, exitCause: null } } },
+    { command: 'orchestration check', reply: inactiveMailbox, inspect: check('term_stale') },
+    { command: 'orchestration check', reply: inactiveMailbox, inspect: check('term_stale') },
+    { ...replacementMailbox, inspect: (args) => assert.equal(argument(args, '--worktree'), 'adopted-worktree') },
+    { command: 'orchestration check', reply: { messages: [] }, inspect: check('term_replacement') },
+    { command: 'orchestration check', reply: { messages: [] }, inspect: check('term_replacement') },
+  ]);
+  assert.equal(await adapter.adoptMailboxTerminal('adopted-worktree', 'term_stale'), true);
+  assert.deepEqual(await Promise.all([
+    adapter.peekRunMessages('run_kernel'), adapter.pollEvents('run_kernel', 'ctx_target', 500),
+  ]), [[], []]);
+  assert.equal(await adapter.mailboxTerminalHandle(), 'term_replacement');
+  runner.assertFinished();
+});
+
+test('worker start retries on the replacement mailbox with the same request ID and coalesces the lease', async () => {
+  const { adapter, runner } = adapterFor([
+    mailbox,
+    { command: 'orchestration worker-start', reply: inactiveMailbox },
+    replacementMailbox,
+    { command: 'orchestration worker-start', reply: worker },
+  ], { startRequestMode: 'caller-id' });
+  const request = { ...requestedWorker, requestId: 'kernel-mailbox-retry' };
+  const results = await Promise.all([adapter.startWorker(request), adapter.startWorker(request)]);
+  assert.deepEqual(results.map(({ dispatchId }) => dispatchId), ['ctx_target', 'ctx_target']);
+  assert.deepEqual([runner.calls[1]!, runner.calls[3]!].map((args) => [argument(args, '--from'), argument(args, '--retry-request')]),
+    [['term_mailbox', request.requestId], ['term_replacement', request.requestId]]);
+  runner.assertFinished();
+});
+
+test('dispatch mail retries terminal_not_found once and surfaces a second inactive mailbox error', async () => {
+  const { adapter, runner } = adapterFor([
+    mailbox,
+    { command: 'orchestration send', reply: new OrcaCommandError('terminal_not_found', 'Terminal lookup failed') },
+    replacementMailbox,
+    { command: 'orchestration send', reply: inactiveMailbox },
+  ]);
+  await assert.rejects(adapter.sendToDispatch('ctx_target', 'Subject', 'Body'), inactiveMailbox);
+  const expected = [...runner.calls[1]!];
+  expected[expected.indexOf('--from') + 1] = 'term_replacement';
+  assert.deepEqual(runner.calls[3], expected);
+  runner.assertFinished();
+});
+
 test('uses the already-created dispatch after a failed first call and coalesces the same lease', async () => {
   const { adapter, runner } = adapterFor([
     mailbox,
