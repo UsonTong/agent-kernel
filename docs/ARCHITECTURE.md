@@ -32,6 +32,8 @@ flowchart LR
 - Windows 调和只轮询已配置的执行环境，并对终态和被覆盖的受管工作树使用长路径清理，保护活动工作区与主检出并避开目录联接。磁盘余量低于 `KERNEL_MIN_FREE_DISK_GB`（默认 5 GiB）时按卷暂缓派单并去重告警，空间恢复后自动继续。
 - 项目并发、默认并发策略与单厂商默认上限放宽至 24（单厂商硬上限 64）；全局编码与待决积压默认各 48，项目名额覆盖验收与审查。本地重验货按 `KERNEL_VERIFY_MAX_CONCURRENT`（默认 4）限流防多核抖动。调低项目配额后等待在途任务释放。同一项目内重叠的 `ownedPaths` 互斥，同名 `resourceLock`/`resourceLocks` 跨项目互斥。
 - 实时模型设置可选 `xhigh`。Orca 明确拒收该 effort 时，`OrcaAdapter` 降为 `high` 重试一次。
+- 任务连续失联回收默认 3 次挂卡，继续重试须明确清零；Planner 同轮连续失败或卡顿默认 3 次结案。
+- 代码和 Scratch worker 默认 20 分钟无进度即停止续租，核对 Orca 身份、回执和进度后执行 stall 止损。
 
 ## 六条硬红线
 

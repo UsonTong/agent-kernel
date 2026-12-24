@@ -16,7 +16,8 @@ import {
 } from '../telemetry/step-usage.js';
 import { detectRuntimeMode, type KernelRuntimeMode } from '../runtime/windows-native.js';
 import { Scheduler, TaskNotDeferrableError, type SchedulerLimitsSnapshot } from '../scheduler/scheduler.js';
-import { choiceDecisionKinds, parseDecisionOption, recordUnparsedDecision } from '../state/decision-options.js';
+import { choiceDecisionKinds, OPTION_FAIL, OPTION_PAUSE, OPTION_RETRY_LOST, parseDecisionOption,
+  reconcileLostCard, recordUnparsedDecision } from '../state/decision-options.js';
 import { InvalidStateTransitionError, LeaseExpiredError, StaleFencingTokenError, TaskNotFoundError } from '../state/errors.js';
 import { TaskStateMachine } from '../state/state-machine.js';
 import { readExecutionHealth } from '../state/execution-health.js';
@@ -1439,7 +1440,8 @@ export class KernelApiService {
       if (card.status === 'answered' && card.answerText === answer) return { ...card, options: jsonColumn(card.options) };
       if (card.status !== 'open') throw new ApiError(409, 'Decision is no longer open');
       const options = jsonColumn(card.options);
-      if (choiceDecisionKinds.includes(String(card.kind)) && !parseDecisionOption(options as string[], answer)) {
+      const choice = choiceDecisionKinds.includes(String(card.kind)) ? parseDecisionOption(options as string[], answer) : undefined;
+      if (choiceDecisionKinds.includes(String(card.kind)) && !choice) {
         recordUnparsedDecision(this.ledger, id, typeof card.taskId === 'string' ? card.taskId : null, answer, now);
         const open = this.ledger.db.prepare(`SELECT ${cardFields} FROM decision_cards WHERE id=?`).get(id);
         return { ...open, options };
@@ -1449,6 +1451,24 @@ export class KernelApiService {
       this.ledger.appendEvent({ ts: now, entityType: 'decision', entityId: id, taskId: typeof card.taskId === 'string' ? card.taskId : null,
         eventType: 'decision.answered', payload: { answer, projectId: String(card.projectId) } });
       if (card.kind === 'plan_clarification') resumeRequest(this.ledger, id, answer, now);
+      if (card.kind === reconcileLostCard && typeof card.taskId === 'string' && choice) {
+        const task = this.state.getTask(card.taskId);
+        if (task.status !== 'needs_decision') throw new ApiError(409, 'Task is no longer awaiting a decision');
+        const { option, guidance } = choice;
+        let action: string;
+        if (option === OPTION_RETRY_LOST) {
+          this.state.retryAfterReconcileLost(task.id, now);
+          action = 'rework';
+        } else if (option === OPTION_PAUSE) {
+          this.state.transitionTask(task.id, 'paused', { nowMs: now });
+          action = 'paused';
+        } else if (option === OPTION_FAIL) {
+          this.state.closeTask(task.id, 'failed', option, now);
+          action = 'failed';
+        } else throw new ApiError(409, 'Invalid reconciliation decision option');
+        this.ledger.appendEvent({ ts: now, entityType: 'decision', entityId: id, taskId: task.id,
+          fencingToken: task.fencingToken, eventType: 'decision.applied', payload: { action, guidance: guidance?.slice(0, 4000) ?? null } });
+      }
       return { ...updated, options: jsonColumn(updated?.options) };
     });
     this.notify();

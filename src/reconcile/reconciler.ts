@@ -26,6 +26,7 @@ export interface ReconcilerOptions {
   localEnvironment?: string;
   intervalMs?: number;
   wakeThresholdMs?: number;
+  maxConsecutiveReconcileLost?: number;
   clock?: () => number;
   tempRoot?: string;
   verifyRecoveredCommit?: (candidate: RecoveredCommitRequest) => boolean | Promise<boolean>;
@@ -69,7 +70,7 @@ export class Reconciler {
   private active: Promise<ReconcileReport> | undefined;
 
   constructor(private readonly ledger: Ledger, private readonly orca: ReconcileOrca, private readonly options: ReconcilerOptions = {}) {
-    this.state = new TaskStateMachine(ledger);
+    this.state = new TaskStateMachine(ledger, options.maxConsecutiveReconcileLost);
     this.localEnvironment = options.localEnvironment ?? 'wsl-local';
     this.intervalMs = options.intervalMs ?? 240_000;
     this.wakeThresholdMs = options.wakeThresholdMs ?? 480_000;

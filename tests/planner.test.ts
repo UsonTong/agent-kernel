@@ -306,6 +306,34 @@ test('planner uses the fallback list without a frontend or planner role', async 
   assert.equal(f.starts[0]?.agent,'codex');
 });
 
+test('planner stops after three consecutive stalls in a clarification round', async t => {
+  const f = fixture(t);
+  f.configure('antigravity');
+  const id = f.submit();
+  await f.tick();
+  await f.reply(clarify);
+  const [card] = f.api.listDecisions({}) as unknown as { id: string }[];
+  f.api.answerDecision(String(card!.id), { answer: '2' });
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    await f.tick();
+    await f.tick();
+    f.advance(501);
+    await f.tick();
+    const request = f.api.getRequest(id);
+    assert.equal(request.round, 2);
+    assert.equal(request.status, attempt < 3 ? 'queued' : 'failed');
+  }
+  f.advance(16 * 60_000);
+  await f.tick();
+  assert.match(String(f.ledger.db.prepare('SELECT error FROM plan_requests WHERE id=?').get(id)?.error),
+    /连续 3 次规划超时\/卡顿.*已熔断止损/);
+  assert.deepEqual(f.starts.map(start => start.agent), ['antigravity','antigravity','codex','claude']);
+  assert.equal(f.released.length, 4);
+  const failed = f.ledger.queryEvents().filter(e => e.eventType === 'request.failed');
+  assert.equal(failed.length, 1);
+  assert.equal((failed[0]!.payload as { consecutiveFailures: number }).consecutiveFailures, 3);
+});
+
 test('pending memory survives a failed write and replay after rename is idempotent', t => {
   const f = fixture(t);
   const event = f.ledger.appendEvent({ entityType:'request',entityId:'id',eventType:'request.planned' });

@@ -4,6 +4,7 @@ import type { Ledger } from '../ledger/ledger.js';
 import { writeTransaction } from '../ledger/transaction.js';
 import type { WorkerDiagnostic } from '../orca/observation.js';
 import { settleImpossibleDagTasks } from '../v2/dag.js';
+import { OPTION_FAIL, OPTION_PAUSE, OPTION_RETRY_LOST, reconcileLostCard } from './decision-options.js';
 import {
   ExecutionLeaseConflictError, InvalidStateTransitionError, LeaseExpiredError,
   StaleFencingTokenError, TaskNotClaimableError, TaskNotFoundError,
@@ -137,7 +138,7 @@ function assertLease(task: TaskLeaseState, opts: TransitionOptions, nowMs: numbe
 }
 
 export class TaskStateMachine {
-  constructor(private readonly ledger: Ledger) {}
+  constructor(private readonly ledger: Ledger, private readonly maxConsecutiveReconcileLost = 3) {}
 
   enqueue(input: { id: string; projectId: string; title: string; spec: string; priority: number; maxRework: number; fanoutParentId?: string }, now: number) {
     const { id, projectId, title, spec, priority, maxRework, fanoutParentId } = input;
@@ -378,7 +379,7 @@ export class TaskStateMachine {
 
   /** Compare only successful observations of this live lease. A human wait starts a fresh grace period. */
   observeWorker(taskId: string, executionId: string, dispatchId: string, fingerprint: string | null, opts: LeaseWriteOptions,
-    evidence?: WorkerDiagnostic): number {
+    evidence?: WorkerDiagnostic, firstObservedSince?: number): number {
     return writeTransaction(this.ledger.db, () => {
       const nowMs = timestamp(opts.nowMs);
       const task = this.getTask(taskId);
@@ -402,7 +403,7 @@ export class TaskStateMachine {
       }
       this.ledger.appendEvent({ entityType: 'execution', entityId: executionId, taskId, ts: nowMs,
         fencingToken: opts.fencingToken, eventType: 'execution.progress', payload });
-      return 0;
+      return !last && fingerprint !== null && firstObservedSince !== undefined ? Math.max(0, nowMs - firstObservedSince) : 0;
     });
   }
 
@@ -431,13 +432,24 @@ export class TaskStateMachine {
           reason: 'worker_reconciliation',
         });
       };
-      if (ownsCurrent && (active.status === 'claimed' || active.status === 'running' || active.status === 'verifying')) {
+      // Expiry can return the task to the queue before the exact dispatch is inspected.
+      const justReclaimed = active.status === 'queued' && task.fencingToken === observed.fencingToken + 1
+        && this.ledger.db.prepare(`SELECT 1 FROM events WHERE task_id=? AND fencing_token=?
+          AND event_type='lease.reclaimed'`).get(task.id, task.fencingToken);
+      const canSettle = ownsCurrent && (active.status === 'claimed' || active.status === 'running' || active.status === 'verifying');
+      const card = outcome === 'reconciled_lost' && (canSettle || justReclaimed) ? this.lostCircuitCard(task.id, 1) : undefined;
+      if (card) {
+        this.supersedeWorkerQuestions(task.id, task.fencingToken, nowMs, card.kind);
+        move('needs_decision', true);
+        this.insertDecisionCard(task.id, card, nowMs, active.fencingToken);
+      } else if (canSettle) {
         if (outcome === 'completed') {
           if (active.status === 'claimed') move('running');
           if (active.status === 'running') move('verifying');
           move('ready_to_merge', true);
         } else {
           // A vanished worker in claimed has never begun work and returns to the primary queue.
+          this.supersedeWorkerQuestions(task.id, task.fencingToken, nowMs, 'worker_reconciliation');
           move(active.status === 'claimed' ? 'queued' : 'rework_queued', true);
         }
       }
@@ -446,6 +458,35 @@ export class TaskStateMachine {
         payload: { dispatchId: observed.dispatchId, outcome, evidence, taskStatus: active.status } });
       return true;
     });
+  }
+
+  private lostCircuitCard(taskId: string, count = 0): DecisionCardInput | undefined {
+    // Use attempt order so a late reconciliation cannot extend a newer streak.
+    const streak = this.ledger.db.prepare(`
+      WITH boundary AS (
+        SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE task_id=? AND (
+          event_type='task.reconcile_lost_reset' OR event_type='task.completed'
+          OR (event_type='task.transitioned' AND json_extract(payload_json,'$.toStatus')='verifying'))
+      ), outcomes AS (
+        SELECT e.fencing_token, e.seq, CASE e.event_type WHEN 'execution.recorded'
+          THEN json_extract(e.payload_json,'$.status') ELSE json_extract(e.payload_json,'$.outcome') END AS outcome
+        FROM events e CROSS JOIN boundary b WHERE e.task_id=? AND e.seq>b.seq
+          AND e.event_type IN ('execution.recorded','reconcile.execution_reconciled')
+          AND e.fencing_token>=COALESCE((SELECT fencing_token FROM events WHERE seq=b.seq),0)
+      )
+      SELECT outcome FROM outcomes WHERE outcome IN ('reconciled_lost','completed','failed','unverified','cancelled')
+      ORDER BY fencing_token DESC, seq DESC
+    `).iterate(taskId, taskId);
+    for (const row of streak) {
+      if (row.outcome !== 'reconciled_lost') break;
+      count++;
+    }
+    if (count < this.maxConsecutiveReconcileLost) return;
+    const options = [OPTION_RETRY_LOST, OPTION_PAUSE, OPTION_FAIL];
+    return { id: randomUUID(), kind: reconcileLostCard, title: '任务连续失联熔断',
+      contextMd: `任务 ${taskId} 已连续失联回收 ${count} 次，已停止自动重派。`,
+      question: `已连续失联回收 ${count} 次。请选择继续重试（清零失联计数）、暂停任务或结案为失败。`,
+      options, recommendedOption: OPTION_PAUSE, details: { count } };
   }
 
   recordVerdict(taskId: string, verdict: Verdict, evidence: JsonValue, opts: LeaseWriteOptions): void {
@@ -508,6 +549,10 @@ export class TaskStateMachine {
         throw new InvalidStateTransitionError(taskId, task.status, 'rework_queued');
       }
       if (release.execution) this.recordExecution(taskId, release.execution, opts);
+      if (release.execution?.status === 'reconciled_lost') {
+        const card = this.lostCircuitCard(taskId);
+        if (card) return this.escalateTask(taskId, card, opts);
+      }
       if (release.countRework) this.ledger.db.prepare('UPDATE tasks SET rework_count = rework_count + 1 WHERE id = ?').run(taskId);
       this.supersedeWorkerQuestions(taskId, task.fencingToken, nowMs, release.reason);
       const updated = this.setTaskState(taskId, 'rework_queued', null, null, true, nowMs);
@@ -515,6 +560,13 @@ export class TaskStateMachine {
         previousFencingToken: task.fencingToken, reason: release.reason, countRework: release.countRework,
         ...(release.details === undefined ? {} : { details: release.details }) });
       return updated;
+    });
+  }
+
+  retryAfterReconcileLost(taskId: string, nowMs: number): void {
+    writeTransaction(this.ledger.db, () => {
+      const task = this.transitionTask(taskId, 'rework_queued', { nowMs });
+      this.appendTaskEvent(task, 'task.reconcile_lost_reset', {});
     });
   }
 

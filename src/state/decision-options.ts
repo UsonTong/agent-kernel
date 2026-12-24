@@ -3,13 +3,16 @@ import type { Ledger } from '../ledger/ledger.js';
 export const OPTION_REREVIEW = '重跑审查';
 export const OPTION_REWORK = '再派一轮返工';
 export const OPTION_FAIL = '结案为失败';
+export const OPTION_RETRY_LOST = '继续重试（清零失联计数）';
+export const OPTION_PAUSE = '暂停任务';
+export const reconcileLostCard = 'reconcile_lost_circuit';
 export const OPTION_REDELIVER = '重试交付';
 export const OPTION_DELIVER_PENDING = '交付到原仓库，标注待项目经理在 Windows 补验';
 export const environmentCard = 'verification_environment_failed';
 export const pendingExternalCard = 'verification_external_pending';
 
 export const choiceDecisionKinds = ['verification_failed', 'circuit_tripped', 'dispatch_failed', 'delivery_failed',
-  environmentCard, pendingExternalCard];
+  environmentCard, pendingExternalCard, reconcileLostCard];
 
 const destructive = /失败|取消|fail|cancel/i;
 const separator = /^[\s。.!！:：,，;；(（]/;

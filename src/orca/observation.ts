@@ -75,8 +75,8 @@ export async function sampleWorker(orca: WorkerObserver, dispatchId: string, row
   const activityTime = typeof row.lastActivity === 'number' || /^\d{4}-\d\d-\d\dT/.test(string(row.lastActivity) ?? '')
     ? row.lastActivity : undefined;
   const fingerprint = createHash('sha256').update(JSON.stringify([dispatchId, row.state, row.stage, row.status,
-    row.activity, activityTime, row.progressUpdatedAt,
-    row.terminalState, row.lastActivityAt, row.lastActiveAt, row.lastOutputAt, row.updatedAt, output?.text, messages])).digest('hex');
+    row.activity, waitingForHuman(row), activityTime, row.progressUpdatedAt,
+    row.terminalState, row.lastActivityAt, row.lastActiveAt, row.lastOutputAt, output?.text, messages])).digest('hex');
   // Match a provider diagnostic, never a rate limit mentioned in the task brief or a tool result.
   const last = Array.isArray(messages) ? record(messages.at(-1)) : undefined;
   const diagnostic = (last?.role === 'assistant' || last?.role === 'system') && Array.isArray(last.blocks)

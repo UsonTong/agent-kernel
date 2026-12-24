@@ -43,6 +43,18 @@ export type RequestLease = { id: string; projectId: string; token: number; owner
   mode: string; prompt: string; provider: string; model?: string | null; environment: string; dispatch: string | null; run: string | null;
   workspace: string | null; base: string | null; updatedAt: number };
 
+export function plannerRetryCount(ledger: Ledger, requestId: string): number {
+  // A clarification answer advances the round. This also counts retries recorded by older kernels.
+  return Number(ledger.db.prepare(`SELECT count(*) AS total FROM events
+    WHERE entity_type='request' AND entity_id=? AND event_type IN ('request.retry','request.lease_expired')
+    AND seq>COALESCE((SELECT MAX(seq) FROM events WHERE entity_type='request' AND entity_id=?
+      AND event_type='request.clarification_answered'),0)`).get(requestId, requestId)!.total);
+}
+
+export function plannerCircuitReason(count: number): string {
+  return `连续 ${count} 次规划超时/卡顿或执行失败，已熔断止损。`;
+}
+
 export function fenced<T>(ledger: Ledger, request: RequestLease, now: number, operation: () => T) {
   return writeTransaction(ledger.db, () => {
     if (!ledger.db.prepare(`SELECT 1 FROM plan_requests WHERE id=? AND status='planning'

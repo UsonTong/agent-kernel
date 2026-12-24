@@ -12,7 +12,7 @@ import { withKernelGit } from '../handoff/git.js';
 import type { JsonValue } from '../ledger/events.js';
 import type { Ledger } from '../ledger/ledger.js';
 import { writeTransaction } from '../ledger/transaction.js';
-import { observeDispatch, sampleWorker, waitingForHuman, type WorkerObserver } from '../orca/observation.js';
+import { observeDispatch, sampleWorker, type WorkerObserver } from '../orca/observation.js';
 import type { OrcaWorkerEvent } from '../orca/adapter.js';
 import { isStopUnknown, OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError, record, string, type OrcaRecord } from '../orca/runner.js';
 import type { OrcaWorkerHandle, WorkerLookupQuery, WorkerStartRequest } from '../orca/start.js';
@@ -94,6 +94,8 @@ export interface AutopilotOptions {
   reviewReader?: string;
   workerStartTimeoutMs?: number;
   workerStallMs?: number;
+  maxConsecutiveReconcileLost?: number;
+  plannerMaxStallRetries?: number;
   maxAutomaticRetries?: number;
   cooldownMs?: {
     quota?: number;
@@ -276,7 +278,7 @@ export class Autopilot {
     if (!Number.isSafeInteger(this.workerStartTimeoutMs) || this.workerStartTimeoutMs < 1000 || this.workerStartTimeoutMs > 600_000) {
       throw new RangeError('Invalid worker start timeout');
     }
-    this.state = new TaskStateMachine(ledger);
+    this.state = new TaskStateMachine(ledger, options.maxConsecutiveReconcileLost);
     this.policyStore = options.policyStore ?? new PolicyStore();
     this.processRegistry = options.processRegistry ?? new ProcessRegistry();
     this.budget = options.budgets ? new ProviderBudget(ledger, options.budgets) : undefined;
@@ -742,6 +744,10 @@ export class Autopilot {
     for (const row of rows) {
       if (row.status === 'claimed' && !this.inflight.has(row.id)) continue;
       if (row.expiresAt - now > this.leaseDurationMs / 2) continue;
+      if (row.status === 'running' && !this.inflight.has(row.id) && !this.pendingDecision(row.id, row.fencingToken)) {
+        const execution = this.execution(row.id, row.fencingToken);
+        if (execution && now - this.lastWorkerProgressAt(execution) >= this.workerStallMs()) continue;
+      }
       this.state.heartbeatLease(row.id, this.ownerId, row.fencingToken, this.leaseDurationMs, now);
     }
   }
@@ -1540,10 +1546,24 @@ export class Autopilot {
     return handled;
   }
 
-  private pendingDecision(taskId: string): boolean {
-    return Boolean(this.ledger.db.prepare(`SELECT 1 FROM decision_cards c WHERE task_id=? AND
+  private workerStallMs(): number {
+    return this.options.workerStallMs ?? 20 * 60_000;
+  }
+
+  private lastWorkerProgressAt(execution: ExecutionRow): number {
+    const row = this.ledger.db.prepare(`SELECT ts FROM events WHERE task_id=? AND fencing_token=? AND (
+      (event_type='execution.progress' AND entity_id=?) OR event_type IN ('task.dispatched','task.rework_requested','execution.handed_on')
+      OR (event_type='decision.applied' AND json_extract(payload_json,'$.action')='relayed'))
+      ORDER BY seq DESC LIMIT 1`).get(execution.taskId, execution.executionToken, execution.executionId);
+    return Number(row?.ts ?? execution.startedAt);
+  }
+
+  private pendingDecision(taskId: string, token: number): boolean {
+    return Boolean(this.ledger.db.prepare(`SELECT 1 FROM decision_cards c JOIN events opened
+      ON opened.entity_type='decision' AND opened.entity_id=c.id AND opened.event_type='decision.opened'
+      WHERE c.task_id=? AND opened.fencing_token=? AND c.kind IN ('worker_question','worker_escalation') AND
       (status='open' OR (status='answered' AND NOT EXISTS (SELECT 1 FROM events WHERE entity_type='decision'
-        AND entity_id=c.id AND event_type='decision.applied'))) LIMIT 1`).get(taskId));
+        AND entity_id=c.id AND event_type='decision.applied'))) LIMIT 1`).get(taskId, token));
   }
 
   private async checkProgress(execution: ExecutionRow, worker: OrcaRecord): Promise<void> {
@@ -1551,27 +1571,27 @@ export class Autopilot {
     const dispatchId = execution.dispatchId!;
     const task = this.task(taskId);
     if (task.status !== 'running' || task.fencingToken !== executionToken || task.leaseOwner !== this.ownerId) return;
-    if (waitingForHuman(worker) || this.pendingDecision(taskId)) {
+    if (this.pendingDecision(taskId, executionToken)) {
       this.state.observeWorker(taskId, executionId, dispatchId, null, this.credentials(task));
       return;
     }
     if (worker.liveness === 'exited' || worker.stage === 'settled' || worker.terminalState === 'released'
-      || ['succeeded', 'failed', 'stopped', 'cancelled'].includes(String(worker.state))
-      || (worker.liveness !== 'live' && worker.state !== 'running' && worker.stage !== 'running')) return;
+      || ['succeeded', 'failed', 'stopped', 'cancelled', 'missing', 'lost'].includes(String(worker.state))) return;
     const orca = this.client(execution.executionEnvironment);
-    const sample = await sampleWorker(orca, dispatchId, worker);
-    const idle = this.state.observeWorker(taskId, executionId, dispatchId, sample.fingerprint, this.credentials(task), sample.evidence);
-    if (idle < (this.options.workerStallMs ?? 20 * 60_000) && !sample.rateLimited) return;
+    const sample = await this.sampleProgress(orca, dispatchId, worker);
+    const idle = this.state.observeWorker(taskId, executionId, dispatchId, sample.fingerprint, this.credentials(task), sample.evidence,
+      this.lastWorkerProgressAt(execution));
+    if (idle < this.workerStallMs() && !sample.rateLimited) return;
 
-    // Recheck mail, identity, output and the lease immediately before stopping a live writer.
+    // Recheck identity, output, mail and the lease immediately before stopping a live writer.
+    const latest = await this.followAuthor(execution);
+    if (!latest || execution.dispatchId !== dispatchId || latest.liveness === 'exited'
+      || latest.stage === 'settled' || this.pendingDecision(taskId, executionToken)) return;
+    const check = await this.sampleProgress(orca, dispatchId, latest);
     const ids = this.authorDispatches(execution);
     if (runId && (await orca.peekRunMessages(runId)).some((e) => ids.includes(e.dispatchId) && !this.processed(e.id, taskId))) return;
-    const latest = await this.followAuthor(execution);
-    if (!latest || execution.dispatchId !== dispatchId || waitingForHuman(latest) || latest.liveness === 'exited'
-      || latest.stage === 'settled' || this.pendingDecision(taskId)) return;
-    const check = await sampleWorker(orca, dispatchId, latest);
     this.state.observeWorker(taskId, executionId, dispatchId, check.fingerprint, this.credentials(task), check.evidence);
-    if (check.fingerprint !== sample.fingerprint || this.pendingDecision(taskId)) return;
+    if (check.fingerprint !== sample.fingerprint || this.pendingDecision(taskId, executionToken)) return;
     const stopped = record(await orca.stopWorker(dispatchId));
     if (stopped?.dispatchId && stopped.dispatchId !== dispatchId) return;
     if (stopped?.state !== 'stopped' && stopped?.processAction !== 'closed_agent_terminal') {
@@ -1590,6 +1610,14 @@ export class Autopilot {
     await this.applyFailure(task, this.executionInput(execution, { status: 'failed', failureClass: failure.category,
       finishedAt: credentials.nowMs! }), provider, failure, credentials, null,
       sample.rateLimited ? 'Worker reported HTTP 429' : `No worker progress for ${idle} ms`);
+  }
+
+  private async sampleProgress(orca: AutopilotOrca, dispatchId: string, worker: OrcaRecord) {
+    try { return await sampleWorker(orca, dispatchId, worker); }
+    catch (error) {
+      this.options.onError?.(error);
+      return sampleWorker({}, dispatchId, worker);
+    }
   }
 
   private receive(task: TaskRow, event: OrcaWorkerEvent): number {
