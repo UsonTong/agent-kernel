@@ -21,6 +21,8 @@ flowchart LR
 
 `TaskStateMachine` 在事务内核验租约与 fencing token，并写入状态、执行、判决和事件。代码任务从独立 worktree 交付验收过的分支。跨模型审查独立于作者执行。Scratch 直出保留工作目录。账本用真实计数计算 `tokenShare` 和 `cacheHitRate`，缺失用量记为 `unavailable`。
 
+Orca 邮箱重建后，适配器按邮箱缓存 Run 绑定拒绝，直接从目标 Run 的协调者邮箱读取未读工作者消息。写信遇到明确的 Run 绑定拒绝时，临时终端接回目标 Run，完成发送或回复后关闭。
+
 ## 工作流、扇出和并发
 
 - `v0_direct` 用于 `adhoc` Scratch 和低风险改动。文档、资源和无适用命令的改动可在 Git 与安全检查后直出，源码运行相关轻量检查，可免跨模型二审。平衡模式下代码改动超过 3 个文件或 150 行会升到 `v1_standard`。

@@ -82,10 +82,19 @@ function startArgs(request: WorkerStartRequest): string[] {
   return args;
 }
 
-function parseEvent(value: unknown, dispatchId?: string): OrcaWorkerEvent | undefined {
+function parsePayload(value: unknown): OrcaRecord | undefined {
+  if (typeof value !== 'string') return record(value);
+  try {
+    return record(JSON.parse(value));
+  } catch {
+    return undefined;
+  }
+}
+
+function parseEvent(value: unknown): OrcaWorkerEvent | undefined {
   const message = record(value);
-  const payload = record(message?.payload);
-  if (!message || !payload || typeof payload.dispatchId !== 'string' || (dispatchId !== undefined && payload.dispatchId !== dispatchId)) {
+  const payload = parsePayload(message?.payload);
+  if (!message || !payload || typeof payload.dispatchId !== 'string') {
     return undefined;
   }
   const { type } = message;
@@ -113,14 +122,24 @@ function isMailboxInactive(error: unknown): boolean {
   return error instanceof Error && /\b(?:no stable pane identity|terminal_not_found|orphaned)\b/i.test(error.message);
 }
 
+function mismatchedRun(error: unknown): string | undefined {
+  if (error instanceof OrcaCommandError && (error.failure.timedOut || error.failure.response?.ok === true)) return undefined;
+  if (!(error instanceof Error)) return undefined;
+  return /\bThis caller is bound to Run [\w-]+, not Run ([\w-]+)\. Nothing changed\./i.exec(error.message)?.[1]
+    ?? /\bThis caller (?:is not bound to|does not coordinate) Run ([\w-]+)(?:, which is bound to|, which has no coordinator now)/i.exec(error.message)?.[1];
+}
+
+type Mailbox = { worktree: string; handle: Promise<string>; mismatchedRuns: Set<string> };
+
 export class OrcaAdapter {
   private readonly runner: OrcaCommandRunner;
   private readonly maxStartAttempts: number;
   private readonly retryDelayMs: number;
   private readonly pollIntervalMs: number;
   private startMode: StartRequestMode;
-  private mailbox: { worktree: string; handle: Promise<string> } | undefined;
+  private mailbox: Mailbox | undefined;
   private closingMailbox: Promise<void> | undefined;
+  private readonly runMail = new Map<string, Promise<unknown>>();
   private readonly starts = new Map<string, { fingerprint: string; promise: Promise<OrcaWorkerHandle> }>();
   private readonly workerTerminals = new Map<string, string>();
 
@@ -170,16 +189,11 @@ export class OrcaAdapter {
     }
     const folder = this.options.mailboxFolder;
     const ready = folder && worktreeSelector === `path:${folder}` ? this.registerFolder(folder) : Promise.resolve();
-    const handle = ready.then(() => this.command(['terminal', 'create', '--worktree', worktreeSelector, '--title', this.options.mailboxTitle ?? 'kernel-mailbox']))
-      .then((result) => {
-        const value = string(record(result.terminal)?.handle);
-        if (!value) throw new OrcaCommandError('invalid_response', 'Orca terminal create did not return a terminal handle');
-        return value;
-      }).catch((error: unknown) => {
-        if (this.mailbox?.handle === handle) this.mailbox = undefined;
-        throw error;
-      });
-    this.mailbox = { worktree: worktreeSelector, handle };
+    const handle = ready.then(() => this.createMailbox(worktreeSelector)).catch((error: unknown) => {
+      if (this.mailbox?.handle === handle) this.mailbox = undefined;
+      throw error;
+    });
+    this.mailbox = { worktree: worktreeSelector, handle, mismatchedRuns: new Set() };
     return handle;
   }
 
@@ -260,40 +274,40 @@ export class OrcaAdapter {
 
   async pollEvents(runId: string, dispatchId: string, timeoutMs = 30_000): Promise<OrcaWorkerEvent[]> {
     validInteger(timeoutMs, 'timeoutMs');
-    const result = await this.withMailboxRecovery((mailbox) => this.command([
-      'orchestration', 'check', '--terminal', mailbox, '--run', runId, '--peek', '--wait',
-      '--types', watchedTypes, '--timeout-ms', String(timeoutMs),
-    ], timeoutMs + 5000));
-    if (!Array.isArray(result.messages)) throw new OrcaCommandError('invalid_response', 'Orca check did not return a message list');
-    return result.messages.flatMap((row) => {
-      const event = parseEvent(row, dispatchId);
-      return event ? [event] : [];
-    });
+    const deadline = performance.now() + timeoutMs;
+    const messages = await this.checkRunMessages(runId, timeoutMs);
+    if (messages) return messages.filter((event) => event.dispatchId === dispatchId);
+    do {
+      const remaining = Math.max(1, Math.ceil(deadline - performance.now()));
+      let inbox: OrcaWorkerEvent[];
+      try {
+        inbox = await this.peekRunInbox(runId, remaining);
+      } catch (error) {
+        if (error instanceof OrcaCommandError && error.failure.timedOut && remaining <= timeoutMs) return [];
+        throw error;
+      }
+      const events = inbox.filter((event) => event.dispatchId === dispatchId);
+      if (events.length) return events;
+      const waitMs = Math.min(this.pollIntervalMs, deadline - performance.now());
+      if (waitMs > 0) await delay(waitMs);
+    } while (performance.now() < deadline);
+    return [];
   }
 
   /** Unread worker messages of a Run without consuming them; callers deduplicate by message ID. */
   async peekRunMessages(runId: string): Promise<OrcaWorkerEvent[]> {
-    const result = await this.withMailboxRecovery((mailbox) => this.command([
-      'orchestration', 'check', '--terminal', mailbox, '--run', runId, '--peek', '--types', watchedTypes,
-    ]));
-    if (!Array.isArray(result.messages)) throw new OrcaCommandError('invalid_response', 'Orca check did not return a message list');
-    return result.messages.flatMap((row) => {
-      const event = parseEvent(row);
-      return event ? [event] : [];
-    });
+    return await this.checkRunMessages(runId) ?? this.peekRunInbox(runId);
   }
 
   /** Mails a worker Dispatch from the kernel mailbox. A finished worker starts a follow-up turn. */
   async sendToDispatch(dispatchId: string, subject: string, body: string, type: 'question' | 'handoff' | 'status' = 'handoff'): Promise<OrcaRecord> {
-    return this.withMailboxRecovery((mailbox) => this.command([
-      'orchestration', 'send', '--from', mailbox, '--to', `dispatch:${dispatchId}`, '--type', type, '--subject', subject, '--body', body,
-    ]));
+    return this.sendMailboxCommand(['orchestration', 'send'],
+      ['--to', `dispatch:${dispatchId}`, '--type', type, '--subject', subject, '--body', body]);
   }
 
   /** Answers a worker question by its message ID. */
   async replyToMessage(messageId: string, body: string): Promise<OrcaRecord> {
-    const mailbox = await this.mailboxHandle();
-    return this.command(['orchestration', 'reply', '--from', mailbox, '--id', messageId, '--body', body]);
+    return this.sendMailboxCommand(['orchestration', 'reply'], ['--id', messageId, '--body', body]);
   }
 
   async worktreeBranch(selector: string): Promise<string> {
@@ -337,7 +351,7 @@ export class OrcaAdapter {
       return false;
     }
     if (this.mailbox || this.closingMailbox) return false;
-    this.mailbox = { worktree: worktreeSelector, handle: Promise.resolve(handle) };
+    this.mailbox = { worktree: worktreeSelector, handle: Promise.resolve(handle), mismatchedRuns: new Set() };
     return true;
   }
 
@@ -405,18 +419,100 @@ export class OrcaAdapter {
     return Promise.reject(new OrcaCommandError('mailbox_required', 'Create an Orca mailbox terminal before dispatch or polling'));
   }
 
-  private async withMailboxRecovery<T>(run: (handle: string) => Promise<T>, recovery = { retried: false }): Promise<T> {
+  private async createMailbox(worktree: string, title = this.options.mailboxTitle ?? 'kernel-mailbox'): Promise<string> {
+    const result = await this.command(['terminal', 'create', '--worktree', worktree, '--title', title]);
+    const handle = string(record(result.terminal)?.handle);
+    if (!handle) throw new OrcaCommandError('invalid_response', 'Orca terminal create did not return a terminal handle');
+    return handle;
+  }
+
+  private async checkRunMessages(runId: string, timeoutMs?: number): Promise<OrcaWorkerEvent[] | undefined> {
+    return this.withMailboxRecovery(async (handle, mailbox) => {
+      if (mailbox.mismatchedRuns.has(runId)) return undefined;
+      const wait = timeoutMs === undefined ? [] : ['--wait'];
+      const timeout = timeoutMs === undefined ? [] : ['--timeout-ms', String(timeoutMs)];
+      let result: OrcaRecord;
+      try {
+        result = await this.command([
+          'orchestration', 'check', '--terminal', handle, '--run', runId, '--peek', ...wait,
+          '--types', watchedTypes, ...timeout,
+        ], timeoutMs === undefined ? undefined : timeoutMs + 5000);
+      } catch (error) {
+        if (mismatchedRun(error) !== runId) throw error;
+        mailbox.mismatchedRuns.add(runId);
+        return undefined;
+      }
+      if (!Array.isArray(result.messages)) throw new OrcaCommandError('invalid_response', 'Orca check did not return a message list');
+      return result.messages.map((row) => parseEvent(row)).filter((event) => event !== undefined);
+    });
+  }
+
+  private async peekRunInbox(runId: string, timeoutMs?: number): Promise<OrcaWorkerEvent[]> {
+    const result = await this.command(['orchestration', 'inbox', '--terminal', `run:${runId}`, '--limit', '100', '--full'], timeoutMs);
+    if (!Array.isArray(result.messages)) throw new OrcaCommandError('invalid_response', 'Orca inbox did not return a message list');
+    const unread = result.messages.flatMap((value) => {
+      const row = record(value);
+      if (!row || (row.read === undefined ? row.handled === true : row.read !== 0)) return [];
+      const event = parseEvent(row);
+      return event ? [{ event, sequence: typeof row.sequence === 'number' ? row.sequence : Infinity }] : [];
+    });
+    // Reversing the inbox's newest-first order also gives FIFO for rows without a sequence.
+    return unread.reverse().sort((a, b) => a.sequence - b.sequence).map(({ event }) => event);
+  }
+
+  private async sendMailboxCommand(command: readonly string[], args: readonly string[]): Promise<OrcaRecord> {
+    let worktree: string | undefined;
+    try {
+      return await this.withMailboxRecovery((handle, mailbox) => {
+        worktree = mailbox.worktree;
+        return this.command([...command, '--from', handle, ...args]);
+      });
+    } catch (error) {
+      const runId = mismatchedRun(error);
+      if (!runId || !worktree) throw error;
+      return this.withRunMailbox(runId, worktree, (temporary) =>
+        this.command([...command, '--from', temporary, ...args, '--run', runId]));
+    }
+  }
+
+  private async withRunMailbox<T>(runId: string, worktree: string, action: (handle: string) => Promise<T>): Promise<T> {
+    // A concurrent run-use would fence the first temporary coordinator.
+    const previous = this.runMail.get(runId) ?? Promise.resolve();
+    const pending = previous.catch(() => undefined).then(async () => {
+      const handle = await this.createMailbox(worktree, 'kernel-run-mailbox');
+      try {
+        await this.command(['orchestration', 'run-use', '--id', runId, '--from', handle]);
+        return await action(handle);
+      } finally {
+        try {
+          await this.command(['terminal', 'close', '--terminal', handle]);
+        } catch (error) {
+          if (!isMailboxInactive(error)) throw error;
+        }
+      }
+    });
+    this.runMail.set(runId, pending);
+    try {
+      return await pending;
+    } finally {
+      if (this.runMail.get(runId) === pending) this.runMail.delete(runId);
+    }
+  }
+
+  private async withMailboxRecovery<T>(run: (handle: string, mailbox: Mailbox) => Promise<T>, recovery = { retried: false }): Promise<T> {
     const handle = this.mailboxHandle();
     const mailbox = this.mailbox;
     const terminal = await handle;
     try {
-      return await run(terminal);
+      return await run(terminal, mailbox!);
     } catch (error) {
       if (!mailbox || !this.mailbox || this.closingMailbox || recovery.retried || !isMailboxInactive(error)) throw error;
       recovery.retried = true;
       // Concurrent failures against the old mailbox share its replacement.
       if (this.mailbox === mailbox) this.mailbox = undefined;
-      return run(await this.ensureMailboxTerminal(mailbox.worktree));
+      const replacement = this.ensureMailboxTerminal(mailbox.worktree);
+      const current = this.mailbox!;
+      return run(await replacement, current);
     }
   }
 
