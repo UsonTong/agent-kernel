@@ -135,7 +135,8 @@ export class MergeCoordinator {
         const nowMs = clock();
         try {
           const accepted = candidate;
-          const complete = () => this.state.transitionTask(options.taskId, 'done', { ...credentials, nowMs });
+          const complete = () => this.state.transitionTask(options.taskId, 'done', { ...credentials, nowMs,
+            landed: { baseCommit: beforeHead, headCommit: accepted.head, branch } });
           if (branch === project.defaultBranch && contract.commands.some((command) => command.knownVitestFailures || command.nodeTestBaseline)) {
             completed = writeTransaction(this.ledger.db, () => {
               const registered = projectContract(this.ledger, project.id);

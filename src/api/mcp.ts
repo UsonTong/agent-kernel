@@ -4,11 +4,18 @@ const versions = ['2025-06-18', '2025-03-26'];
 const str = { type: 'string' };
 const num = { type: 'integer' };
 const obj = { type: 'object' };
+const laneFields = {
+  lane: { type: 'string', enum: ['normal', 'express'] },
+  demoteActiveExpress: { type: 'boolean' },
+};
 
 function tools(service: KernelApiService) {
   function tool(description: string, properties: Record<string, object>, required: string[], call: (a: Record<string, unknown>) => unknown | Promise<unknown>) {
     return { description, inputSchema: { type: 'object', properties, required }, call };
   }
+  const reprioritize = tool('Atomically update priority, lane or queue position for a queued/rework_queued/paused task',
+    { taskId: str, priority: num, pinToTop: { type: 'boolean' }, ...laneFields }, ['taskId'],
+    (a) => service.reprioritizeTask(stringField(a, 'taskId'), a));
   return new Map(Object.entries({
     kernel_status: tool('Read kernel health and counts', {}, [], () => service.health()),
     get_policy: tool('Read the active declarative permission policy', {}, [], () => service.getPolicy()),
@@ -67,6 +74,7 @@ function tools(service: KernelApiService) {
       (a) => service.getTask(stringField(a, 'taskId'))),
     enqueue_task: tool('Enqueue a task in a registered project (or built-in adhoc project when omitted). Optionally cancel replaced tasks and return the IDs actually cancelled.', {
       id: str, projectId: str, title: str, spec: obj, priority: num, maxRework: num, baseRef: str,
+      ...laneFields,
       supersedesTaskIds: { type: 'array', items: str, description: 'IDs of active tasks replaced by this task' },
       verifyProfile: { type: 'string', enum: ['standard', 'fast'] },
       workflowMode: { type: 'string', enum: ['v0_direct', 'v1_standard', 'v2_guarded'] },
@@ -111,11 +119,8 @@ function tools(service: KernelApiService) {
       mode: { type: 'string', enum: ['follow_up', 'steer'] },
       interruptVerify: { type: 'boolean' },
     }, ['taskId', 'message'], (a) => service.steerTask(stringField(a, 'taskId'), a)),
-    reprioritize_task: tool('Atomically update priority or pin a queued/rework_queued/paused task to the top of its project queue', {
-      taskId: str,
-      priority: num,
-      pinToTop: { type: 'boolean' },
-    }, ['taskId'], (a) => service.reprioritizeTask(stringField(a, 'taskId'), a)),
+    reprioritize_task: reprioritize,
+    reprioritize,
     list_task_signals: tool('List persisted control and steer signals for a task', { taskId: str }, ['taskId'],
       (a) => service.listTaskSignals(stringField(a, 'taskId'))),
     fail_task: tool('Close a queued, paused or needs_decision task as failed with an audit reason', { taskId: str, reason: str }, ['taskId', 'reason'],
@@ -164,7 +169,10 @@ export function createMcpHandler(service: KernelApiService) {
           const value = await tool.call(args);
           return result({ content: [{ type: 'text', text: JSON.stringify(value) }] });
         } catch (error) {
-          return result({ isError: true, content: [{ type: 'text', text: apiError(error).message }] });
+          const failure = apiError(error);
+          const details = failure.details && { status: failure.status, error: failure.message, ...failure.details };
+          return result({ isError: true, ...(details ? { structuredContent: details } : {}),
+            content: [{ type: 'text', text: details ? JSON.stringify(details) : failure.message }] });
         }
       }
       return { status: 200, body: rpcError(id, -32601, 'Method not found') };

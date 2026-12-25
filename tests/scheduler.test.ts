@@ -42,6 +42,63 @@ function begin(state: TaskStateMachine, plan: DispatchPlan, nowMs: number) {
   return { credentials, execution };
 }
 
+test('ADR-14 express overflows all three coding caps by one and freezes fresh same-project work', t => {
+  const { ledger, state, addTask } = fixture(t);
+  const scheduler = new Scheduler(ledger, { maxGlobalCoding: 1, maxPerProvider: 1 });
+  addTask('running', 'p1', 'codex');
+  const [old] = scheduler.tick(1).dispatches;
+  const { credentials, execution } = begin(state, old!, 2);
+  addTask('urgent', 'p1', 'codex');
+  addTask('urgent-elsewhere', 'p2', 'codex');
+  addTask('normal-next', 'p1', 'codex', 1000);
+  state.setTaskLane('urgent', 'express', 3);
+  state.setTaskLane('urgent-elsewhere', 'express', 3);
+  const batch = scheduler.tick(3);
+  assert.deepEqual(batch.dispatches.map(plan => plan.taskId), ['urgent']);
+  assert.ok(batch.skipped.some(skip => skip.taskId === 'urgent-elsewhere' && skip.reason === 'global_concurrency'));
+  const urgent = begin(state, batch.dispatches[0]!, 4);
+  assert.equal(state.getTask('running').status, 'running');
+  assert.equal(ledger.db.prepare('SELECT status FROM executions WHERE id=?').get(execution.id)?.status, 'running');
+  state.transitionTask('running', 'verifying', { ...credentials, nowMs: 5 });
+  state.transitionTask('running', 'ready_to_merge', { ...credentials, nowMs: 6 });
+  state.transitionTask('urgent', 'verifying', { ...urgent.credentials, nowMs: 7 });
+  state.setTaskLane('urgent-elsewhere', 'normal', 7);
+  assert.deepEqual(scheduler.tick(8, 'normal-next').skipped.find(skip => skip.taskId === 'normal-next'),
+    { taskId: 'normal-next', reason: 'express_freeze' });
+  state.setTaskLane('urgent', 'normal', 9);
+  state.transitionTask('urgent', 'ready_to_merge', { ...urgent.credentials, nowMs: 9 });
+  assert.equal(scheduler.tick(10).dispatches[0]?.taskId, 'normal-next');
+});
+
+test('ADR-14 hour-old normal work outranks a fresh high priority arrival with express switched off', t => {
+  const { ledger, state, addTask } = fixture(t);
+  const hour = 60 * 60_000;
+  const scheduler = new Scheduler(ledger, {
+    maxGlobalCoding: 1, express: { maxGlobal: 0, maxPerProject: 1, autoPriority: 100, agingBoostMinutes: 60 },
+  });
+  addTask('old', 'p1');
+  addTask('high', 'p1', 'codex', 1000, 1, hour - 1);
+  state.setTaskLane('high', 'express', hour - 1);
+  assert.deepEqual(scheduler.tick(hour).dispatches.map(plan => plan.taskId), ['old']);
+});
+
+test('ADR-14 records the express landing atomically with verified completion', t => {
+  const { ledger, state, addTask } = fixture(t);
+  addTask('landing', 'p1');
+  state.setTaskLane('landing', 'express', 1);
+  const scheduler = new Scheduler(ledger);
+  const [plan] = scheduler.tick(2).dispatches;
+  const { credentials, execution } = begin(state, plan!, 3);
+  state.transitionTask('landing', 'verifying', { ...credentials, nowMs: 4 });
+  state.recordVerdict('landing', 'verified', {}, { ...credentials, nowMs: 5 });
+  state.completeVerifiedTask('landing', { ...execution, status: 'completed', finishedAt: 6 },
+    { branch: 'work', commit: 'head', baseCommit: 'base' }, { ...credentials, nowMs: 6 },
+    () => ({ branch: 'published', commit: 'head' }));
+  assert.equal(state.getTask('landing').status, 'done');
+  assert.deepEqual(ledger.queryEvents({ limit: 50 }).filter(event => event.eventType === 'express_landed')
+    .map(event => event.payload), [{ projectId: 'p1', taskId: 'landing', headCommit: 'head', branch: 'published' }]);
+});
+
 test('schedules ten tasks across three projects in multiple rounds within all concurrency limits', (t) => {
   const { ledger, state, addTask } = fixture(t);
   const tasks = [

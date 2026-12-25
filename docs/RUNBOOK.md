@@ -64,7 +64,25 @@ npm.cmd run baseline -- --db "$restored" --limit 20 --json
 
 审批后从最新只读账本用 `--output <已存在的私有目录>` 生成契约请求体与 `concurrency-updates.json`，核对差异。为含已知失败基线的 AIGC 请求补齐 `approval.by` 和 `approval.reason`，再使用现有受认证的 `PUT /api/projects/<id>/contract` 与 `POST /api/projects/<id>/concurrency` 提交变更。应用前保留旧契约与旧并发值用于回退。
 
-重验货受全局 `KERNEL_VERIFY_MAX_CONCURRENT=4`（1..16）和项目级 `KERNEL_VERIFY_MAX_PER_PROJECT=1`（正整数）限制。可在 `/health` 的 `verifyLimits` 核对生效值。等待名额期间验货命令尚未启动计时。单次本地验货内的并行组由 `KERNEL_VERIFY_PARALLEL_MAX=2` 控制。可选设置 `KERNEL_VERIFY_PNPM_SNAPSHOT` 为由运维发布的只读目录。子目录按 `<platform>-<arch>-<Node版本>/<基线commit>` 命名，包含在同一平台对该基线执行冻结无脚本安装生成的根和各子包 `node_modules`，保留相对链接与工作区布局。仅发布完整、可迁移、不会嵌入基线工作区源码的安装快照。内核复制或写时复制到验货导出，依赖输入变化、快照缺失或无效时照常安装。
+单次本地验货内的并行组由 `KERNEL_VERIFY_PARALLEL_MAX=2` 控制。可选设置 `KERNEL_VERIFY_PNPM_SNAPSHOT` 为由运维发布的只读目录。子目录按 `<platform>-<arch>-<Node版本>/<基线commit>` 命名，包含在同一平台对该基线执行冻结无脚本安装生成的根和各子包 `node_modules`，保留相对链接与工作区布局。仅发布完整、可迁移、不会嵌入基线工作区源码的安装快照。内核复制或写时复制到验货导出，依赖输入变化、快照缺失或无效时照常安装。
+
+### ADR-14 配置、监测与维护窗口
+
+| 环境变量 | 默认 | 作用 |
+| --- | --- | --- |
+| `KERNEL_VERIFY_MAX_CONCURRENT` | 4 | 快重合计全局上限，范围 1..16 |
+| `KERNEL_VERIFY_MAX_PER_PROJECT_HEAVY` | 1 | 单仓重验槽，正整数。未设置时读取旧 `KERNEL_VERIFY_MAX_PER_PROJECT` |
+| `KERNEL_VERIFY_MAX_PER_PROJECT_FAST` | 1 | 单仓快验槽，0 恢复共用重槽 |
+| `KERNEL_EXPRESS_MAX_PER_PROJECT` | 1 | 同项目未结案急单名额 |
+| `KERNEL_EXPRESS_MAX_GLOBAL` | 2 | 全局未结案急单名额，0 关闭急诊溢流、优先派发和冻结 |
+| `KERNEL_EXPRESS_AUTO_PRIORITY` | 100 | 请求省略车道时自动尝试急诊的优先级门槛，0 关闭自动映射 |
+| `KERNEL_AGING_BOOST_MINUTES` | 60 | 普通任务从创建起达到该时长进入老单优先组 |
+
+- `/health.verifyLimits` 提供 `global`、`perProject`、`perProjectHeavy` 和 `perProjectFast`。兼容值 `perProject` 等于重验槽，旧键 `maxConcurrentVerify` 和 `maxConcurrentVerifyPerProject` 继续返回。
+- `/health.expressLimits` 提供 `maxPerProject`、`maxGlobal`、`autoPriority`、`agingBoostMinutes`、`reserved`、`active` 和 `activeByProject`。占槽详情见冲突的 `activeExpressTasks`。确认替换时重发请求并设 `demoteActiveExpress: true`，核对旧工位仍在运行。
+- 排查验证争用时对照 `verifyLane`、`verifyQueueWaitMs` 和全局额度。重验排队且无在途重验时，下一可用的最后一个全局槽保留给重验。急诊风险升档优先拿重槽，命令超时从启动时计算。
+- 一键降级在维护窗口完成。等待在途派发和验货收敛，将服务环境设为 `KERNEL_EXPRESS_MAX_GLOBAL=0`、`KERNEL_VERIFY_MAX_PER_PROJECT_FAST=0`，必要时单独设 `KERNEL_EXPRESS_AUTO_PRIORITY=0`。获批后重启 `AgentKernelWinV2` 载入配置，访问 `/health` 核对 `maxGlobal=0` 和 `perProjectFast=0`。已有车道标签随账本留存。
+- 完整回滚在维护窗口对 ADR-14 提交执行 `git revert`，重新构建部署并核对健康、队列和验货命令。SQLite 无需迁移。恢复功能时将开关恢复为维护前的数值，再按同一窗口流程载入并核对。
 
 ### ADR-13 云灵快速档灰度
 

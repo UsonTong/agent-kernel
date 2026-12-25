@@ -25,6 +25,7 @@ import { ProviderBudget, providerCooldownUntil, recordProviderCooldown, type Bud
 import { classifyFailure, type FailureClassification } from '../routing/failures.js';
 import { chooseRoute, type Route, type RouteChoice, type RouterOptions } from '../routing/router.js';
 import { Scheduler, type DispatchPlan, type SchedulerLimitsSnapshot } from '../scheduler/scheduler.js';
+import type { expressLimits } from '../scheduler/express.js';
 import { TaskStateMachine, type DecisionCardInput, type ExecutionInput, type LeaseWriteOptions } from '../state/state-machine.js';
 import { choiceDecisionKinds, environmentCard, OPTION_DELIVER_PENDING, OPTION_FAIL, OPTION_REDELIVER, OPTION_REREVIEW, OPTION_REWORK,
   parseDecisionOption, pendingExternalCard, recordUnparsedDecision } from '../state/decision-options.js';
@@ -74,6 +75,7 @@ export interface AutopilotOptions {
   intervalMs?: number;
   leaseDurationMs?: number;
   maxGlobalCoding?: number;
+  express?: ReturnType<typeof expressLimits>;
   maxPendingReview?: number;
   maxPerProvider?: number | Readonly<Record<string, number>>;
   router?: Omit<RouterOptions, 'availability'>;
@@ -126,6 +128,8 @@ export interface AutopilotPassReport {
 }
 
 type TaskRow = {
+  priority: number;
+  lane: string | null;
   taskId: string; projectId: string; title: string; specJson: string; status: string; fencingToken: number;
   leaseOwner: string | null; leaseExpiresAt: number | null; reworkCount: number; maxRework: number; fanoutDepth: number;
   executionEnvironment: string; orcaRepo: string | null; projectName: string; repoPath: string; defaultBranch: string;
@@ -285,6 +289,7 @@ export class Autopilot {
     this.planner = new Planner(ledger, options, this.clock, env => this.client(env),
       provider => this.availability(provider), env => this.rememberMailbox(env));
     this.scheduler = new Scheduler(ledger, {
+      ...(options.express ? { express: options.express } : {}),
       ownerId: this.ownerId, leaseDurationMs: this.leaseDurationMs, projectIds: options.projectIds,
       ...(options.maxGlobalCoding === undefined ? {} : { maxGlobalCoding: options.maxGlobalCoding }),
       ...(options.maxPendingReview === undefined ? {} : { maxPendingReview: options.maxPendingReview }),
@@ -444,6 +449,7 @@ export class Autopilot {
 
   private task(taskId: string): TaskRow {
     return this.ledger.db.prepare(`SELECT t.id AS taskId, t.project_id AS projectId, t.title, t.spec_json AS specJson, t.status,
+      t.priority, json_extract(t.spec_json, '$.lane') AS lane,
       t.fencing_token AS fencingToken, t.lease_owner AS leaseOwner, t.lease_expires_at AS leaseExpiresAt,
       t.rework_count AS reworkCount, t.max_rework AS maxRework, t.fanout_depth AS fanoutDepth, p.name AS projectName, p.repo_path AS repoPath,
       p.execution_environment AS executionEnvironment, p.orca_repo AS orcaRepo, p.default_branch AS defaultBranch FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.id = ?`).get(taskId) as unknown as TaskRow;
@@ -2040,6 +2046,10 @@ export class Autopilot {
         result = await verifyCommit({ signal: abortController.signal, repoPath: host ? task.repoPath : worktreePath, baseCommit, headCommit, contract,
           trustedDependencyRepo: task.repoPath,
           projectId: task.projectId, policy: activePolicy, processRegistry: this.processRegistry, taskId,
+          express: latest.lane === 'express',
+          priority: latest.priority,
+          isExpressPriority: () => this.scheduler.express.maxGlobal > 0 && this.scheduler.express.maxPerProject > 0
+            && this.task(taskId)?.lane === 'express',
           ledger: this.ledger, executionId: execution.executionId,
           attempt: Math.max(1, (summary.attempt ?? 1) + task.reworkCount),
           ...(this.options.onError ? { onTelemetryError: this.options.onError } : {}),

@@ -176,6 +176,9 @@ export interface VerifyCommitRequest {
   /** Verification rigor profile: 'standard' runs second-model review; 'fast' runs all deterministic gates and skips second-model review unless escalated by riskPaths. */
   verifyProfile?: VerifyProfile;
   waveRole?: 'intermediate' | 'join';
+  express?: boolean;
+  isExpressPriority?: () => boolean;
+  priority?: number;
   /** The caller verified the task worktree is clean at the submitted baseline. */
   cleanReadOnlySubmission?: boolean;
   /** Optional V2 three-tier workflow mode ('v0_direct' | 'v1_standard' | 'v2_guarded'). */
