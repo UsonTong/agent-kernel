@@ -11,7 +11,7 @@ import { followDispatch } from '../orca/observation.js';
 import type { ObservedWorker, ReconcileOrca } from './orca.js';
 import { isStopUnknown } from '../orca/runner.js';
 import { pruneOrphanTempDirs } from '../runtime/temp-directories.js';
-import { pruneManagedWorktrees } from './worktree-cleanup.js';
+import { pruneManagedWorktrees, type TerminateWorkspaceProcessesOptions } from './worktree-cleanup.js';
 
 export type ReconcileReason = 'periodic' | 'wake_from_sleep' | 'startup';
 
@@ -32,6 +32,7 @@ export interface ReconcilerOptions {
   tempRoot?: string;
   kernelStartedAtMs?: number;
   tempDirGraceMs?: number;
+  processCleanup?: TerminateWorkspaceProcessesOptions;
   verifyRecoveredCommit?: (candidate: RecoveredCommitRequest) => boolean | Promise<boolean>;
   onError?: (error: unknown) => void;
 }
@@ -43,6 +44,7 @@ export interface ReconcileReport {
   settledExecutions: string[];
   cleanedWorkers: string[];
   prunedWorktrees: string[];
+  terminatedOrphanProcesses: number;
   prunedTempDirs: number;
   errors: { subject: string; message: string }[];
 }
@@ -127,7 +129,7 @@ export class Reconciler {
 
   private async run(reason: ReconcileReason, now: number, tempCutoff: number): Promise<ReconcileReport> {
     const report: ReconcileReport = { reason, reclaimed: this.state.reclaimExpiredLeases(now).map(({ id }) => id),
-      recoveredMerges: [], settledExecutions: [], cleanedWorkers: [], prunedWorktrees: [], prunedTempDirs: 0, errors: [] };
+      recoveredMerges: [], settledExecutions: [], cleanedWorkers: [], prunedWorktrees: [], terminatedOrphanProcesses: 0, prunedTempDirs: 0, errors: [] };
     const token = process.env.KERNEL_TOKEN;
     const reportError = (subject: string, error: unknown): void => {
       const message = error instanceof Error ? error.message : String(error);
@@ -244,16 +246,19 @@ export class Reconciler {
         protectedWorktrees: liveWorktrees,
         clock: this.clock,
         ...(this.options.tempRoot ? { tempRoot: this.options.tempRoot } : {}),
+        ...(this.options.processCleanup ? { processCleanup: this.options.processCleanup } : {}),
         onError: (error) => reportError('worktree_prune', error),
       });
       report.prunedWorktrees.push(...pruned.map((item) => item.worktreePath));
+      report.terminatedOrphanProcesses += pruned.reduce((sum, item) => sum + item.terminatedOrphanProcesses, 0);
     } catch (error) {
       reportError('worktree_prune', error);
     }
     this.ledger.appendEvent({ ts: this.clock(), entityType: 'kernel', entityId: 'reconciler', eventType: 'reconcile.cycle_completed',
       payload: { reason, reclaimed: report.reclaimed.length, recoveredMerges: report.recoveredMerges.length,
         settledExecutions: report.settledExecutions.length, cleanedWorkers: report.cleanedWorkers.length,
-        prunedWorktrees: report.prunedWorktrees.length, prunedTempDirs: report.prunedTempDirs, errors: report.errors.length,
+        prunedWorktrees: report.prunedWorktrees.length, terminatedOrphanProcesses: report.terminatedOrphanProcesses,
+        prunedTempDirs: report.prunedTempDirs, errors: report.errors.length,
         ...(report.errors.length ? { errorSamples: report.errors.slice(0, 5).map(({ subject, message }) =>
           ({ subject, message: message.slice(0, 200) })) } : {}) } });
     return report;

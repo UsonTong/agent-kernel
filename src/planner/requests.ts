@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { MAX_ATTACHMENTS, normalizeAttachments, normalizeOwnerVerbatim } from '../autopilot/spec.js';
 import type { JsonValue } from '../ledger/events.js';
 import type { Ledger } from '../ledger/ledger.js';
 import { writeTransaction } from '../ledger/transaction.js';
@@ -13,10 +14,42 @@ export const requestFields = `id,project_id AS projectId,prompt,mode,status,roun
   decision_card_id AS decisionCardId,enqueued_task_ids_json AS enqueuedTaskIds,summary,error,
   created_at AS createdAt,updated_at AS updatedAt`;
 
+export interface RequestSubmissionContext {
+  baseRef?: string;
+  attachments: string[];
+  ownerVerbatim?: string;
+}
+
+export function requestSubmissionContext(ledger: Ledger, requestId: string): RequestSubmissionContext {
+  const row = ledger.db.prepare(`SELECT payload_json AS payload FROM events
+    WHERE entity_type='request' AND entity_id=? AND event_type='request.submitted' ORDER BY seq LIMIT 1`).get(requestId) as
+    { payload?: string } | undefined;
+  let baseRef: string | undefined;
+  let attachments: string[] = [];
+  let ownerVerbatim: string | undefined;
+  if (typeof row?.payload === 'string') {
+    try {
+      const parsed = JSON.parse(row.payload) as Record<string, unknown>;
+      if (typeof parsed.baseRef === 'string') baseRef = parsed.baseRef;
+      attachments = normalizeAttachments(parsed.attachments);
+      ownerVerbatim = normalizeOwnerVerbatim(parsed.ownerVerbatim);
+    } catch {
+      // Ignore malformed historical event payloads.
+    }
+  }
+  if (!ownerVerbatim) {
+    const req = ledger.db.prepare('SELECT prompt FROM plan_requests WHERE id=?').get(requestId) as { prompt?: string } | undefined;
+    ownerVerbatim = normalizeOwnerVerbatim(req?.prompt);
+  }
+  return {
+    ...(baseRef !== undefined ? { baseRef } : {}),
+    attachments,
+    ...(ownerVerbatim !== undefined ? { ownerVerbatim } : {}),
+  };
+}
+
 export function requestBaseRef(ledger: Ledger, requestId: string): string | undefined {
-  const row = ledger.db.prepare(`SELECT json_extract(payload_json, '$.baseRef') AS baseRef FROM events
-    WHERE entity_type='request' AND entity_id=? AND event_type='request.submitted' ORDER BY seq LIMIT 1`).get(requestId);
-  return typeof row?.baseRef === 'string' ? row.baseRef : undefined;
+  return requestSubmissionContext(ledger, requestId).baseRef;
 }
 
 export function requestRow(row: Record<string, unknown>) {
@@ -69,15 +102,23 @@ export function fenced<T>(ledger: Ledger, request: RequestLease, now: number, op
   });
 }
 
-function serializePlannedTaskSpec(task: PlannedTask, baseRef: string | undefined, waveRole?: 'intermediate' | 'join'): string {
+function serializePlannedTaskSpec(
+  task: PlannedTask,
+  context: RequestSubmissionContext,
+  waveRole?: 'intermediate' | 'join',
+): string {
   const spec: Record<string, unknown> = {
     kind: task.kind,
     goal: task.goal,
     acceptance: task.acceptance,
     constraints: task.constraints,
   };
+  const mergedAttachments = [...new Set([...context.attachments, ...(task.attachments ?? [])])].slice(0, MAX_ATTACHMENTS);
+  if (mergedAttachments.length) spec.attachments = mergedAttachments;
+  const ownerVerbatim = context.ownerVerbatim ?? task.ownerVerbatim;
+  if (ownerVerbatim) spec.ownerVerbatim = ownerVerbatim;
   if (task.ownedPaths !== undefined) spec.ownedPaths = task.ownedPaths;
-  if (baseRef !== undefined) spec.baseRef = baseRef;
+  if (context.baseRef !== undefined) spec.baseRef = context.baseRef;
   const workflowMode = task.workflowMode ?? (waveRole === 'join' ? 'v2_guarded' : undefined);
   if (workflowMode) spec.workflowMode = workflowMode;
   const verifyProfile = task.verifyProfile ?? (waveRole === 'intermediate' ? 'fast'
@@ -116,7 +157,7 @@ function enqueuePlannedTasks(
 ): SettledPlanMeta {
   const state = new TaskStateMachine(ledger);
   const wavePlan = isWaveStructuredPlan(result);
-  const baseRef = requestBaseRef(ledger, requestId);
+  const context = requestSubmissionContext(ledger, requestId);
 
   // Single task with no joinTask: direct standalone enqueue, zero join overhead.
   if (result.tasks.length === 1 && !result.joinTask) {
@@ -126,7 +167,7 @@ function enqueuePlannedTasks(
       id: taskId,
       projectId,
       title: single!.title,
-      spec: serializePlannedTaskSpec(single!, baseRef),
+      spec: serializePlannedTaskSpec(single!, context),
       priority: 0,
       maxRework: 2,
     }, now);
@@ -142,7 +183,7 @@ function enqueuePlannedTasks(
         id: taskId,
         projectId,
         title: task.title,
-        spec: serializePlannedTaskSpec(task, baseRef),
+        spec: serializePlannedTaskSpec(task, context),
         priority: 0,
         maxRework: 2,
       }, now);
@@ -193,7 +234,7 @@ function enqueuePlannedTasks(
       id: node.taskId,
       projectId,
       title: node.task.title,
-      spec: serializePlannedTaskSpec(node.task, baseRef, wave2.length ? (node.wave === 2 ? 'join' : 'intermediate') : undefined),
+      spec: serializePlannedTaskSpec(node.task, context, wave2.length ? (node.wave === 2 ? 'join' : 'intermediate') : undefined),
       priority: 0,
       maxRework: 2,
       ...(fanoutParentId ? { fanoutParentId } : {}),

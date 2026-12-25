@@ -5,6 +5,9 @@ import type { VerifyProfile } from '../verify/contract.js';
 
 export const TASK_KINDS = ['backend', 'frontend', 'test', 'research'] as const;
 export type TaskKind = (typeof TASK_KINDS)[number];
+export const MAX_ATTACHMENTS = 32;
+export const MAX_ATTACHMENT_LENGTH = 1000;
+export const MAX_OWNER_VERBATIM_LENGTH = 8000;
 
 /** The task spec fields the autopilot reads. Unknown fields are kept in the ledger and ignored here. */
 export interface TaskSpec {
@@ -12,6 +15,8 @@ export interface TaskSpec {
   goal: string;
   acceptance: string[];
   constraints: string[];
+  attachments?: string[];
+  ownerVerbatim?: string;
   provider?: string;
   model?: string;
   effort?: string;
@@ -32,6 +37,59 @@ export function allowsReadOnlyDelivery(spec: TaskSpec): boolean {
 }
 
 const routeToken = /^[A-Za-z0-9][\w.:/@+-]{0,99}$/;
+const MEDIA_EXT = '(?:png|jpe?g|webp|gif|bmp|svg|avif|heic|mp4|mov|webm|mkv|avi|m4v)';
+const QUOTED_MEDIA_PATH_RE = new RegExp(`["']((?:[A-Za-z]:[\\\\/]|\\/(?!\\/))[^"'\\r\\n\\0]+?\\.${MEDIA_EXT})["']`, 'gi');
+const UNQUOTED_MEDIA_PATH_RE = new RegExp(
+  `(?:^|[\\s([（【,:：=])((?:[A-Za-z]:[\\\\/]|\\/(?!\\/))[^\\s"'\`<>|)\\]}），。；;,\\r\\n\\0]+?\\.${MEDIA_EXT})(?=$|[\\s)\\]}），。；;,"'\`])`,
+  'gi',
+);
+
+export function normalizeAttachments(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string' || item.includes('\0')) continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const bounded = trimmed.slice(0, MAX_ATTACHMENT_LENGTH);
+    if (seen.has(bounded)) continue;
+    seen.add(bounded);
+    out.push(bounded);
+    if (out.length >= MAX_ATTACHMENTS) break;
+  }
+  return out;
+}
+
+export function normalizeOwnerVerbatim(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.includes('\0')) return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed.slice(0, MAX_OWNER_VERBATIM_LENGTH) : undefined;
+}
+
+/** Extracts explicit local image/video absolute file paths mentioned in a prompt as a safe fallback. */
+export function extractPromptMediaAttachments(prompt: string): string[] {
+  if (!prompt || typeof prompt !== 'string') return [];
+  const seen = new Set<string>();
+  const found: string[] = [];
+  const push = (candidate: string) => {
+    const trimmed = candidate.trim();
+    if (!trimmed || trimmed.includes('\0') || trimmed.length > MAX_ATTACHMENT_LENGTH) return;
+    if (/^https?:\/\//i.test(trimmed)) return;
+    if (seen.has(trimmed)) return;
+    seen.add(trimmed);
+    found.push(trimmed);
+  };
+  for (const match of prompt.matchAll(QUOTED_MEDIA_PATH_RE)) {
+    if (match[1]) push(match[1]);
+    if (found.length >= MAX_ATTACHMENTS) return found;
+  }
+  for (const match of prompt.matchAll(UNQUOTED_MEDIA_PATH_RE)) {
+    if (match[1]) push(match[1]);
+    if (found.length >= MAX_ATTACHMENTS) return found;
+  }
+  return found;
+}
 
 function record(value: JsonValue): Record<string, JsonValue> {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : {};
@@ -66,6 +124,8 @@ export function parseTaskSpec(spec: JsonValue, title: string): TaskSpec {
   const workflowMode = isWorkflowMode(data.workflowMode) ? data.workflowMode : undefined;
   const workspaceKind = isWorkspaceKind(data.workspaceKind) ? data.workspaceKind : undefined;
   const cwd = text(data.cwd, 2000);
+  const attachments = normalizeAttachments(data.attachments);
+  const ownerVerbatim = normalizeOwnerVerbatim(data.ownerVerbatim);
   const baseRef = data.baseRef;
   if (baseRef !== undefined && !isTaskBaseRef(baseRef)) throw new Error('Invalid baseRef');
   const waveRole = data.waveRole === 'intermediate' || data.waveRole === 'join' ? data.waveRole : undefined;
@@ -80,6 +140,8 @@ export function parseTaskSpec(spec: JsonValue, title: string): TaskSpec {
     goal: text(data.goal) ?? text(data.description) ?? title,
     acceptance: list(data.acceptance),
     constraints,
+    ...(attachments.length ? { attachments } : {}),
+    ...(ownerVerbatim ? { ownerVerbatim } : {}),
     ...(provider ? { provider } : {}),
     ...(model ? { model } : {}),
     ...(effort ? { effort } : {}),

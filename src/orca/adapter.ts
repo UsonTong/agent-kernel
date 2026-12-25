@@ -4,6 +4,7 @@ import {
   ExecFileOrcaCommandRunner, OrcaCommandError, OrcaUnavailableError, OrcaVersionMismatchError,
   record, string, type OrcaCommandRunner, type OrcaRecord,
 } from './runner.js';
+import { extractWorktreePathFromSelector, isBusyFsError, terminateWorkspaceProcesses } from '../reconcile/worktree-cleanup.js';
 import { OrcaEffortRejectedError, findWorker, startWithRecovery, terminalHandle, type OrcaWorkerHandle, type StartRequestMode, type WorkerLookupQuery, type WorkerStartRequest } from './start.js';
 
 export interface OrcaAdapterOptions {
@@ -407,9 +408,19 @@ export class OrcaAdapter {
     return this.command(['orchestration', 'worker-release', '--dispatch', dispatchId]);
   }
 
-  removeWorktree(worktreeSelector: string, options: { force?: boolean; deleteBranch?: boolean } = {}): Promise<OrcaRecord> {
-    return this.command(['worktree', 'rm', '--worktree', worktreeSelector,
-      ...(options.force ? ['--force'] : []), ...(options.deleteBranch ? ['--delete-branch'] : [])]);
+  async removeWorktree(worktreeSelector: string, options: { force?: boolean; deleteBranch?: boolean } = {}): Promise<OrcaRecord> {
+    const args = ['worktree', 'rm', '--worktree', worktreeSelector,
+      ...(options.force ? ['--force'] : []), ...(options.deleteBranch ? ['--delete-branch'] : [])];
+    try {
+      return await this.command(args);
+    } catch (error) {
+      if (!isBusyFsError(error)) throw error;
+      const targetPath = extractWorktreePathFromSelector(worktreeSelector);
+      if (!targetPath) throw error;
+      const cleanup = await terminateWorkspaceProcesses(targetPath);
+      if (!cleanup.eligible) throw error;
+      return this.command(args);
+    }
   }
 
   private mailboxHandle(): Promise<string> {

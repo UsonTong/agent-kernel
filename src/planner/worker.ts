@@ -16,7 +16,7 @@ import { chooseRoute, type ProviderAvailability, type RouteChoice } from '../rou
 import { collectAndRecordStepUsage, mapFailureToOutcome, type StepOutcome } from '../telemetry/step-usage.js';
 import { flushMemory, readMemory } from './memory.js';
 import { parsePlan, plannerBrief } from './protocol.js';
-import { fenced, plannerCircuitReason, plannerRetryCount, requestBaseRef, requestEvent, settleRequest, type RequestLease } from './requests.js';
+import { fenced, plannerCircuitReason, plannerRetryCount, requestEvent, requestSubmissionContext, settleRequest, type RequestLease } from './requests.js';
 import { migratePlanner } from './schema.js';
 
 type Project = { id: string; repo: string; branch: string; target: string; selector: string | null };
@@ -202,13 +202,22 @@ export class Planner {
       const source = remote ? origin!.repoPath : project.repo;
       repo = await orca.findRepoId(source, project.selector ?? undefined);
       if (!repo) throw new Error('Planner repository mismatch');
-      const baseRef = requestBaseRef(this.ledger, r.id);
+      const submission = requestSubmissionContext(this.ledger, r.id);
+      const baseRef = submission.baseRef;
       const base = baseRef ? await prepareTaskBase(project.repo, baseRef, origin, this.options.tempRoot)
         : origin ? (await syncProjectBaseline(project.repo, project.branch, origin, this.options.tempRoot)).commit
         : await withKernelGit(this.options.tempRoot, git => git.commitOid(project.repo, 'refs/heads/' + project.branch));
       const history = db.prepare(`SELECT payload_json FROM events WHERE entity_type='request' AND entity_id=?
         AND event_type='request.clarification_answered' ORDER BY seq`).all(r.id).map(row => JSON.parse(String(row.payload_json)));
-      const spec = plannerBrief(r, readMemory(docsDir, project.id), history);
+      const spec = plannerBrief(
+        {
+          ...r,
+          ...(submission.attachments.length ? { attachments: submission.attachments } : {}),
+          ...(submission.ownerVerbatim ? { ownerVerbatim: submission.ownerVerbatim } : {}),
+        },
+        readMemory(docsDir, project.id),
+        history,
+      );
       if (!fenced(this.ledger, r, this.now(), () => true)) return;
       const runMeta = {
         startedAt: this.now(),

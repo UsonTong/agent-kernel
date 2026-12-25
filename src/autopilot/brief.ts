@@ -54,6 +54,8 @@ export function buildWorkerBrief(input: WorkerBriefInput): string {
     `# ${input.title}`,
     `Kernel task ${input.taskId} in project ${input.projectName} (kind: ${spec.kind}).`,
     `## Goal\n${spec.goal}`,
+    ...(spec.ownerVerbatim ? [`## Owner verbatim request\n${spec.ownerVerbatim}`] : []),
+    ...(spec.attachments?.length ? [`## Attached reference files\n${spec.attachments.join('\n')}`] : []),
     `## Acceptance criteria\n${bullets(spec.acceptance, 'The project acceptance commands below pass on a clean export of your commit.')}`,
     `## Constraints\n${bullets(spec.constraints, 'None beyond the fixed rules.')}`,
     `## Project acceptance contract\nThe kernel runs the applicable commands on a clean export of your commit; they must exit 0:\n${

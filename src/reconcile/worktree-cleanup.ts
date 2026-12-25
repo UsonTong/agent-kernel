@@ -1,10 +1,13 @@
+import { execFile } from 'node:child_process';
 import { lstat, rm } from 'node:fs/promises';
-import { posix, win32 } from 'node:path';
+import { dirname, posix, win32 } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { Ledger } from '../ledger/ledger.js';
 import { withKernelGit } from '../handoff/git.js';
 import type { TaskStatus } from '../state/status.js';
 
 export const MANAGED_WORKTREE_NAME_RE = /^ak-[0-9a-f-]{36}-\d+$/;
+const MANAGED_SCRATCH_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,31}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const TERMINAL_STATUSES = new Set<TaskStatus>(['done', 'failed', 'cancelled']);
 const FORBIDDEN_ROOTS = [
@@ -23,6 +26,29 @@ const FORBIDDEN_ROOTS = [
   '/run',
 ] as const;
 
+export interface WorkspaceProcessInfo {
+  pid: number;
+  parentPid?: number;
+  commandLine?: string | null;
+  executablePath?: string | null;
+}
+
+export interface TerminateWorkspaceProcessesOptions {
+  platform?: NodeJS.Platform;
+  selfPid?: number;
+  registeredRepos?: ReadonlySet<string>;
+  listProcesses?: () => Promise<readonly WorkspaceProcessInfo[]>;
+  killProcess?: (pid: number) => Promise<void>;
+  settleDelayMs?: number;
+  onError?: (error: unknown) => void;
+}
+
+export interface TerminateWorkspaceProcessesResult {
+  eligible: boolean;
+  matchedPids: number[];
+  terminatedPids: number[];
+}
+
 export interface WorktreeRemover {
   removeWorktree?(selector: string, options: { force: boolean; deleteBranch: boolean }): Promise<unknown>;
 }
@@ -36,6 +62,7 @@ export interface PruneWorktreesOptions {
   orca?: WorktreeRemover;
   clock?: () => number;
   tempRoot?: string;
+  processCleanup?: TerminateWorkspaceProcessesOptions;
   onError?: (error: unknown) => void;
 }
 
@@ -47,6 +74,7 @@ export interface PrunedWorktreeRecord {
   worktreePath: string;
   reason: 'task_done' | 'task_terminal' | 'superseded_attempt';
   removedDirectory: boolean;
+  terminatedOrphanProcesses: number;
 }
 
 type CandidateRow = {
@@ -104,6 +132,337 @@ function windowsPath(path: string): string {
 
 function pathKey(path: string): string {
   return /^[a-z]:[\\/]|^\\\\/i.test(path) ? windowsPath(path).toLowerCase() : posix.normalize(path).replace(/\/+$/, '');
+}
+
+const WIN_DRIVE_RE = /^[a-z]:[\\/]/i;
+
+function isWindowsPathString(value: string): boolean {
+  return WIN_DRIVE_RE.test(value) || /^\\\\\?\\[a-z]:\\/i.test(value);
+}
+
+function normalizeForProcessMatch(value: string, caseInsensitive: boolean): string {
+  const cleaned = value
+    .replace(/^\\\\\?\\UNC\\/i, '//')
+    .replace(/^\\\\\?\\/, '')
+    .replaceAll('\\', '/')
+    .replace(/\/+$/, '');
+  return caseInsensitive ? cleaned.toLowerCase() : cleaned;
+}
+
+function isManagedScratchDirectory(normalized: string, isWin: boolean): boolean {
+  const pathLib = isWin ? win32 : posix;
+  const base = pathLib.basename(normalized);
+  if (!base || base === '.' || base === '..') return false;
+  const parent = pathLib.dirname(normalized);
+  if (!parent || parent === normalized) return false;
+  const parentBase = pathLib.basename(parent).toLowerCase();
+  if (parentBase !== 'scratch') return false;
+  const grandParent = pathLib.dirname(parent);
+  const grandParentBase = pathLib.basename(grandParent).toLowerCase();
+  return grandParentBase === 'agent-kernel' || MANAGED_SCRATCH_NAME_RE.test(base);
+}
+
+/**
+ * Code-level guardrail: returns true ONLY when `targetPath` is an absolute kernel-managed
+ * `ak-*` worktree or managed scratch directory, and never a main checkout, parent dir, or kernel dir.
+ */
+export function isEligibleWorkspaceForProcessCleanup(
+  targetPath: string,
+  registeredRepos: ReadonlySet<string> = new Set(),
+): boolean {
+  if (!targetPath || targetPath.includes('\0')) return false;
+  const rawSegments = targetPath.split(/[\\/]/);
+  if (rawSegments.some((segment) => segment === '.' || segment === '..')) return false;
+
+  const isWin = isWindowsPathString(targetPath);
+  if (isWin) {
+    const normalized = windowsPath(targetPath);
+    if (!/^[a-z]:\\/i.test(normalized)) return false;
+    const root = win32.parse(normalized).root;
+    const segments = normalized.slice(root.length).split('\\').filter(Boolean);
+    if (segments.length < 2 || segments.some((segment) => /[.: ]$|[:*?"<>|\x00-\x1f]/.test(segment))) return false;
+    const base = win32.basename(normalized);
+    if (!MANAGED_WORKTREE_NAME_RE.test(base) && !isManagedScratchDirectory(normalized, true)) return false;
+    const key = pathKey(normalized);
+    for (const repo of registeredRepos) {
+      if (!repo) continue;
+      const repoKey = pathKey(repo);
+      if (key === repoKey || key.startsWith(`${repoKey}\\`) || repoKey.startsWith(`${key}\\`)) return false;
+    }
+    for (const selfDir of [process.cwd(), dirname(process.execPath)]) {
+      if (!selfDir || !isWindowsPathString(selfDir)) continue;
+      const selfKey = pathKey(selfDir);
+      if (key === selfKey || selfKey.startsWith(`${key}\\`)) return false;
+    }
+    return true;
+  }
+
+  if (!targetPath.startsWith('/') || targetPath.includes('\\')) return false;
+  const normalized = posix.normalize(targetPath).replace(/\/+$/, '');
+  if (!normalized || normalized === '/') return false;
+  const base = posix.basename(normalized);
+  const parent = posix.dirname(normalized);
+  if (!parent || parent === '/' || parent === '/tmp' || parent === '/var/tmp') return false;
+  if (rawSegments.some((segment) => segment.startsWith('systemd-private-'))) return false;
+  for (const forbidden of FORBIDDEN_ROOTS) {
+    if (isInsidePosix(forbidden, normalized)) return false;
+  }
+  if (!MANAGED_WORKTREE_NAME_RE.test(base) && !isManagedScratchDirectory(normalized, false)) return false;
+  for (const repo of registeredRepos) {
+    if (!repo || !repo.startsWith('/')) continue;
+    if (isInsidePosix(repo, normalized) || isInsidePosix(normalized, repo)) return false;
+  }
+  for (const selfDir of [process.cwd(), dirname(process.execPath)]) {
+    if (!selfDir || !selfDir.startsWith('/')) continue;
+    if (isInsidePosix(normalized, selfDir)) return false;
+  }
+  return true;
+}
+
+export function extractWorktreePathFromSelector(selector: string): string | undefined {
+  const trimmed = selector.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('path:')) {
+    const extracted = trimmed.slice(5).trim();
+    return extracted || undefined;
+  }
+  if (trimmed.startsWith('id:')) {
+    const rest = trimmed.slice(3);
+    const sep = rest.indexOf('::');
+    if (sep >= 0) {
+      const extracted = rest.slice(sep + 2).trim();
+      return extracted || undefined;
+    }
+  }
+  return undefined;
+}
+
+export function isBusyFsError(error: unknown): boolean {
+  if (!error) return false;
+  const code = typeof error === 'object' && error !== null && 'code' in error
+    ? String((error as { code?: unknown }).code ?? '')
+    : '';
+  if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES' || code === 'ENOTEMPTY') return true;
+  const parts: string[] = [];
+  if (error instanceof Error) {
+    parts.push(error.message);
+    if (error.cause && typeof error.cause === 'object') {
+      const cause = error.cause as { message?: unknown; stderr?: unknown; code?: unknown };
+      if (typeof cause.code === 'string') parts.push(cause.code);
+      if (typeof cause.message === 'string') parts.push(cause.message);
+      if (typeof cause.stderr === 'string') parts.push(cause.stderr);
+    }
+  } else {
+    parts.push(String(error));
+  }
+  if (typeof error === 'object' && error !== null && 'stderr' in error && typeof (error as { stderr?: unknown }).stderr === 'string') {
+    parts.push((error as { stderr: string }).stderr);
+  }
+  const combined = parts.join('\n');
+  return /\b(?:EBUSY|EPERM|EACCES|ENOTEMPTY)\b|being used by another process|access is denied|permission denied|directory not empty|device or resource busy/i.test(combined);
+}
+
+const PRE_BOUNDARY_RE = /[\s"'=;(\[,]/;
+const POST_BOUNDARY_RE = /[\/\s"';,)\]=]/;
+
+function matchesWorkspaceBoundary(candidate: string | null | undefined, needle: string, caseInsensitive: boolean): boolean {
+  if (!candidate) return false;
+  const haystack = normalizeForProcessMatch(candidate, caseInsensitive);
+  if (!haystack || !needle) return false;
+  let fromIndex = 0;
+  while (fromIndex <= haystack.length - needle.length) {
+    const idx = haystack.indexOf(needle, fromIndex);
+    if (idx < 0) return false;
+    const before = idx === 0 ? '' : haystack[idx - 1]!;
+    const afterIdx = idx + needle.length;
+    const after = afterIdx >= haystack.length ? '' : haystack[afterIdx]!;
+    const beforeOk = idx === 0
+      || PRE_BOUNDARY_RE.test(before)
+      || (idx >= 4 && haystack.slice(idx - 4, idx) === '//?/');
+    const afterOk = afterIdx === haystack.length || POST_BOUNDARY_RE.test(after);
+    if (beforeOk && afterOk) return true;
+    fromIndex = idx + 1;
+  }
+  return false;
+}
+
+function protectedPidChain(selfPid: number, processes: readonly WorkspaceProcessInfo[]): Set<number> {
+  const parentByPid = new Map<number, number>();
+  for (const proc of processes) {
+    if (Number.isSafeInteger(proc.pid) && proc.pid > 0 && Number.isSafeInteger(proc.parentPid) && proc.parentPid! > 0) {
+      parentByPid.set(proc.pid, proc.parentPid!);
+    }
+  }
+  const protectedPids = new Set<number>();
+  let cursor: number | undefined = selfPid;
+  for (let depth = 0; depth < 64 && cursor !== undefined && cursor > 0; depth += 1) {
+    if (protectedPids.has(cursor)) break;
+    protectedPids.add(cursor);
+    const parent: number | undefined = parentByPid.get(cursor)
+      ?? (depth === 0 && selfPid === process.pid && process.ppid > 0 ? process.ppid : undefined);
+    cursor = parent;
+  }
+  return protectedPids;
+}
+
+async function defaultListProcesses(platform: NodeJS.Platform): Promise<WorkspaceProcessInfo[]> {
+  if (platform === 'win32') {
+    const script = '@(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine) | ConvertTo-Json -Compress';
+    const stdout = await new Promise<string>((resolve, reject) => {
+      execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+        windowsHide: true,
+        timeout: 10_000,
+        maxBuffer: 16 * 1024 * 1024,
+      }, (error, out) => {
+        if (error) reject(error);
+        else resolve(String(out ?? ''));
+      });
+    });
+    const trimmed = stdout.trim();
+    if (!trimmed) return [];
+    const parsed = JSON.parse(trimmed) as unknown;
+    const rows = Array.isArray(parsed) ? parsed : [parsed];
+    const results: WorkspaceProcessInfo[] = [];
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue;
+      const item = row as { ProcessId?: unknown; ParentProcessId?: unknown; ExecutablePath?: unknown; CommandLine?: unknown };
+      const pid = Number(item.ProcessId);
+      if (!Number.isSafeInteger(pid) || pid <= 1) continue;
+      const parentPid = Number(item.ParentProcessId);
+      results.push({
+        pid,
+        ...(Number.isSafeInteger(parentPid) && parentPid > 0 ? { parentPid } : {}),
+        commandLine: typeof item.CommandLine === 'string' ? item.CommandLine : null,
+        executablePath: typeof item.ExecutablePath === 'string' ? item.ExecutablePath : null,
+      });
+    }
+    return results;
+  }
+
+  const stdout = await new Promise<string>((resolve, reject) => {
+    execFile('ps', ['-eo', 'pid=,ppid=,args='], {
+      timeout: 10_000,
+      maxBuffer: 8 * 1024 * 1024,
+    }, (error, out) => {
+      if (error) reject(error);
+      else resolve(String(out ?? ''));
+    });
+  });
+  const results: WorkspaceProcessInfo[] = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const parentPid = Number(match[2]);
+    if (!Number.isSafeInteger(pid) || pid <= 1) continue;
+    results.push({
+      pid,
+      ...(Number.isSafeInteger(parentPid) && parentPid > 0 ? { parentPid } : {}),
+      commandLine: match[3] ?? null,
+      executablePath: null,
+    });
+  }
+  return results;
+}
+
+async function defaultKillProcess(pid: number, platform: NodeJS.Platform): Promise<void> {
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) return;
+  if (platform === 'win32') {
+    await new Promise<void>((resolve, reject) => {
+      execFile('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+        windowsHide: true,
+        timeout: 10_000,
+      }, (error, _stdout, stderr) => {
+        if (!error) { resolve(); return; }
+        const code = (error as { code?: unknown }).code;
+        const msg = `${error.message}\n${String(stderr ?? '')}`;
+        // Exit code 128 ("not found") means the process already exited (e.g. via parent tree kill).
+        if (code === 128 || code === '128' || /not found|no running instance/i.test(msg)) { resolve(); return; }
+        reject(error);
+      });
+    });
+    return;
+  }
+  const sendSignal = (sig: NodeJS.Signals | 0): boolean => {
+    try {
+      process.kill(pid, sig);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
+      throw error;
+    }
+  };
+  if (!sendSignal('SIGTERM')) return;
+  const deadline = performance.now() + 300;
+  while (sendSignal(0) && performance.now() < deadline) {
+    await delay(25);
+  }
+  sendSignal('SIGKILL');
+}
+
+/**
+ * Safely terminates orphan process trees whose command line or executable path references
+ * a kernel-managed `ak-*` worktree or managed scratch directory. Refuses all non-managed paths
+ * and always excludes the current process and its ancestor chain.
+ */
+export async function terminateWorkspaceProcesses(
+  worktreePath: string,
+  options: TerminateWorkspaceProcessesOptions = {},
+): Promise<TerminateWorkspaceProcessesResult> {
+  if (!isEligibleWorkspaceForProcessCleanup(worktreePath, options.registeredRepos)) {
+    return { eligible: false, matchedPids: [], terminatedPids: [] };
+  }
+  const platform = options.platform ?? process.platform;
+  const selfPid = options.selfPid ?? process.pid;
+  const caseInsensitive = platform === 'win32' || isWindowsPathString(worktreePath);
+  const needle = normalizeForProcessMatch(worktreePath, caseInsensitive);
+
+  let processes: readonly WorkspaceProcessInfo[];
+  try {
+    processes = options.listProcesses
+      ? await options.listProcesses()
+      : await defaultListProcesses(platform);
+  } catch (error) {
+    options.onError?.(error);
+    return { eligible: true, matchedPids: [], terminatedPids: [] };
+  }
+
+  const protectedPids = protectedPidChain(selfPid, processes);
+  const matchedPids: number[] = [];
+  const seen = new Set<number>();
+  for (const proc of processes) {
+    if (!Number.isSafeInteger(proc.pid) || proc.pid <= 1) continue;
+    if (protectedPids.has(proc.pid) || seen.has(proc.pid)) continue;
+    if (
+      matchesWorkspaceBoundary(proc.commandLine, needle, caseInsensitive)
+      || matchesWorkspaceBoundary(proc.executablePath, needle, caseInsensitive)
+    ) {
+      seen.add(proc.pid);
+      matchedPids.push(proc.pid);
+    }
+  }
+
+  if (!matchedPids.length) {
+    return { eligible: true, matchedPids: [], terminatedPids: [] };
+  }
+
+  const killFn = options.killProcess ?? ((pid: number) => defaultKillProcess(pid, platform));
+  const terminatedPids: number[] = [];
+  for (const pid of matchedPids) {
+    try {
+      await killFn(pid);
+      terminatedPids.push(pid);
+    } catch (error) {
+      options.onError?.(error);
+    }
+  }
+
+  const settleDelayMs = options.settleDelayMs ?? (platform === 'win32' ? 250 : 50);
+  if (terminatedPids.length > 0 && settleDelayMs > 0) {
+    await delay(settleDelayMs);
+  }
+
+  return { eligible: true, matchedPids, terminatedPids };
 }
 
 async function safeWindowsDirectory(path: string, repos: ReadonlySet<string>): Promise<boolean> {
@@ -259,19 +618,47 @@ export async function pruneManagedWorktrees(
 
     seenPaths.add(key);
     let removedDirectory = false;
+    let terminatedOrphanProcesses = 0;
 
     if (stat) {
+      const cleanupOptions: TerminateWorkspaceProcessesOptions = {
+        registeredRepos,
+        ...(options.onError ? { onError: options.onError } : {}),
+        ...(options.processCleanup ?? {}),
+      };
+      const preCleanup = await terminateWorkspaceProcesses(normalizedPath, cleanupOptions);
+      terminatedOrphanProcesses += preCleanup.terminatedPids.length;
+
       const selector = worktreeSelectorFromSummary(row.summaryJson, normalizedPath);
       if (!native && options.orca?.removeWorktree) {
-        await options.orca.removeWorktree(selector, { force: true, deleteBranch: false }).catch(() => undefined);
+        try {
+          await options.orca.removeWorktree(selector, { force: true, deleteBranch: false });
+        } catch (error) {
+          if (isBusyFsError(error)) {
+            const retryCleanup = await terminateWorkspaceProcesses(normalizedPath, cleanupOptions);
+            terminatedOrphanProcesses += retryCleanup.terminatedPids.length;
+            await options.orca.removeWorktree(selector, { force: true, deleteBranch: false }).catch(() => undefined);
+          }
+        }
       }
       const remaining = await statPath(fsPath).catch(() => undefined);
       if (remaining?.isDirectory()) {
         try {
           await rm(fsPath, { recursive: true, force: true, maxRetries: 3 });
         } catch (error) {
-          options.onError?.(error);
-          continue;
+          if (isBusyFsError(error)) {
+            const retryCleanup = await terminateWorkspaceProcesses(normalizedPath, cleanupOptions);
+            terminatedOrphanProcesses += retryCleanup.terminatedPids.length;
+            try {
+              await rm(fsPath, { recursive: true, force: true, maxRetries: 3 });
+            } catch (retryError) {
+              options.onError?.(retryError);
+              continue;
+            }
+          } else {
+            options.onError?.(error);
+            continue;
+          }
         }
       }
       const stillThere = await statPath(fsPath).catch(() => undefined);
@@ -294,6 +681,7 @@ export async function pruneManagedWorktrees(
       worktreePath: normalizedPath,
       reason,
       removedDirectory,
+      terminatedOrphanProcesses,
     };
     pruned.push(record);
     alreadyPruned.add(prunedKey);
@@ -310,6 +698,7 @@ export async function pruneManagedWorktrees(
         worktreePath: normalizedPath,
         reason,
         removedDirectory,
+        terminatedOrphanProcesses,
       },
     });
   }

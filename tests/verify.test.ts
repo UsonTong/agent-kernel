@@ -6,7 +6,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { decideRework, isDocsOnlyDiff, verifyCommit, type VerificationCheckId, type VerifyCommitRequest } from '../src/index.js';
+import { createDefaultPolicy, decideRework, isDocsOnlyDiff, verifyCommit, type VerificationCheckId, type VerifyCommitRequest } from '../src/index.js';
 import { GitCommandError, VerificationGit } from '../src/verify/git.js';
 import { acceptanceContract } from '../src/api/service.js';
 import { checkProjectBaseline, missingTestFiles, runCleanCommands } from '../src/verify/runner.js';
@@ -1877,4 +1877,79 @@ test('a narrow new-test runner expands source and test directories within its pa
   } }));
   assert.equal(result.verdict, 'verified');
   assert.deepEqual(result.evidence.commands[1]?.args, ['--test', 'src/features/quote.test.cjs']);
+});
+
+test('ADR-17: added tests under legacy protected test dirs and author paths stay v0_direct while real risk paths escalate to v2_guarded', async (t) => {
+  const f = gitFixture(t);
+  const trustedPolicy = { ...createDefaultPolicy(), trustMode: 'trusted-fast' as const };
+  const passCommand = { file: process.execPath, args: ['-e', ''] };
+
+  // 1. Adding apps/web/_test/sample.mjs with legacy protectedPaths ['apps/web/_test'] stays v0_direct.
+  const webTestHead = f.commit({
+    'apps/web/src/card.mjs': 'export const ok = true;\n',
+    'apps/web/_test/sample.mjs': 'export const check = 1;\n',
+  });
+  const webTestResult = await verifyCommit(f.request(webTestHead, {
+    workflowMode: 'v0_direct',
+    policy: trustedPolicy,
+    contract: { commands: [passCommand], protectedPaths: ['apps/web/_test'], allowNewTestsWithSourceChanges: true },
+  }));
+  assert.equal(webTestResult.verdict, 'verified');
+  assert.equal(webTestResult.evidence.escalatedByRiskPaths, undefined);
+  assert.equal(webTestResult.evidence.effectiveWorkflowMode, 'v0_direct');
+
+  // 2. Adding apps/api/tests/test_sample.py with legacy protectedPaths ['apps/api/tests'] stays v0_direct.
+  const pyTestHead = f.commit({
+    'apps/api/src/helper.py': 'def run():\n    return 1\n',
+    'apps/api/tests/test_sample.py': 'def test_ok():\n    assert True\n',
+  });
+  const pyTestResult = await verifyCommit(f.request(pyTestHead, {
+    baseCommit: webTestHead,
+    workflowMode: 'v0_direct',
+    policy: trustedPolicy,
+    contract: {
+      commands: [passCommand],
+      protectedPaths: ['apps/api/tests'],
+      allowNewTestsWithSourceChanges: true,
+      newTestRunners: [{ pattern: 'apps/api/tests/test_*.py', file: process.execPath, args: ['-e', '', '{files}'] }],
+    },
+  }));
+  assert.equal(pyTestResult.verdict, 'verified', JSON.stringify(pyTestResult.evidence));
+  assert.equal(pyTestResult.evidence.escalatedByRiskPaths, undefined);
+  assert.equal(pyTestResult.evidence.effectiveWorkflowMode, 'v0_direct');
+
+  // 3. Modifying src/author.ts must NOT trigger auth risk escalation.
+  const authorHead = f.commit({ 'src/author.ts': 'export const authorName = "demo";\n' });
+  const authorResult = await verifyCommit(f.request(authorHead, {
+    baseCommit: pyTestHead,
+    workflowMode: 'v0_direct',
+    policy: trustedPolicy,
+    contract: { commands: [passCommand], protectedPaths: ['tests'] },
+  }));
+  assert.equal(authorResult.verdict, 'verified', JSON.stringify(authorResult.evidence));
+  assert.equal(authorResult.evidence.escalatedByRiskPaths, undefined);
+  assert.equal(authorResult.evidence.effectiveWorkflowMode, 'v0_direct');
+
+  // 4. Modifying real production auth or migration files MUST escalate to v2_guarded.
+  const authHead = f.commit({ 'apps/api/src/modules/auth/login.ts': 'export const login = () => true;\n' });
+  const authResult = await verifyCommit(f.request(authHead, {
+    baseCommit: authorHead,
+    workflowMode: 'v0_direct',
+    policy: trustedPolicy,
+    contract: { commands: [passCommand], protectedPaths: ['tests'] },
+  }));
+  assert.equal(authResult.verdict, 'verified', JSON.stringify(authResult.evidence));
+  assert.deepEqual(authResult.evidence.escalatedByRiskPaths, ['apps/api/src/modules/auth/login.ts']);
+  assert.equal(authResult.evidence.effectiveWorkflowMode, 'v2_guarded');
+
+  const migrationHead = f.commit({ 'prisma/migrations/001/migration.sql': 'ALTER TABLE demo ADD COLUMN note TEXT;\n' });
+  const migrationResult = await verifyCommit(f.request(migrationHead, {
+    baseCommit: authHead,
+    workflowMode: 'v0_direct',
+    policy: trustedPolicy,
+    contract: { commands: [passCommand], protectedPaths: ['tests'] },
+  }));
+  assert.equal(migrationResult.verdict, 'verified', JSON.stringify(migrationResult.evidence));
+  assert.deepEqual(migrationResult.evidence.escalatedByRiskPaths, ['prisma/migrations/001/migration.sql']);
+  assert.equal(migrationResult.evidence.effectiveWorkflowMode, 'v2_guarded');
 });

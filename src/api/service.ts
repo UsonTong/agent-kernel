@@ -3,6 +3,9 @@ import { basename } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { ZodError } from 'zod';
 import { checkTaskBaseRef, type ProjectOrigin } from '../autopilot/origin.js';
+import {
+  extractPromptMediaAttachments, MAX_ATTACHMENT_LENGTH, MAX_ATTACHMENTS, MAX_OWNER_VERBATIM_LENGTH,
+} from '../autopilot/spec.js';
 import { ProcessRegistry } from '../control/process-registry.js';
 import { isTaskBaseRef } from '../handoff/base-ref.js';
 import { KernelGit } from '../handoff/git.js';
@@ -113,6 +116,33 @@ function taskDagFields(status: unknown, dependency?: DagDependencyStatus): {
     ...(status === 'paused' && dependency?.impossible ? { dagStatus: 'blocked' }
       : blockedBy.length ? { dagStatus: 'waiting' } : {}),
   };
+}
+
+function validateAttachmentsInput(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > MAX_ATTACHMENTS) {
+    throw new ApiError(400, 'Invalid attachments');
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string' || !item.trim() || item.length > MAX_ATTACHMENT_LENGTH || item.includes('\0')) {
+      throw new ApiError(400, 'Invalid attachments');
+    }
+    const trimmed = item.trim();
+    if (seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function validateOwnerVerbatimInput(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !value.trim() || value.length > MAX_OWNER_VERBATIM_LENGTH || value.includes('\0')) {
+    throw new ApiError(400, 'Invalid ownerVerbatim');
+  }
+  return value.trim();
 }
 
 function booleanFlag(value: unknown, field: string): boolean {
@@ -478,6 +508,9 @@ export class KernelApiService {
     if (mode !== 'auto' && mode !== 'grill') throw new ApiError(400, 'Invalid mode');
     const maxRounds = integer(data.maxRounds ?? 5, 'maxRounds', mode === 'grill' ? 2 : 1, 20);
     const baseRef = this.validateBaseRef(projectId, data.baseRef);
+    const explicitAttachments = validateAttachmentsInput(data.attachments);
+    const attachments = explicitAttachments ?? extractPromptMediaAttachments(prompt);
+    const ownerVerbatim = validateOwnerVerbatimInput(data.ownerVerbatim) ?? prompt.trim().slice(0, MAX_OWNER_VERBATIM_LENGTH);
     const id = randomUUID();
     const now = Date.now();
     const result = writeTransaction(this.ledger.db, () => {
@@ -486,7 +519,14 @@ export class KernelApiService {
       }
       this.ledger.db.prepare(`INSERT INTO plan_requests(id,project_id,prompt,mode,max_rounds,created_at,updated_at)
         VALUES (?,?,?,?,?,?,?)`).run(id, projectId, prompt, mode, maxRounds, now, now);
-      requestEvent(this.ledger, id, now, 'request.submitted', { projectId, mode, maxRounds, ...(baseRef ? { baseRef } : {}) });
+      requestEvent(this.ledger, id, now, 'request.submitted', {
+        projectId,
+        mode,
+        maxRounds,
+        ...(baseRef ? { baseRef } : {}),
+        ...(attachments.length ? { attachments } : {}),
+        ...(ownerVerbatim ? { ownerVerbatim } : {}),
+      });
       return this.getRequest(id);
     });
     this.notify();
@@ -888,7 +928,7 @@ export class KernelApiService {
   }
 
   private normalizeTaskSpecInput(data: Record<string, unknown>, projectId: string, waveRole?: 'intermediate' | 'join',
-    defaultBaseRef?: string): {
+    defaultBaseRef?: string, defaults?: { attachments?: readonly string[]; ownerVerbatim?: string }): {
     specJson: string;
     dependsOn: string[];
     joinPolicy: JoinPolicy;
@@ -947,12 +987,30 @@ export class KernelApiService {
     }
 
     let normalizedSpec: unknown = rawSpec;
-    if ((data.ownedPaths !== undefined || data.resourceLock !== undefined || data.resourceLocks !== undefined)
+    const hasTopLevelStructured = data.attachments !== undefined || data.ownerVerbatim !== undefined
+      || Boolean(defaults?.attachments?.length) || Boolean(defaults?.ownerVerbatim);
+    if ((data.ownedPaths !== undefined || data.resourceLock !== undefined || data.resourceLocks !== undefined || hasTopLevelStructured)
       && (rawSpec === null || typeof rawSpec !== 'object' || Array.isArray(rawSpec))) {
       throw new ApiError(400, 'Task resource declarations require an object spec');
     }
     if (rawSpec !== null && typeof rawSpec === 'object' && !Array.isArray(rawSpec)) {
       const specRecord = { ...(rawSpec as Record<string, unknown>) };
+      const topAttachments = validateAttachmentsInput(data.attachments);
+      const specAttachments = validateAttachmentsInput(specRecord.attachments);
+      const mergedAttachments = [...new Set([
+        ...(defaults?.attachments ?? []),
+        ...(specAttachments ?? []),
+        ...(topAttachments ?? []),
+      ])];
+      if (mergedAttachments.length > MAX_ATTACHMENTS) {
+        throw new ApiError(400, 'Invalid attachments');
+      }
+      if (mergedAttachments.length) specRecord.attachments = mergedAttachments;
+      else if (data.attachments !== undefined || specRecord.attachments !== undefined) delete specRecord.attachments;
+      const topOwnerVerbatim = validateOwnerVerbatimInput(data.ownerVerbatim);
+      const specOwnerVerbatim = validateOwnerVerbatimInput(specRecord.ownerVerbatim);
+      const resolvedOwnerVerbatim = topOwnerVerbatim ?? specOwnerVerbatim ?? defaults?.ownerVerbatim;
+      if (resolvedOwnerVerbatim !== undefined) specRecord.ownerVerbatim = resolvedOwnerVerbatim;
       if (baseRef) specRecord.baseRef = baseRef;
       if (waveRole) specRecord.waveRole = waveRole;
       else delete specRecord.waveRole;
@@ -1167,7 +1225,10 @@ export class KernelApiService {
         };
       };
       return this.createFanout({
-        ...data, projectId: parent.projectId, tasks: (data.tasks as unknown[]).map(item => normalize(item)),
+        ...data, projectId: parent.projectId,
+        ...(data.attachments === undefined && Array.isArray(inherited.attachments) ? { attachments: inherited.attachments } : {}),
+        ...(data.ownerVerbatim === undefined && typeof inherited.ownerVerbatim === 'string' ? { ownerVerbatim: inherited.ownerVerbatim } : {}),
+        tasks: (data.tasks as unknown[]).map(item => normalize(item)),
         joinTask: data.joinTask == null ? undefined : { ...normalize(data.joinTask, true), joinPolicy: 'all' },
       }, parentId);
     });
@@ -1196,6 +1257,11 @@ export class KernelApiService {
     const now = Date.now();
     const baseRef = data.baseRef;
     if (baseRef !== undefined && !isTaskBaseRef(baseRef)) throw new ApiError(400, 'Invalid baseRef');
+    const batchAttachments = validateAttachmentsInput(data.attachments);
+    const batchOwnerVerbatim = validateOwnerVerbatimInput(data.ownerVerbatim);
+    const batchDefaults = (batchAttachments?.length || batchOwnerVerbatim)
+      ? { ...(batchAttachments?.length ? { attachments: batchAttachments } : {}), ...(batchOwnerVerbatim ? { ownerVerbatim: batchOwnerVerbatim } : {}) }
+      : undefined;
 
     const result = writeTransaction(this.ledger.db, () => {
       if (projectId === ADHOC_PROJECT_ID) {
@@ -1221,7 +1287,7 @@ export class KernelApiService {
           throw new ApiError(409, `Task ${id} already exists`);
         }
         const { specJson, dependsOn, joinPolicy } = this.normalizeTaskSpecInput(item, itemProjectId,
-          data.joinTask == null ? undefined : 'intermediate', baseRef);
+          data.joinTask == null ? undefined : 'intermediate', baseRef, batchDefaults);
         const priority = integer(item.priority ?? 0, 'priority', -Number.MAX_SAFE_INTEGER);
         const maxRework = integer(item.maxRework ?? 2, 'maxRework', 0);
         this.state.enqueue({ id, projectId: itemProjectId, title, spec: specJson, priority, maxRework,
@@ -1246,7 +1312,7 @@ export class KernelApiService {
         if (this.ledger.db.prepare('SELECT 1 FROM tasks WHERE id=?').get(joinTaskId)) {
           throw new ApiError(409, `Task ${joinTaskId} already exists`);
         }
-        const { specJson, dependsOn, joinPolicy } = this.normalizeTaskSpecInput(joinObj, joinProjectId, 'join', baseRef);
+        const { specJson, dependsOn, joinPolicy } = this.normalizeTaskSpecInput(joinObj, joinProjectId, 'join', baseRef, batchDefaults);
         const priority = integer(joinObj.priority ?? 0, 'priority', -Number.MAX_SAFE_INTEGER);
         const maxRework = integer(joinObj.maxRework ?? 2, 'maxRework', 0);
         this.state.enqueue({ id: joinTaskId, projectId: joinProjectId, title: joinTitle, spec: specJson, priority, maxRework,

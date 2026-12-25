@@ -413,6 +413,57 @@ function normalizeRepoPath(path: string): string {
   return path.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '');
 }
 
+const LEGACY_TEST_DIR_SEGMENT_RE = /^(?:tests?|_test|__tests__|specs?|__specs__|e2e|androidtest)$/i;
+const POLICY_TEST_FILE_RE = /(?:^|\/)(?:tests?|_test|__tests__|specs?|__specs__|e2e|androidtest)\/|(?:^|\/)test_[^/]+$|\.(?:test|spec)\.[^/]+$/i;
+
+const RISK_WORD_DERIVATIVES: Readonly<Record<string, readonly string[]>> = {
+  auth: [
+    'auth', 'authn', 'authz', 'oauth', 'unauth', 'reauth', 'preauth',
+    'authenticate', 'authenticated', 'authentication', 'authenticator',
+    'authorize', 'authorized', 'authorization',
+  ],
+  payment: ['payment', 'payments'],
+  billing: ['billing', 'billings'],
+  migration: ['migration', 'migrations'],
+  security: ['security', 'securities'],
+};
+
+/** Returns true when a legacy `protectedPaths` entry denotes a test directory rather than sensitive config/code. */
+export function isLegacyProtectedTestPath(rawPath: string): boolean {
+  const normalized = normalizeRepoPath(rawPath);
+  if (!normalized) return false;
+  return normalized.split('/').some((segment) => LEGACY_TEST_DIR_SEGMENT_RE.test(segment));
+}
+
+function isPolicyTestPath(normalizedPath: string): boolean {
+  return POLICY_TEST_FILE_RE.test(normalizedPath);
+}
+
+function tokenizeRiskSegment(segment: string): string[] {
+  const rawTokens = segment.split(/[._-]+/).filter(Boolean);
+  const tokens: string[] = [];
+  for (const raw of rawTokens) {
+    const split = raw
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+      .replace(/([a-zA-Z])(\d+)/g, '$1 $2')
+      .split(/\s+/)
+      .filter(Boolean);
+    for (const piece of split) {
+      tokens.push(piece.toLowerCase());
+    }
+  }
+  return tokens;
+}
+
+function matchesRiskWordToken(token: string, lowerPattern: string): boolean {
+  if (token === lowerPattern) return true;
+  if (token === `${lowerPattern}s` || token === `${lowerPattern}es`) return true;
+  if (lowerPattern.endsWith('y') && lowerPattern.length > 1 && token === `${lowerPattern.slice(0, -1)}ies`) return true;
+  const derivatives = RISK_WORD_DERIVATIVES[lowerPattern];
+  return derivatives ? derivatives.includes(token) : false;
+}
+
 function matchesRiskPattern(repoPath: string, rawPattern: string): boolean {
   const path = normalizeRepoPath(repoPath);
   const pattern = normalizeRepoPath(rawPattern);
@@ -427,11 +478,11 @@ function matchesRiskPattern(repoPath: string, rawPattern: string): boolean {
       || lowerPath.includes(`/${lowerPattern}/`);
   }
 
-  const segments = lowerPath.split('/');
+  const segments = path.split('/');
   return segments.some((segment) => {
-    if (segment === lowerPattern) return true;
-    const tokens = segment.split(/[._-]+/).filter(Boolean);
-    return tokens.some((token) => token === lowerPattern || (lowerPattern.length >= 4 && token.startsWith(lowerPattern)));
+    if (segment.toLowerCase() === lowerPattern) return true;
+    const tokens = tokenizeRiskSegment(segment);
+    return tokens.some((token) => matchesRiskWordToken(token, lowerPattern));
   });
 }
 
@@ -439,31 +490,40 @@ export interface MatchRiskPathsOptions {
   projectId?: string;
   contractRiskPaths?: readonly string[];
   legacyProtectedPaths?: readonly string[];
+  /** Repository-relative paths excluded from risk-path escalation (e.g. verified added test files). */
+  excludePaths?: readonly string[];
+  /** When true, skips paths recognized as test files/directories. */
+  ignoreTestPaths?: boolean;
   policy?: KernelPolicy;
 }
 
 /**
  * Matches changed repository paths against global riskPaths, project riskPaths,
- * and legacy contract.protectedPaths. Never blocks editing — used solely to escalate review rigor.
+ * and non-test legacy contract.protectedPaths. Never blocks editing — used solely to escalate review rigor.
  */
 export function matchRiskPaths(
   changedPaths: readonly string[],
   options: MatchRiskPathsOptions = {},
 ): string[] {
   const policy = options.policy ?? DEFAULT_POLICY;
+  const filteredLegacy = (options.legacyProtectedPaths ?? []).filter((entry) => !isLegacyProtectedTestPath(entry));
   const patterns = new Set<string>([
     ...policy.riskPaths,
     ...(options.projectId ? (policy.projectRiskPaths[options.projectId] ?? []) : []),
     ...(options.contractRiskPaths ?? []),
-    ...(options.legacyProtectedPaths ?? []),
+    ...filteredLegacy,
   ]);
   if (!patterns.size || !changedPaths.length) return [];
 
+  const excluded = new Set((options.excludePaths ?? []).map((entry) => normalizeRepoPath(entry)));
   const matched = new Set<string>();
   for (const path of changedPaths) {
+    const normalized = normalizeRepoPath(path);
+    if (!normalized || excluded.has(normalized)) continue;
+    if (options.ignoreTestPaths && isPolicyTestPath(normalized)) continue;
     for (const pattern of patterns) {
-      if (matchesRiskPattern(path, pattern)) {
-        matched.add(normalizeRepoPath(path));
+      if (matchesRiskPattern(normalized, pattern)) {
+        matched.add(normalized);
         break;
       }
     }

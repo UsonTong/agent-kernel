@@ -7,8 +7,8 @@ import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { KernelApiService } from '../src/api/service.js';
 import { createKernelTempDir, pruneOrphanTempDirs, removeKernelTempDir } from '../src/runtime/temp-directories.js';
-import { isSafeManagedWorktreePath, Ledger, Reconciler, runWithWatchdog, StaleFencingTokenError, TaskStateMachine, WorktreeWriterLock,
-  type ObservedWorker, type ReconcileOrca } from '../src/index.js';
+import { isEligibleWorkspaceForProcessCleanup, isSafeManagedWorktreePath, Ledger, Reconciler, runWithWatchdog, StaleFencingTokenError, TaskStateMachine, terminateWorkspaceProcesses, WorktreeWriterLock,
+  type ObservedWorker, type ReconcileOrca, type WorkspaceProcessInfo } from '../src/index.js';
 import { isolateSystemTemp } from './isolated-temp.js';
 
 function fixture(t: TestContext) {
@@ -540,6 +540,95 @@ test('reconciler prunes native settled worktrees while preserving live paths, ju
     const events = f.ledger.queryEvents().filter((e) => e.eventType === 'worktree.pruned');
     assert.equal(events.length, 2);
   });
+
+test('terminateWorkspaceProcesses terminates orphan processes in managed ak-* worktrees, refuses main checkouts, and excludes self/ancestors', async () => {
+  const uuid = 'c2b4a3ff-4207-4a0d-a334-62ece82a3019';
+  const managedWin = `D:\\demo-workspaces\\proj\\ak-${uuid}-1`;
+  const mainRepoWin = 'D:\\demo-repos\\proj';
+  const repos = new Set([mainRepoWin]);
+
+  assert.equal(isEligibleWorkspaceForProcessCleanup(managedWin, repos), true);
+  assert.equal(isEligibleWorkspaceForProcessCleanup(mainRepoWin, repos), false);
+  assert.equal(isEligibleWorkspaceForProcessCleanup('D:\\demo-workspaces\\proj\\manual-branch', repos), false);
+  assert.equal(isEligibleWorkspaceForProcessCleanup(`ak-${uuid}-1`, repos), false);
+
+  // Non-managed main checkout path must be strictly refused without even enumerating processes.
+  let enumerated = false;
+  const refused = await terminateWorkspaceProcesses(mainRepoWin, {
+    platform: 'win32',
+    registeredRepos: repos,
+    settleDelayMs: 0,
+    listProcesses: async () => { enumerated = true; return []; },
+    killProcess: async () => { throw new Error('must not kill'); },
+  });
+  assert.deepEqual(refused, { eligible: false, matchedPids: [], terminatedPids: [] });
+  assert.equal(enumerated, false);
+
+  // Managed ak-* path: kills matching orphan preview/esbuild PIDs, ignores prefix collision (-10), self PID, and parent chain.
+  const processes: WorkspaceProcessInfo[] = [
+    { pid: 100, parentPid: 1, commandLine: `node.exe "${managedWin}\\runner.js"` }, // ancestor of self
+    { pid: 200, parentPid: 100, commandLine: `node.exe "${managedWin}\\kernel.js"` }, // selfPid
+    { pid: 301, parentPid: 1, commandLine: `"C:\\nodejs\\node.exe" "${managedWin}\\node_modules\\vite\\bin\\vite.js"` },
+    { pid: 302, parentPid: 301, executablePath: `${managedWin}\\node_modules\\@esbuild\\win32-x64\\esbuild.exe`, commandLine: 'esbuild --service' },
+    { pid: 303, parentPid: 1, commandLine: `node.exe "D:\\demo-workspaces\\proj\\ak-${uuid}-10\\vite.js"` }, // different attempt (-10)
+    { pid: 304, parentPid: 1, commandLine: `node.exe "${mainRepoWin}\\index.js"` }, // unrelated main repo
+  ];
+  const killed: number[] = [];
+  const res = await terminateWorkspaceProcesses(managedWin, {
+    platform: 'win32',
+    selfPid: 200,
+    registeredRepos: repos,
+    settleDelayMs: 0,
+    listProcesses: async () => processes,
+    killProcess: async (pid) => { killed.push(pid); },
+  });
+  assert.deepEqual(res, { eligible: true, matchedPids: [301, 302], terminatedPids: [301, 302] });
+  assert.deepEqual(killed, [301, 302]);
+});
+
+test('reconciler terminates orphan processes before pruning settled managed worktrees and records count', async (t) => {
+  const f = fixture(t);
+  const wsRoot = join(f.scratch, 'workspaces', 'project');
+  mkdirSync(wsRoot, { recursive: true });
+  const doneId = 'dddddddd-dddd-dddd-dddd-dddddddddddd';
+  const doneWt = join(wsRoot, `ak-${doneId}-1`);
+  f.git('worktree', 'add', '--quiet', '-b', `ak-${doneId}-1`, doneWt, 'main');
+
+  f.task(doneId);
+  const lease = f.state.claimTask(doneId, 'owner', 60_000, 1);
+  const opts = { ownerId: 'owner', fencingToken: lease.fencingToken, nowMs: 2 };
+  f.state.transitionTask(doneId, 'running', opts);
+  f.state.transitionTask(doneId, 'verifying', opts);
+  f.state.recordVerdict(doneId, 'verified', { headCommit: f.base }, opts);
+  f.state.completeVerifiedTask(doneId, {
+    id: 'e-orphan-proc', provider: 'codex', status: 'completed', startedAt: 2, finishedAt: 3, worktreePath: doneWt,
+  }, { branch: `ak-${doneId}-1` }, opts);
+
+  const environment = process.platform === 'win32' ? 'win-native' : 'wsl-local';
+  f.ledger.db.prepare('UPDATE executions SET execution_environment=?').run(environment);
+  const killed: number[] = [];
+  const reconciler = new Reconciler(f.ledger, new FixtureOrca(), {
+    clock: () => 50,
+    tempRoot: f.scratch,
+    localEnvironment: environment,
+    processCleanup: {
+      settleDelayMs: 0,
+      listProcesses: async () => [
+        { pid: process.pid, commandLine: `node ${doneWt}/self.js` },
+        { pid: 999991, parentPid: 1, commandLine: `node "${doneWt}/node_modules/vite/bin/vite.js"` },
+      ],
+      killProcess: async (pid) => { killed.push(pid); },
+    },
+  });
+  const report = await reconciler.reconcile('periodic');
+  assert.deepEqual(report.prunedWorktrees, [doneWt]);
+  assert.equal(report.terminatedOrphanProcesses, 1);
+  assert.deepEqual(killed, [999991]);
+  assert.equal(existsSync(doneWt), false);
+  const cycle = f.ledger.queryEvents().find((e) => e.eventType === 'reconcile.cycle_completed')!;
+  assert.equal((cycle.payload as { terminatedOrphanProcesses: number }).terminatedOrphanProcesses, 1);
+  assert.ok(!JSON.stringify(cycle.payload).includes(doneWt));
+});
 
 test('an old dispatch that cannot stop from stop_unknown is only attempted once across reconciler restarts', async t => {
   const f = fixture(t);

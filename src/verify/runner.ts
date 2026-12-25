@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, realpath } from 'node:fs/promises';
 import { isAbsolute, join, posix, resolve } from 'node:path';
 import type { ProcessRegistry } from '../control/process-registry.js';
-import { DEFAULT_POLICY, matchRiskPaths } from '../policy/policy.js';
+import { DEFAULT_POLICY, isLegacyProtectedTestPath, matchRiskPaths } from '../policy/policy.js';
 import { killProcessGroup } from '../reconcile/watchdog.js';
 import { createKernelTempDir, removeKernelTempDir, removeTempTree } from '../runtime/temp-directories.js';
 import type { Verdict } from '../state/state-machine.js';
@@ -738,10 +738,15 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     const protectedFiles = await checkProtectedFiles(git, baseTree, headTree, [], contract);
     evidence.protectedFingerprints = protectedFiles.fingerprints;
     if (protectedFiles.changed.length) return finish('falsified', 'Protected tests, fixtures or verification configuration changed', protectedFiles.changed);
+    const legacyProtectedPaths = contract.protectedPaths?.filter((entry) => {
+      const normalized = entry.replaceAll('\\', '/').replace(/\/+$/, '');
+      return Boolean(normalized) && !isLegacyProtectedTestPath(normalized) && !isTestPath(`${normalized}/sample.ts`);
+    });
     const escalatedByRiskPaths = matchRiskPaths(changed, {
       ...(request.projectId ? { projectId: request.projectId } : {}),
       ...(contract.riskPaths ? { contractRiskPaths: contract.riskPaths } : {}),
-      ...(contract.protectedPaths ? { legacyProtectedPaths: contract.protectedPaths } : {}),
+      ...(legacyProtectedPaths?.length ? { legacyProtectedPaths } : {}),
+      ...(protectedFiles.addedTests.length ? { excludePaths: protectedFiles.addedTests } : {}),
       ...(request.policy ? { policy: request.policy } : {}),
     });
     const policy = request.policy ?? DEFAULT_POLICY;

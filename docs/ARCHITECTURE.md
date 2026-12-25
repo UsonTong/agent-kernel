@@ -26,12 +26,14 @@ Orca 邮箱重建后，适配器按邮箱缓存 Run 绑定拒绝，直接从目�
 ## 工作流、扇出和并发
 
 - `v0_direct` 用于 `adhoc` Scratch 和低风险改动。文档、资源和无适用命令的改动可在 Git 与安全检查后直出，源码运行相关轻量检查，可免跨模型二审。平衡模式下代码改动超过 3 个文件或 150 行会升到 `v1_standard`。
-- `v1_standard` 默认按 `whenPaths` 或可识别的子包目录裁剪，保留轻量跨模型审查。根目录依赖及共享路径改动可扩大增量范围。命中风险路径时升到 `v2_guarded`，执行全量验收（含 `guardedOnly` 命令）与独立跨模型盲审。匹配的可信 pnpm 依赖快照可供增量验收复制到隔离导出。配置见 [运维急救卡](RUNBOOK.md)。
+- `v1_standard` 默认按 `whenPaths` 或可识别的子包目录裁剪，保留轻量跨模型审查。根目录依赖及共享路径改动可扩大增量范围。命中风险路径时升到 `v2_guarded`，执行全量验收（含 `guardedOnly` 命令）与独立跨模型盲审。风险词元按路径段与标识符边界（含驼峰）精确匹配，并过滤旧保护路径中的测试目录与已通过校验的新增测试文件，避免 `author` 或新增测试被误升档，同时保持生产 `auth`/`payment`/`billing`/`migration`/`schema.prisma`/`.github/workflows` 等真实高危路径 100% 强制升档。匹配的可信 pnpm 依赖快照可供增量验收复制到隔离导出。配置见 [运维急救卡](RUNBOOK.md)。
 - MCP `fanout_tasks` 单批原子建最多 24 个子任务并建立 DAG 依赖。运行中的根任务持有效租约，通过 `POST /api/tasks/:id/spawn-subtasks` 或 MCP `spawn_subtasks` 建最多 24 个同项目子任务，可指定 `joinTask` 等全部子任务成功再执行。根层深度 0，子任务和汇总层深度 1（`maxDepth=1`），各根任务仅可提交一批。
-- 只读 `Planner` 支持 GSD 波次与 Phase 0 契约拆解：≤3 耦合文件的小活单任务直出；≥3 独立对象或跨模块大活按 Wave 0（可选共享契约前置）→ Wave 1（最多 24 路零重叠 `ownedPaths` 并行并标明 `workflowMode`）→ Wave 2（`joinTask` 合龙）自动拆单，确定性校验路径重叠/无环依赖/24 路上限后单事务落盘为 SQLite DAG 与 `fanout_parent_id` 扇出树。
+- 只读 `Planner` 支持 GSD 波次与 Phase 0 契约拆解：≤3 耦合文件的小活单任务直出；≥3 独立对象或跨模块大活按 Wave 0（可选共享契约前置）→ Wave 1（最多 24 路零重叠 `ownedPaths` 并行并标明 `workflowMode`）→ Wave 2（`joinTask` 合龙）自动拆单，确定性校验路径重叠/无环依赖/24 路上限后单事务落盘为 SQLite DAG 与 `fanout_parent_id` 扇出树。首派下游波次若恰好依赖 1 个已完成的非只读上游任务（典型 Wave 0 → Wave 1），自动继承该上游已验收的不可变 `headCommit` 作为工作树与验货基准，多上游合龙节点维持 `fanoutInputs` 汇聚机制。
+- `submit_request`、`enqueue_task` 与 `fanout_tasks` 向后兼容可选字段 `attachments[]` 与 `ownerVerbatim`。规划落盘时确定性合并去重请求级与任务级附件路径并透传用户原文，工位简报以 `## Owner verbatim request` 和 `## Attached reference files` 区块原样呈现。
 - 有合龙的波次默认中间任务用 `fast`，仍执行敏感路径和基线检查，确定性验收按 `whenPaths` 裁剪，共享路径与 `alwaysFullPaths` 可扩大检查范围。合龙默认用 `v2_guarded` 执行重构建与独立审查。单兵任务沿用风险升档。原生 Android / iOS 强类型对接归 `backend`。
 - 调研任务及显式只读的 `v0_direct` 任务在工作树干净且 HEAD 等于基线时可以零提交结案。新增测试需要真实的逐文件通过证据，Gradle 结果按独立模块归属。
-- Windows 调和只轮询已配置的执行环境，并对终态和被覆盖的受管工作树使用长路径清理，保护活动工作区与主检出并避开目录联接。磁盘余量低于 `KERNEL_MIN_FREE_DISK_GB`（默认 5 GiB）时按卷暂缓派单并去重告警，空间恢复后自动继续。
+- Windows 调和只轮询已配置的执行环境，并在清扫终态或被覆盖的受管 `ak-*` 工作树前（及删除遇 `EBUSY`/`EPERM` 重试前）按精确路径边界安全查杀残留孤儿进程树（硬拒绝主检出等非受管路径并排除本进程及父进程链），在 `reconcile.cycle_completed` 记录 `terminatedOrphanProcesses` 与截断脱敏的错误样本。长路径清理保护活动工作区与主检出并避开目录联接。磁盘余量低于 `KERNEL_MIN_FREE_DISK_GB`（默认 5 GiB）时按卷暂缓派单并去重告警，空间恢复后自动继续。
+- `listTasks` 默认投影裁剪重字段并采用批量 DAG 评估与基于 SQLite `total_changes` + `data_version` 的空闲快照缓存，降低高频轮询 CPU 开销。
 - `KERNEL_TEMP_ROOT` 可把内核验货和本地临时目录迁到其他卷，默认沿用系统临时目录。调和扫描两个根的受管直属目录，跳过链接和本进程活跃目录。启动时清理早于本次启动的遗留目录，周期或睡眠唤醒时默认保留最近 60 分钟内修改的目录。Windows 清理走扩展路径以支持验货目录中超过 260 字符的依赖路径。
 - 项目并发、默认并发策略与单厂商默认上限放宽至 24（单厂商硬上限 64）。全局编码与待决积压默认各 48，项目名额覆盖验收与审查。调低项目配额后等待在途任务释放。同一项目内重叠的 `ownedPaths` 互斥，同名 `resourceLock`/`resourceLocks` 跨项目互斥。
 - 工位简报列明验收条件和断言保护要求。工位只做受影响范围的精准自测，前端和 UI 优先在开发态通过 HMR 校验。内核在提交后执行适用的验货契约。

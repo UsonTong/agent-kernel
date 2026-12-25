@@ -176,7 +176,13 @@ for (const response of ['推荐', '自由答复']) test('Grill clarification res
   assert.equal(f.api.getRequest(id).status,'planned');
   assert.equal(f.api.getRequest(id).enqueuedTaskIds.length,1);
   assert.ok(f.api.getProjectMemory('test').state.includes(plan.stateNote));
-  assert.deepEqual(f.api.listTasks({})[0]?.spec, { kind: task.kind, goal: task.goal, acceptance: task.acceptance, constraints: task.constraints });
+  assert.deepEqual(f.api.listTasks({})[0]?.spec, {
+    kind: task.kind,
+    goal: task.goal,
+    acceptance: task.acceptance,
+    constraints: task.constraints,
+    ownerVerbatim: '用户原话',
+  });
 });
 
 for (const mode of ['dirty','untracked','commit']) test('Planner rejects ' + mode + ' workspace before enqueue', async t => {
@@ -443,6 +449,7 @@ test('GSD plannerBrief teaches 4 wave rules and small single task keeps zero joi
     goal: task.goal,
     acceptance: task.acceptance,
     constraints: task.constraints,
+    ownerVerbatim: '用户原话',
     ownedPaths: ['src/helper.ts'],
     workflowMode: 'v0_direct',
     verifyProfile: 'fast',
@@ -929,4 +936,136 @@ test('Planner normalizes Android and Swift work into the backend role and preser
   const result = parsePlan(block({ action: 'enqueue', summary: 'routes', stateNote: 'native', tasks: items }));
   assert.equal(result.action, 'enqueue');
   assert.deepEqual(result.tasks.map(task => task.kind), ['backend', 'backend', 'frontend']);
+});
+
+test('ADR-17: attachments and ownerVerbatim deterministically survive Planner omission and render verbatim in buildWorkerBrief', async (t) => {
+  const f = fixture(t);
+  const reqAttachments = ['/tmp/demo/shot-1.png', '/tmp/demo/clip-1.mp4'];
+  const ownerVerbatim = '请严格按照附件截图修复按钮圆角与视频播放进度条。';
+  const req = f.api.submitRequest({
+    projectId: 'test',
+    prompt: '请看截图修复 UI',
+    attachments: reqAttachments,
+    ownerVerbatim,
+  });
+  await f.tick();
+
+  // Planner LLM omits attachments and ownerVerbatim on one task, and adds an extra task-level attachment on another.
+  await f.reply({
+    action: 'enqueue',
+    summary: 'two wave tasks',
+    stateNote: 'ui fix',
+    tasks: [
+      {
+        id: 'w1-ui',
+        wave: 1,
+        title: 'Fix button',
+        kind: 'frontend',
+        goal: 'Adjust border radius',
+        acceptance: ['passes'],
+        constraints: [],
+        ownedPaths: ['apps/web/button'],
+      },
+      {
+        id: 'w1-player',
+        wave: 1,
+        title: 'Fix player',
+        kind: 'frontend',
+        goal: 'Adjust progress bar',
+        acceptance: ['passes'],
+        constraints: [],
+        ownedPaths: ['apps/web/player'],
+        attachments: ['/tmp/demo/clip-1.mp4', '/tmp/demo/extra.webp'],
+      },
+    ],
+  });
+
+  const settled = f.api.getRequest(req.id);
+  assert.equal(settled.status, 'planned');
+  assert.equal(settled.enqueuedTaskIds.length, 2);
+
+  const tasks = f.api.listTasks({ projectId: 'test' }) as unknown as Array<{ id: string; title: string; spec: Record<string, unknown> }>;
+  const uiTask = tasks.find((item) => item.title === 'Fix button')!;
+  const playerTask = tasks.find((item) => item.title === 'Fix player')!;
+
+  assert.deepEqual(uiTask.spec.attachments, reqAttachments);
+  assert.equal(uiTask.spec.ownerVerbatim, ownerVerbatim);
+  assert.deepEqual(playerTask.spec.attachments, ['/tmp/demo/shot-1.png', '/tmp/demo/clip-1.mp4', '/tmp/demo/extra.webp']);
+  assert.equal(playerTask.spec.ownerVerbatim, ownerVerbatim);
+
+  const brief = buildWorkerBrief({
+    taskId: uiTask.id,
+    title: uiTask.title,
+    spec: {
+      kind: 'frontend',
+      goal: 'Adjust border radius',
+      acceptance: ['passes'],
+      constraints: [],
+      attachments: uiTask.spec.attachments as string[],
+      ownerVerbatim: uiTask.spec.ownerVerbatim as string,
+      verifyProfile: 'standard',
+      dispatchable: true,
+    },
+    projectName: 'test',
+    defaultBranch: 'main',
+    branch: 'ak-ui-1',
+    contract: { commands: [] },
+  });
+  assert.ok(brief.includes(`## Owner verbatim request\n${ownerVerbatim}`));
+  assert.ok(brief.includes(`## Attached reference files\n/tmp/demo/shot-1.png\n/tmp/demo/clip-1.mp4`));
+
+  // Fallback extraction from prompt media paths when attachments is omitted, ignoring HTTP URLs.
+  const fallbackReq = f.api.submitRequest({
+    projectId: 'test',
+    prompt: '请参考 /tmp/demo/ref-ui.png 和 C:\\demo-media\\flow.mp4，不要误抓 https://example.com/logo.png。',
+  });
+  await f.tick();
+  await f.reply(plan);
+  const fallbackTaskId = f.api.getRequest(fallbackReq.id).enqueuedTaskIds[0]!;
+  const fallbackTask = f.api.getTask(fallbackTaskId) as { spec: { attachments?: string[]; ownerVerbatim?: string } };
+  assert.deepEqual(fallbackTask.spec.attachments, ['/tmp/demo/ref-ui.png', 'C:\\demo-media\\flow.mp4']);
+  assert.equal(
+    fallbackTask.spec.ownerVerbatim,
+    '请参考 /tmp/demo/ref-ui.png 和 C:\\demo-media\\flow.mp4，不要误抓 https://example.com/logo.png。',
+  );
+
+  // HTTP / MCP enqueue_task and fanout_tasks also accept and propagate attachments & ownerVerbatim.
+  const server = createKernelApiServer({ ledger: f.ledger, token: 'test-token' });
+  const { port } = await server.listen();
+  const callMcp = async (name: string, args: Record<string, unknown>) => {
+    const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    });
+    assert.equal(res.ok, true);
+    const json = await res.json() as { result: { content: [{ text: string }] } };
+    return JSON.parse(json.result.content[0].text) as Record<string, unknown>;
+  };
+  try {
+    const direct = await callMcp('enqueue_task', {
+      projectId: 'test',
+      title: 'Direct with media',
+      attachments: ['/tmp/demo/direct.png'],
+      ownerVerbatim: '直接入队原文',
+    });
+    assert.deepEqual((direct.spec as Record<string, unknown>).attachments, ['/tmp/demo/direct.png']);
+    assert.equal((direct.spec as Record<string, unknown>).ownerVerbatim, '直接入队原文');
+
+    const fanout = await callMcp('fanout_tasks', {
+      projectId: 'test',
+      attachments: ['/tmp/demo/batch.png'],
+      ownerVerbatim: '批量扇出原文',
+      tasks: [{ title: 'Sub A', attachments: ['/tmp/demo/sub-a.jpg'] }],
+      joinTask: { title: 'Join' },
+    }) as { taskIds: string[]; joinTaskId: string };
+    const subA = f.api.getTask(fanout.taskIds[0]!) as { spec: Record<string, unknown> };
+    const join = f.api.getTask(fanout.joinTaskId) as { spec: Record<string, unknown> };
+    assert.deepEqual(subA.spec.attachments, ['/tmp/demo/batch.png', '/tmp/demo/sub-a.jpg']);
+    assert.equal(subA.spec.ownerVerbatim, '批量扇出原文');
+    assert.deepEqual(join.spec.attachments, ['/tmp/demo/batch.png']);
+    assert.equal(join.spec.ownerVerbatim, '批量扇出原文');
+  } finally {
+    await server.close();
+  }
 });

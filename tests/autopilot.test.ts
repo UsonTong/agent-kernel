@@ -2311,3 +2311,100 @@ test('low disk defers coding and verification, deduplicates the alert, and autom
   assert.equal(f.status('disk-a').status, 'done');
   assert.deepEqual(cards(), ['superseded', 'superseded']);
 });
+
+test('ADR-17: Wave 0 -> Wave 1 inherits immutable verified headCommit, skips read-only zero-commit, and preserves Wave 2 join baseline', async (t) => {
+  const f = fixture(t);
+  f.ledger.db.prepare("UPDATE projects SET max_concurrency = 4 WHERE id = 'p1'").run();
+  const autopilot = f.make(f.orca, { maxGlobalCoding: 4 });
+
+  // 1. Wave 0 produces a verified commit with a shared contract file.
+  f.enqueue('w0', 'p1', { goal: 'create shared schema', workflowMode: 'v1_standard' });
+  f.service.enqueueTask({
+    id: 'w1-a',
+    projectId: 'p1',
+    title: 'Wave 1A',
+    spec: { kind: 'backend', goal: 'use shared schema A', acceptance: ['pass'], constraints: [] },
+    dependsOn: ['w0'],
+  });
+  f.service.enqueueTask({
+    id: 'w1-b',
+    projectId: 'p1',
+    title: 'Wave 1B',
+    spec: { kind: 'backend', goal: 'use shared schema B', acceptance: ['pass'], constraints: [] },
+    dependsOn: ['w0'],
+  });
+  f.service.enqueueTask({
+    id: 'w2-join',
+    projectId: 'p1',
+    title: 'Wave 2 Join',
+    spec: { kind: 'test', goal: 'integrate wave 1', acceptance: ['pass'], constraints: [], waveRole: 'join' },
+    dependsOn: ['w1-a', 'w1-b'],
+  });
+
+  await pass(autopilot);
+  assert.equal(f.orca.authorStarts().length, 1);
+  assert.equal(f.orca.authorStarts()[0]!.taskId, 'w0');
+  const w0Commit = f.orca.commit('ctx_1', {
+    'src/app.mjs': fixedSource,
+    'src/shared.mjs': 'export const SHARED_VERSION = 1;\n',
+  });
+  f.orca.post('ctx_1', 'worker_done', `Shared contract ready. COMMIT=${w0Commit}`);
+  await pass(autopilot);
+  assert.equal(f.status('w0').status, 'done');
+
+  // Wave 1 tasks should now dispatch with baseBranch === w0Commit and already have src/shared.mjs on disk.
+  await pass(autopilot);
+  const w1Starts = f.orca.authorStarts().filter((s) => s.taskId === 'w1-a' || s.taskId === 'w1-b');
+  assert.equal(w1Starts.length, 2);
+  for (const start of w1Starts) {
+    assert.equal(start.baseBranch, w0Commit);
+    const execRow = f.ledger.db.prepare('SELECT base_commit AS baseCommit, worktree_path AS worktreePath FROM executions WHERE task_id = ?')
+      .get(start.taskId) as { baseCommit: string; worktreePath: string };
+    assert.equal(execRow.baseCommit, w0Commit);
+    assert.equal(existsSync(join(execRow.worktreePath, 'src', 'shared.mjs')), true);
+    const dispatchEvent = f.ledger.queryEvents({ taskId: start.taskId }).find((e) => e.eventType === 'task.dispatched')!;
+    const payload = dispatchEvent.payload as { inheritedFromTaskId?: string; inheritedCommit?: string; baseCommit?: string };
+    assert.equal(payload.inheritedFromTaskId, 'w0');
+    assert.equal(payload.inheritedCommit, w0Commit);
+    assert.equal(payload.baseCommit, w0Commit);
+  }
+
+  // Complete both Wave 1 tasks so Wave 2 join (2 upstreams) dispatches without overriding its baseline.
+  for (const id of ['w1-a', 'w1-b']) {
+    const dispatchId = String(f.ledger.db.prepare('SELECT dispatch_id FROM executions WHERE task_id = ?').get(id)?.dispatch_id);
+    const commit = f.orca.commit(dispatchId, { [`src/${id}.mjs`]: `export const id = "${id}";\n` });
+    f.orca.post(dispatchId, 'worker_done', `Done ${id}. COMMIT=${commit}`);
+  }
+  await pass(autopilot);
+  await pass(autopilot);
+  assert.equal(f.status('w1-a').status, 'done');
+  assert.equal(f.status('w1-b').status, 'done');
+
+  const w2Start = f.orca.authorStarts().find((s) => s.taskId === 'w2-join');
+  assert.ok(w2Start);
+  assert.equal(w2Start.baseBranch, 'main');
+  const w2Dispatch = f.ledger.queryEvents({ taskId: 'w2-join' }).find((e) => e.eventType === 'task.dispatched')!;
+  assert.equal((w2Dispatch.payload as { inheritedCommit?: string }).inheritedCommit, undefined);
+
+  // 2. Read-only zero-commit Wave 0 must NOT trigger headCommit inheritance.
+  f.enqueue('ro-w0', 'p2', { kind: 'research', goal: 'read only analysis' });
+  f.service.enqueueTask({
+    id: 'ro-w1',
+    projectId: 'p2',
+    title: 'After Read-Only Wave 0',
+    spec: { kind: 'backend', goal: 'implement', acceptance: ['pass'], constraints: [] },
+    dependsOn: ['ro-w0'],
+  });
+  await pass(autopilot);
+  const roDispatch = String(f.ledger.db.prepare("SELECT dispatch_id FROM executions WHERE task_id = 'ro-w0'").get()?.dispatch_id);
+  f.orca.post(roDispatch, 'worker_done', 'Read-only findings complete.');
+  await pass(autopilot);
+  assert.equal(f.status('ro-w0').status, 'done');
+
+  await pass(autopilot);
+  const roW1Start = f.orca.authorStarts().find((s) => s.taskId === 'ro-w1');
+  assert.ok(roW1Start);
+  assert.equal(roW1Start.baseBranch, 'main');
+  const roW1Dispatch = f.ledger.queryEvents({ taskId: 'ro-w1' }).find((e) => e.eventType === 'task.dispatched')!;
+  assert.equal((roW1Dispatch.payload as { inheritedCommit?: string }).inheritedCommit, undefined);
+});

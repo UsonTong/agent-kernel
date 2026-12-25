@@ -990,6 +990,112 @@ export class Autopilot {
     }
   }
 
+  private async resolveInheritedUpstreamBase(
+    task: TaskRow,
+    remote: boolean,
+  ): Promise<{ fromTaskId: string; commit: string } | undefined> {
+    const upstreams = this.ledger.db.prepare(`
+      SELECT t.id AS taskId, t.status, t.verdict, t.verdict_evidence_json AS verdictEvidenceJson
+      FROM task_edges e
+      JOIN tasks t ON t.id = e.from_task_id
+      WHERE e.to_task_id = ? AND e.kind = 'depends_on'
+    `).all(task.taskId) as {
+      taskId: string; status: string; verdict: string | null; verdictEvidenceJson: string | null;
+    }[];
+    if (upstreams.length !== 1) return undefined;
+    const upstream = upstreams[0]!;
+    if (upstream.status !== 'done') return undefined;
+
+    const oidRe = /^(?:[a-f\d]{40}|[a-f\d]{64})$/i;
+    const latestExec = this.ledger.db.prepare(`
+      SELECT wip_commit AS wipCommit, base_commit AS baseCommit, summary_json AS summaryJson
+      FROM executions
+      WHERE task_id = ? AND status = 'completed'
+      ORDER BY fencing_token DESC, started_at DESC
+      LIMIT 1
+    `).get(upstream.taskId) as {
+      wipCommit: string | null; baseCommit: string | null; summaryJson: string | null;
+    } | undefined;
+
+    let headCommit: string | null = null;
+    let baseCommit: string | null = latestExec?.baseCommit && oidRe.test(latestExec.baseCommit)
+      ? latestExec.baseCommit : null;
+    let isReadOnly = false;
+
+    const parseEvidence = (raw: string | null): { head: string | null; base: string | null; readOnly: boolean } => {
+      if (!raw) return { head: null, base: null, readOnly: false };
+      try {
+        const parsed = JSON.parse(raw) as { headCommit?: unknown; baseCommit?: unknown; fastPath?: unknown } | null;
+        return {
+          head: typeof parsed?.headCommit === 'string' && oidRe.test(parsed.headCommit) ? parsed.headCommit : null,
+          base: typeof parsed?.baseCommit === 'string' && oidRe.test(parsed.baseCommit) ? parsed.baseCommit : null,
+          readOnly: parsed?.fastPath === 'read_only',
+        };
+      } catch {
+        return { head: null, base: null, readOnly: false };
+      }
+    };
+
+    if (upstream.verdict === 'verified' && upstream.verdictEvidenceJson) {
+      const ev = parseEvidence(upstream.verdictEvidenceJson);
+      if (ev.readOnly) isReadOnly = true;
+      if (ev.head) headCommit = ev.head;
+      if (ev.base) baseCommit = ev.base;
+    }
+    if (!headCommit && !isReadOnly) {
+      const verdictRow = this.ledger.db.prepare(`
+        SELECT payload_json AS payload
+        FROM events
+        WHERE task_id = ? AND event_type = 'task.verdict_recorded'
+        ORDER BY seq DESC
+        LIMIT 1
+      `).get(upstream.taskId) as { payload?: string } | undefined;
+      if (typeof verdictRow?.payload === 'string') {
+        try {
+          const parsed = JSON.parse(verdictRow.payload) as { verdict?: unknown; evidence?: unknown } | null;
+          if (parsed?.verdict === 'verified' && parsed.evidence && typeof parsed.evidence === 'object') {
+            const ev = parseEvidence(JSON.stringify(parsed.evidence));
+            if (ev.readOnly) isReadOnly = true;
+            if (ev.head) headCommit = ev.head;
+            if (ev.base) baseCommit = ev.base;
+          }
+        } catch {
+          // Ignore malformed historical verdict payload.
+        }
+      }
+    }
+    if (isReadOnly) return undefined;
+    if (!headCommit && latestExec) {
+      if (latestExec.wipCommit && oidRe.test(latestExec.wipCommit)) {
+        headCommit = latestExec.wipCommit;
+      } else if (latestExec.summaryJson) {
+        const summary = this.parseExecutionSummary(latestExec.summaryJson);
+        if (typeof summary.expectedCommit === 'string' && oidRe.test(summary.expectedCommit)) {
+          headCommit = summary.expectedCommit;
+        }
+      }
+    }
+    if (!headCommit) return undefined;
+    if (baseCommit && headCommit.toLowerCase() === baseCommit.toLowerCase()) return undefined;
+    if (remote && !this.options.projectOrigins?.get(task.projectId)) return undefined;
+
+    try {
+      const resolved = await withKernelGit(this.options.tempRoot, async (git) => {
+        const commit = await git.commitOid(task.repoPath, `${headCommit}^{commit}`);
+        if (baseCommit) {
+          if (commit.toLowerCase() === baseCommit.toLowerCase()) return undefined;
+          const isDescendant = await git.isAncestor(task.repoPath, baseCommit, commit);
+          if (!isDescendant) return undefined;
+        }
+        return commit;
+      });
+      if (!resolved) return undefined;
+      return { fromTaskId: upstream.taskId, commit: resolved };
+    } catch {
+      return undefined;
+    }
+  }
+
   private async launch(plan: DispatchPlan): Promise<void> {
     const task = this.task(plan.taskId);
     const credentials = { ownerId: this.ownerId, fencingToken: plan.task.fencingToken };
@@ -1010,8 +1116,9 @@ export class Autopilot {
       status: 'starting', startedAt, summary: { route: route.source, ...(route.fallbackFrom ? { fallbackFrom: route.fallbackFrom } : {}) } };
     const origin = this.options.projectOrigins?.get(task.projectId);
     const remote = !this.isLocalEnvironment(task.executionEnvironment);
+    const inheritedBase = !previous ? await this.resolveInheritedUpstreamBase(task, remote) : undefined;
     let baseline: Awaited<ReturnType<typeof syncProjectBaseline>> | undefined;
-    if (origin && !spec.baseRef) {
+    if (origin && !spec.baseRef && !inheritedBase) {
       try {
         const synced = await syncProjectBaseline(task.repoPath, task.defaultBranch, origin, this.options.tempRoot);
         baseline = synced;
@@ -1034,17 +1141,21 @@ export class Autopilot {
       }
     }
     try {
-      const explicitBase = spec.baseRef
+      const explicitBase = !inheritedBase && spec.baseRef
         ? previous?.baseCommit ?? await prepareTaskBase(task.repoPath, spec.baseRef, origin, this.options.tempRoot)
         : undefined;
-      if (explicitBase && !previous) baseBranch = explicitBase;
+      if (inheritedBase) {
+        baseBranch = inheritedBase.commit;
+      } else if (explicitBase && !previous) {
+        baseBranch = explicitBase;
+      }
       if (explicitBase && previous) {
         const prior = remote && origin ? await importHostBranch(task.repoPath, origin, previous.branch, this.options.tempRoot)
           : 'refs/heads/' + previous.branch;
         const containsBase = await withKernelGit(this.options.tempRoot, (git) => git.isAncestor(task.repoPath, explicitBase, prior));
         if (!containsBase) throw new Error(`Prior attempt ${previous.branch} does not contain baseRef commit ${explicitBase}`);
       }
-      const baseCommit = explicitBase ?? baseline?.commit ?? previous?.baseCommit ?? await withKernelGit(this.options.tempRoot, (git) =>
+      const baseCommit = inheritedBase?.commit ?? explicitBase ?? baseline?.commit ?? previous?.baseCommit ?? await withKernelGit(this.options.tempRoot, (git) =>
         git.commitOid(task.repoPath, `refs/heads/${task.defaultBranch}`));
       execution.baseCommit = baseCommit;
       writeTransaction(this.ledger.db, () => {
@@ -1159,6 +1270,7 @@ export class Autopilot {
             model: effectiveModel, effort: effectiveEffort, routeSource: route.source, fallbackFrom: route.fallbackFrom ?? null,
             executionEnvironment: task.executionEnvironment, kind: spec.kind, branch, worktreePath, baseBranch: effectiveBaseBranch,
             baseCommit: effectiveBaseCommit, attempt, ...(baseline ? { baseline } : {}), ...(spec.baseRef ? { baseRef: spec.baseRef } : {}),
+            ...(inheritedBase ? { inheritedFromTaskId: inheritedBase.fromTaskId, inheritedCommit: inheritedBase.commit } : {}),
             ...(adopted ? { adopted: true, adoptedFromExecutionId: adopted.previous.executionId, adoptedFromFencingToken: adopted.previous.executionToken } : {}) } });
       });
       if (this.isLocalEnvironment(task.executionEnvironment)) {
@@ -1221,9 +1333,17 @@ export class Autopilot {
         ...(plan.model ? { model: plan.model } : {}), ...(plan.effort ? { effort: plan.effort } : {}),
         worktree: worktreeSelector, startTimeoutMs: this.workerStartTimeoutMs, keepOpen: true,
         taskTitle: `${task.title} [${task.taskId}]`.slice(0, 200),
-        spec: [spec.goal, ...spec.acceptance, ...spec.constraints, ...this.fanoutInputs(task.taskId), `Work in the scratch folder ${path}.`,
+        spec: [
+          spec.goal,
+          ...(spec.ownerVerbatim ? [`## Owner verbatim request\n${spec.ownerVerbatim}`] : []),
+          ...(spec.attachments?.length ? [`## Attached reference files\n${spec.attachments.join('\n')}`] : []),
+          ...spec.acceptance,
+          ...spec.constraints,
+          ...this.fanoutInputs(task.taskId),
+          `Work in the scratch folder ${path}.`,
           ...(spec.cwd ? [`Requested working context: ${spec.cwd}`] : []),
-          'Report completion via Orca worker_done and include the output paths and any checks performed.'].join('\n'),
+          'Report completion via Orca worker_done and include the output paths and any checks performed.',
+        ].join('\n'),
         onEffortFallback: (effort, rejection) => {
           this.state.recordLeasedTaskEvent(task.taskId, 'task.effort_downgraded', {
             stage: 'dispatch', provider: plan.provider, model: plan.model ?? null,

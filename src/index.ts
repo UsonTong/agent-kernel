@@ -44,7 +44,7 @@ export type {
 export { enforceBashPipefail, isDocsOnlyDiff, shouldForceFullVerification, shouldRunCommand, verifyCommit } from './verify/runner.js';
 export {
   createDefaultPolicy, DEFAULT_POLICY, DEFAULT_RISK_PATHS, evaluateCommandPolicy, HARD_DENY_RULE_IDS,
-  KernelPolicySchema, matchRiskPaths, parsePolicy, PolicyStore, TRUST_MODES,
+  isLegacyProtectedTestPath, KernelPolicySchema, matchRiskPaths, parsePolicy, PolicyStore, TRUST_MODES,
 } from './policy/policy.js';
 export type {
   CommandPolicyContext, CommandPolicyDecision, HardDenyRuleId, KernelPolicy, MatchRiskPathsOptions,
@@ -126,8 +126,14 @@ export { Reconciler } from './reconcile/reconciler.js';
 export type { ReconcilerOptions, ReconcileReason, ReconcileReport, RecoveredCommitRequest } from './reconcile/reconciler.js';
 export { OrcaReconcileClient } from './reconcile/orca.js';
 export type { ReconcileOrca, ObservedWorker } from './reconcile/orca.js';
-export { isSafeManagedWorktreePath, MANAGED_WORKTREE_NAME_RE, pruneManagedWorktrees } from './reconcile/worktree-cleanup.js';
-export type { PrunedWorktreeRecord, PruneWorktreesOptions, WorktreeRemover } from './reconcile/worktree-cleanup.js';
+export {
+  isEligibleWorkspaceForProcessCleanup, isSafeManagedWorktreePath, MANAGED_WORKTREE_NAME_RE,
+  pruneManagedWorktrees, terminateWorkspaceProcesses,
+} from './reconcile/worktree-cleanup.js';
+export type {
+  PrunedWorktreeRecord, PruneWorktreesOptions, TerminateWorkspaceProcessesOptions,
+  TerminateWorkspaceProcessesResult, WorkspaceProcessInfo, WorktreeRemover,
+} from './reconcile/worktree-cleanup.js';
 export { killProcessGroup, runWithWatchdog } from './reconcile/watchdog.js';
 export type { WatchdogOptions, WatchdogResult, WatchdogTimeout } from './reconcile/watchdog.js';
 export { ObservableLedger, CompletionEventHub } from './api/event-hub.js';
@@ -152,7 +158,10 @@ export { DEFAULT_AUTOPILOT_PROJECTS, DEFAULT_REVIEWER_EXCLUDE, DEFAULT_ROUTES, D
 export type { AutopilotConfig } from './autopilot/config.js';
 export { applySameProviderNotice, createOrcaReviewer, parseReviewReply, REVIEW_MARKER, reviewBrief, sameProviderReviewNotice, waitForDispatchSettlement } from './autopilot/reviewer.js';
 export type { ReviewContext, ReviewOrca } from './autopilot/reviewer.js';
-export { parseTaskSpec, TASK_KINDS } from './autopilot/spec.js';
+export {
+  extractPromptMediaAttachments, MAX_ATTACHMENT_LENGTH, MAX_ATTACHMENTS, MAX_OWNER_VERBATIM_LENGTH,
+  normalizeAttachments, normalizeOwnerVerbatim, parseTaskSpec, TASK_KINDS,
+} from './autopilot/spec.js';
 export type { TaskKind, TaskSpec } from './autopilot/spec.js';
 export { baseRoute, chooseRoute } from './routing/router.js';
 export type { ProviderAvailability, Route, RouteChoice, RouteDecision, RouterOptions } from './routing/router.js';

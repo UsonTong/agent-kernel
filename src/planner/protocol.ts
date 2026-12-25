@@ -1,5 +1,7 @@
 import { cardLanguage } from '../autopilot/brief.js';
-import { TASK_KINDS, type TaskKind } from '../autopilot/spec.js';
+import {
+  MAX_ATTACHMENT_LENGTH, MAX_ATTACHMENTS, MAX_OWNER_VERBATIM_LENGTH, TASK_KINDS, type TaskKind,
+} from '../autopilot/spec.js';
 import { isWorkflowMode, type WorkflowMode } from '../v2/workflow-modes.js';
 import type { readMemory } from './memory.js';
 
@@ -15,6 +17,8 @@ export interface PlannedTask {
   goal: string;
   acceptance: string[];
   constraints: string[];
+  attachments?: string[];
+  ownerVerbatim?: string;
   ownedPaths?: string[];
   workflowMode?: WorkflowMode;
   verifyProfile?: 'fast' | 'standard';
@@ -40,7 +44,10 @@ const RESOURCE_LOCK_RE = /^[\w.-]+:[\w./-]+$/;
 const ENQUEUE_REQUIRED_KEYS = ['action', 'summary', 'stateNote', 'tasks'] as const;
 const ENQUEUE_ALLOWED_KEYS = new Set<string>([...ENQUEUE_REQUIRED_KEYS, 'joinTask']);
 const TASK_REQUIRED_KEYS = ['title', 'kind', 'goal', 'acceptance', 'constraints'] as const;
-const TASK_ALLOWED_KEYS = new Set<string>([...TASK_REQUIRED_KEYS, 'id', 'wave', 'ownedPaths', 'workflowMode', 'dependsOn', 'resourceLocks', 'verifyProfile', 'readOnly', 'allowNoRepoChanges']);
+const TASK_ALLOWED_KEYS = new Set<string>([
+  ...TASK_REQUIRED_KEYS, 'id', 'wave', 'attachments', 'ownerVerbatim', 'ownedPaths',
+  'workflowMode', 'dependsOn', 'resourceLocks', 'verifyProfile', 'readOnly', 'allowNoRepoChanges',
+]);
 
 function check(ok: unknown, message = 'Invalid Planner result'): asserts ok {
   if (!ok) throw new Error(message);
@@ -138,6 +145,12 @@ function parseTaskItem(item: unknown, isJoinTask: boolean): PlannedTask {
     parsed.wave = 2;
   }
   if (item.ownedPaths !== undefined) parsed.ownedPaths = parseOwnedPaths(item.ownedPaths);
+  if (item.attachments !== undefined) {
+    parsed.attachments = [...new Set(lines(item.attachments, 0, MAX_ATTACHMENTS, MAX_ATTACHMENT_LENGTH, 'Invalid Planner attachments'))];
+  }
+  if (item.ownerVerbatim !== undefined) {
+    parsed.ownerVerbatim = text(item.ownerVerbatim, MAX_OWNER_VERBATIM_LENGTH, 'Invalid Planner ownerVerbatim');
+  }
   if (item.workflowMode !== undefined) {
     check(isWorkflowMode(item.workflowMode), `Invalid Planner workflowMode: "${String(item.workflowMode)}"`);
     parsed.workflowMode = item.workflowMode;
@@ -330,8 +343,11 @@ export function parsePlan(body: string): ParsedPlan {
   } as const;
 }
 
-export function plannerBrief(request: { mode: string; round: number; maxRounds: number; prompt: string },
-  memory: ReturnType<typeof readMemory>, history: unknown[]) {
+export function plannerBrief(
+  request: { mode: string; round: number; maxRounds: number; prompt: string; attachments?: readonly string[]; ownerVerbatim?: string },
+  memory: ReturnType<typeof readMemory>,
+  history: unknown[],
+) {
   return [
     'You are the READ-ONLY Planner. 严禁修改仓库任何文件。Only inspect local tracked source. No writes, installs, tests, commits, network, devices or delegation.',
     cardLanguage,
@@ -352,6 +368,14 @@ export function plannerBrief(request: { mode: string; round: number; maxRounds: 
     'Wave fanout: {"action":"enqueue","summary":"...","stateNote":"...","tasks":[{"id":"w0-contract","wave":0,"title":"...","kind":"backend","goal":"...","acceptance":["..."],"constraints":["..."],"ownedPaths":["src/shared"],"workflowMode":"v1_standard"},{"id":"w1-a","wave":1,"title":"...","kind":"backend","goal":"...","acceptance":["..."],"constraints":["..."],"ownedPaths":["src/mod-a"],"workflowMode":"v1_standard","dependsOn":["w0-contract"]},{"id":"w1-b","wave":1,"title":"...","kind":"research","goal":"...","acceptance":["..."],"constraints":["..."],"workflowMode":"v0_direct","dependsOn":["w0-contract"]}],"joinTask":{"id":"w2-join","wave":2,"title":"合龙验收","kind":"test","goal":"...","acceptance":["..."],"constraints":["..."],"workflowMode":"v2_guarded"}}',
     '{"action":"answer","summary":"..."}',
     'PROFILE.md\n' + memory.profile, 'STATE.md\n' + memory.state, 'DECISIONS.md\n' + memory.decisions,
-    JSON.stringify({ mode: request.mode, round: request.round, maxRounds: request.maxRounds, prompt: request.prompt, history }),
+    JSON.stringify({
+      mode: request.mode,
+      round: request.round,
+      maxRounds: request.maxRounds,
+      prompt: request.prompt,
+      ...(request.attachments?.length ? { attachments: request.attachments } : {}),
+      ...(request.ownerVerbatim ? { ownerVerbatim: request.ownerVerbatim } : {}),
+      history,
+    }),
   ].join('\n\n');
 }
