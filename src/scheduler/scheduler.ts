@@ -1,4 +1,5 @@
 import { resolveProjectList, type AutopilotProjectList } from '../autopilot/projects.js';
+import { expressLimits, expressTasks } from './express.js';
 import type { JsonValue } from '../ledger/events.js';
 import type { Ledger } from '../ledger/ledger.js';
 import { writeTransaction } from '../ledger/transaction.js';
@@ -17,6 +18,7 @@ export interface SchedulerOptions {
   ownerId?: string;
   leaseDurationMs?: number;
   maxGlobalCoding?: number;
+  express?: ReturnType<typeof expressLimits>;
   maxPendingReview?: number;
   maxPerProvider?: number | Readonly<Record<string, number>>;
   routeProvider?: (candidate: SchedulingCandidate) => string | undefined;
@@ -29,7 +31,7 @@ export interface SchedulerOptions {
 
 export type SchedulingBlock = 'scheduler_paused' | 'pending_review_backpressure';
 export type CandidateSkip = 'global_concurrency' | 'project_concurrency' | 'provider_concurrency'
-  | 'no_provider' | 'task_no_longer_claimable' | 'dependency_blocked' | 'resource_conflict';
+  | 'no_provider' | 'task_no_longer_claimable' | 'dependency_blocked' | 'resource_conflict' | 'express_freeze' | 'express_capacity';
 
 export interface DispatchPlan extends SchedulingCandidate {
   provider: string;
@@ -68,6 +70,7 @@ interface CandidateRow {
   specJson: string;
   maxConcurrency: number;
   routesJson: string | null;
+  express: number;
 }
 
 interface ProjectRoute { provider: string; model?: string; effort?: string }
@@ -121,6 +124,7 @@ function readProvider(spec: JsonValue): string | undefined {
 
 /** One Scheduler instance owns the dispatch loop for a kernel. */
 export class Scheduler {
+  readonly express: ReturnType<typeof expressLimits>;
   private paused = false;
   private readonly state: TaskStateMachine;
   private readonly reservations = new Map<string, ProviderReservation>();
@@ -136,6 +140,7 @@ export class Scheduler {
   private readonly resolveRoute: SchedulerOptions['resolveRoute'];
 
   constructor(private readonly ledger: Ledger, options: SchedulerOptions = {}) {
+    this.express = options.express ?? expressLimits();
     this.state = new TaskStateMachine(ledger);
     this.ownerId = options.ownerId ?? 'kernel-scheduler';
     if (!this.ownerId.trim()) throw new TypeError('Scheduler ownerId must be non-empty');
@@ -216,6 +221,16 @@ export class Scheduler {
     }
 
     const { coding, projectCounts, providerCounts } = this.capacity(nowMs);
+    const expressEnabled = this.express.maxGlobal > 0 && this.express.maxPerProject > 0;
+    const activeExpressByProject = new Map<string, number>();
+    let activeExpress = 0;
+    if (expressEnabled) {
+      for (const task of expressTasks(this.ledger.db, nowMs)) {
+        if (!task.active) continue;
+        activeExpress++;
+        activeExpressByProject.set(task.projectId, (activeExpressByProject.get(task.projectId) ?? 0) + 1);
+      }
+    }
     const heldResources = (this.ledger.db.prepare(`
       SELECT id, project_id AS projectId, spec_json AS specJson FROM tasks t
       WHERE (status IN ('claimed','running','verifying','merging') AND lease_expires_at > ?)
@@ -226,24 +241,38 @@ export class Scheduler {
       ({ id, ...taskResources(projectId, JSON.parse(specJson) as JsonValue) }));
     const candidates = this.ledger.db.prepare(`
       SELECT t.id AS taskId, t.title, t.project_id AS projectId, t.spec_json AS specJson, p.max_concurrency AS maxConcurrency,
-        p.routes_json AS routesJson
+        p.routes_json AS routesJson,
+        COALESCE(? AND json_extract(t.spec_json, '$.lane') = 'express', 0) AS express,
+        CASE WHEN t.created_at <= ? THEN t.created_at END AS agedAt
       FROM tasks t JOIN projects p ON p.id = t.project_id
       WHERE p.status = 'active' AND t.status IN (${queuedStatuses}) AND (? IS NULL OR t.id = ?)
-      ORDER BY t.priority DESC, t.queue_order ASC, t.created_at ASC, t.id ASC
-    `).all(onlyTaskId ?? null, onlyTaskId ?? null) as unknown as CandidateRow[];
+      ORDER BY express DESC, (agedAt IS NOT NULL AND NOT express) DESC,
+        CASE WHEN NOT express THEN agedAt END ASC, t.priority DESC, t.queue_order ASC, t.created_at ASC, t.id ASC
+    `).all(Number(expressEnabled), Math.max(-1, nowMs - this.express.agingBoostMinutes * 60_000),
+      onlyTaskId ?? null, onlyTaskId ?? null) as unknown as CandidateRow[];
 
     let codingTotal = coding;
     const eligible = this.projectIds ? new Set(resolveProjectList(this.projectIds)) : undefined;
-    for (const { taskId, title, projectId, maxConcurrency, specJson, routesJson } of candidates) {
+    for (const { taskId, title, projectId, maxConcurrency, specJson, routesJson, express } of candidates) {
       if (eligible && !eligible.has(projectId)) continue;
+      const projectExpress = activeExpressByProject.get(projectId) ?? 0;
+      if (!express && projectExpress > 0) {
+        outcome.skipped.push({ taskId, reason: 'express_freeze' });
+        continue;
+      }
+      if (express && (activeExpress >= this.express.maxGlobal || projectExpress >= this.express.maxPerProject)) {
+        outcome.skipped.push({ taskId, reason: 'express_capacity' });
+        continue;
+      }
       const dependency = evaluateTaskDependencies(this.ledger.db, taskId);
       if (!dependency.satisfied) {
         outcome.skipped.push({ taskId, reason: 'dependency_blocked' });
         continue;
       }
       const projectCount = projectCounts.get(projectId) ?? 0;
-      if (codingTotal >= this.maxGlobalCoding || projectCount >= maxConcurrency) {
-        outcome.skipped.push({ taskId, reason: codingTotal >= this.maxGlobalCoding ? 'global_concurrency' : 'project_concurrency' });
+      const globalFull = codingTotal >= this.maxGlobalCoding + express;
+      if (globalFull || projectCount >= maxConcurrency + express) {
+        outcome.skipped.push({ taskId, reason: globalFull ? 'global_concurrency' : 'project_concurrency' });
         continue;
       }
       const candidate = { taskId, projectId, spec: JSON.parse(specJson) as JsonValue };
@@ -262,7 +291,7 @@ export class Scheduler {
         continue;
       }
       const providerCount = providerCounts.get(provider) ?? 0;
-      if (providerCount >= this.providerLimit(provider)) {
+      if (providerCount >= this.providerLimit(provider) + express) {
         outcome.skipped.push({ taskId, reason: 'provider_concurrency' });
         continue;
       }
@@ -275,6 +304,10 @@ export class Scheduler {
         codingTotal += 1;
         projectCounts.set(projectId, projectCount + 1);
         providerCounts.set(provider, providerCount + 1);
+        if (express) {
+          activeExpress++;
+          activeExpressByProject.set(projectId, projectExpress + 1);
+        }
       } catch (error) {
         if (!(error instanceof TaskNotClaimableError || error instanceof TaskNotFoundError)) throw error;
         outcome.skipped.push({ taskId, reason: 'task_no_longer_claimable' });

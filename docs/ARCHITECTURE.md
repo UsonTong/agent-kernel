@@ -32,7 +32,7 @@ Orca 邮箱重建后，适配器按邮箱缓存 Run 绑定拒绝，直接从目�
 - 有合龙的波次默认中间任务用 `fast`，仍执行敏感路径和基线检查，确定性验收按 `whenPaths` 裁剪，共享路径与 `alwaysFullPaths` 可扩大检查范围。合龙默认用 `v2_guarded` 执行重构建与独立审查。单兵任务沿用风险升档。原生 Android / iOS 强类型对接归 `backend`。
 - 调研任务及显式只读的 `v0_direct` 任务在工作树干净且 HEAD 等于基线时可以零提交结案。新增测试需要真实的逐文件通过证据，Gradle 结果按独立模块归属。
 - Windows 调和只轮询已配置的执行环境，并对终态和被覆盖的受管工作树使用长路径清理，保护活动工作区与主检出并避开目录联接。磁盘余量低于 `KERNEL_MIN_FREE_DISK_GB`（默认 5 GiB）时按卷暂缓派单并去重告警，空间恢复后自动继续。
-- 项目并发、默认并发策略与单厂商默认上限放宽至 24（单厂商硬上限 64）。全局编码与待决积压默认各 48，项目名额覆盖验收与审查。验货命令同时受 `KERNEL_VERIFY_MAX_CONCURRENT`（默认 4）和 `KERNEL_VERIFY_MAX_PER_PROJECT`（默认 1，接受正整数）限制，`/health` 的 `verifyLimits` 显示生效值。等待名额的任务保持续租，命令启动后才计时。调低项目配额后等待在途任务释放。同一项目内重叠的 `ownedPaths` 互斥，同名 `resourceLock`/`resourceLocks` 跨项目互斥。
+- 项目并发、默认并发策略与单厂商默认上限放宽至 24（单厂商硬上限 64）。全局编码与待决积压默认各 48，项目名额覆盖验收与审查。调低项目配额后等待在途任务释放。同一项目内重叠的 `ownedPaths` 互斥，同名 `resourceLock`/`resourceLocks` 跨项目互斥。
 - 工位简报列明验收条件和断言保护要求。工位只做受影响范围的精准自测，前端和 UI 优先在开发态通过 HMR 校验。内核在提交后执行适用的验货契约。
 - ADR-13 在契约命令中新增可选 `fastArgs`。快速档优先使用该数组，标准档、风险升档及项目基线检查使用原有 `args`。两组参数中的 `{baseCommit}` 都替换为本次验货解析出的完整 Git 提交 ID。
 - Vitest 快速选测在私有导出中准备基线及候选 Git 数据，使用 `--changed={baseCommit}` 运行依赖图选中的测试。内核按两提交间的 Git diff、`whenPaths` 和 `cwd` 确定有变更的测试。首次报告缺少通过证据的文件用显式参数补跑。`--passWithNoTests` 正常退出时可接受合法空报告。若报告文件不存在，仅在输出明确提示未找到测试文件且命令范围内没有必跑文件时接受零项。变更测试仍须逐文件获得通过证据。选测报告不参与已知失败基线的收缩。
@@ -42,6 +42,18 @@ Orca 邮箱重建后，适配器按邮箱缓存 Run 绑定拒绝，直接从目�
 - 实时模型设置可选 `xhigh`。Orca 明确拒收该 effort 时，`OrcaAdapter` 降为 `high` 重试一次。
 - 任务连续失联回收默认 3 次挂卡，继续重试须明确清零；Planner 同轮连续失败或卡顿默认 3 次结案。
 - 代码和 Scratch worker 默认 20 分钟无进度即停止续租，核对 Orca 身份、回执和进度后执行 stall 止损。
+
+## ADR-14 双车道验货与急诊派发
+
+快速档精准选测使用项目快槽，标准档、合龙和强制完整验货使用重槽。两车道共用全局额度。重验已排队且全局无在途重验时，保留最后一个全局槽。各车道先按急诊标签、再按数值优先级出队，同级按入队顺序。风险升档的急诊位于重验队首。等待时保持续租，验货命令启动后才开始计算命令超时。`step_token_usage.meta_json` 记录 `verifyLane` 和 `verifyQueueWaitMs`。快槽设为 0 时，快验命令使用同仓共享重槽，验货契约继续按实际档位执行。
+
+1. `POST /api/tasks`、`POST /api/tasks/:id/reprioritize`、MCP `enqueue_task` 和 `reprioritize`（兼容 `reprioritize_task`）支持顶层 `lane` 和 `demoteActiveExpress`。急诊名额涵盖尚未结案的急单，包括排队、暂停和等待决策。显式急诊遇满返回 `409 express_slot_busy` 和 `activeExpressTasks`，提供占槽任务的 `id`、`projectId`、`title` 和 `status`。省略车道达到自动门槛时尝试入槽，遇满返回 `laneWarning: "express_slot_busy"` 并按普通高优保留。显式确认替换时，事务内优先降级同项目在途急单，并返回 `demotedExpressTaskIds`。旧工位和租约继续运行。
+2. 急诊按项目、全局和厂商常规配额各最多溢出 1 个编码槽，入队即触发调度检查。存在有效租约的 `claimed`、`running` 或 `verifying` 急单时冻结同仓新的普通派发。已有普通工位自然结束。依赖、资源锁、路由、积压背压和租约继续约束派发。
+3. 急诊继续执行 ADR-13 精准选测和 ADR-09 新增测试逐文件证据门禁。
+4. ADR-02 的六条 `hardDeny`、八条 `riskPaths` 与项目风险配置对急诊生效。命中风险路径的急诊强制使用 `v2_guarded`，包括中间波次。
+5. 常规任务达到老化门槛后进入普通队列前部，同为老单时先派最早创建者。项目急诊冻结解除并有可用配额后，老单优先于新普通任务。
+
+急诊以新提交结案时在同一账本事务写入 `express_landed`，含 `projectId`、`taskId`、`headCommit` 和 `branch`。前台与后续任务可用该事件对齐 `baseRef`。任务标签位于 `spec_json.lane`，旧任务缺省按普通车道。健康字段、环境变量和降级步骤见 [运维急救卡](RUNBOOK.md)。
 
 ## 六条硬红线
 

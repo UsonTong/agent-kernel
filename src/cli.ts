@@ -32,6 +32,7 @@ import { OrcaReconcileClient } from './reconcile/orca.js';
 import { Reconciler } from './reconcile/reconciler.js';
 import { clearProviderCooldown } from './routing/budget.js';
 import { Scheduler } from './scheduler/scheduler.js';
+import { expressLimits } from './scheduler/express.js';
 import { checkProjectBaseline } from './verify/runner.js';
 import { ADHOC_PROJECT_ID, defaultScratchBaseDir } from './v2/workflow-modes.js';
 
@@ -79,6 +80,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   const policyStore = new PolicyStore(explicitNative ? nativeConfig.policyPath : env.KERNEL_POLICY_PATH);
   const processRegistry = new ProcessRegistry();
   const limits = {
+    express: expressLimits(env),
     maxPerProvider: config.maxPerProvider, maxGlobalCoding: config.maxGlobalCoding, maxPendingReview: config.maxPendingReview,
   };
   const scheduler = new Scheduler(ledger, limits);

@@ -21,7 +21,7 @@ import { isInside, isRepoPath, VerificationGit, type TreeEntry } from './git.js'
 import { prepareLegacyTestRunners, seedLegacyPrismaCache } from './legacy-adapters.js';
 import { buildNewTestRunnerCommands, creditNewTestRunners, withEntryCoverage } from './new-test-runners.js';
 import { checkProtectedFiles, isReferencePath, isTestPath, isVerificationConfig, sensitivePaths } from './protected-tests.js';
-import { acquireVerifySlot } from './slots.js';
+import { acquireVerifySlot, effectiveVerifyLane, type VerifySlotOptions } from './slots.js';
 import { checkSourceTestRefs } from './tamper.js';
 import { passedCommand } from './vitest-baseline.js';
 
@@ -106,6 +106,18 @@ export interface CommandRuntimeContext {
   dependencySnapshotBase?: string;
   validateDependencyInstall?: boolean;
   trustedDependencyRepo?: string;
+  verifySlot?: VerifySlotOptions;
+  onVerifyQueueWait?: (ms: number) => void;
+}
+
+async function waitForVerifySlot(projectId?: string, signal?: AbortSignal, options?: VerifySlotOptions,
+  onWait?: (ms: number) => void): Promise<() => void> {
+  const started = performance.now();
+  try {
+    return await acquireVerifySlot(projectId, signal, options);
+  } finally {
+    onWait?.(Math.round(performance.now() - started));
+  }
 }
 
 async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.ProcessEnv, sequence: number,
@@ -443,7 +455,7 @@ export async function runCleanCommands(
     commands.forEach((command, index) => results.push(skippedCommandEvidence(command, skips[index]!)));
     return;
   }
-  const releaseSlot = await acquireVerifySlot(runtime?.projectId, runtime?.signal);
+  const releaseSlot = await waitForVerifySlot(runtime?.projectId, runtime?.signal, runtime?.verifySlot, runtime?.onVerifyQueueWait);
   let prismaScratch: string | undefined;
   try {
     runtime?.signal?.throwIfAborted();
@@ -602,7 +614,11 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
   const verifyProfile: VerifyProfile = requestedWorkflowMode && !request.waveRole
     ? (requestedWorkflowMode === 'v0_direct' ? 'fast' : 'standard')
     : (request.verifyProfile === 'fast' ? 'fast' : 'standard');
-  const fastIntermediate = request.waveRole === 'intermediate' && verifyProfile === 'fast';
+  const canUseFastLane = verifyProfile === 'fast' && request.waveRole !== 'join' && requestedWorkflowMode !== 'v2_guarded';
+  const intermediate = request.waveRole === 'intermediate' && canUseFastLane;
+  let verifyLane = effectiveVerifyLane(canUseFastLane ? 'fast' : 'heavy');
+  let verifyQueueWaitMs = 0;
+  const onVerifyQueueWait = (ms: number) => { verifyQueueWaitMs = ms; };
   const evidence: VerificationEvidence = {
     baseCommit: request.baseCommit, headCommit: request.headCommit,
     checks: checks.map((id) => ({ id, status: 'not_run', detail: 'Awaiting earlier checks' })),
@@ -655,6 +671,8 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
           baseCommit: evidence.baseCommit,
           headCommit: evidence.headCommit,
           verifyProfile,
+          verifyLane,
+          verifyQueueWaitMs,
           ...(evidence.fastPath ? { fastPath: evidence.fastPath } : {}),
           commandCount: evidence.commands.length,
           skippedCommandCount: evidence.commands.length - executedCommands,
@@ -727,6 +745,8 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
       ...(request.policy ? { policy: request.policy } : {}),
     });
     const policy = request.policy ?? DEFAULT_POLICY;
+    const expressRisk = request.express === true && escalatedByRiskPaths.length > 0;
+    const fastIntermediate = intermediate && !expressRisk;
     let diffCache: string | undefined;
     const readDiff = async (): Promise<string> => {
       diffCache ??= await git.diff(base, head);
@@ -752,11 +772,12 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
           escalatedByRiskPaths,
           trustMode: policy.trustMode,
         });
-    if (requestedWorkflowMode) {
+    if (requestedWorkflowMode || expressRisk) {
       evidence.effectiveWorkflowMode = workflowDecision.effectiveMode;
       if (workflowDecision.scaleThresholdExceeded) evidence.scaleThresholdExceeded = true;
       if (workflowDecision.reasons.length) evidence.escalationReasons = workflowDecision.reasons;
     }
+    verifyLane = effectiveVerifyLane(canUseFastLane && workflowDecision.effectiveMode === 'v0_direct' ? 'fast' : 'heavy');
     if (escalatedByRiskPaths.length && !fastIntermediate) {
       evidence.escalatedByRiskPaths = escalatedByRiskPaths;
       evidence.reviewMode = 'strict_v2';
@@ -821,6 +842,9 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
         contractCommandCount: contract.commands.length,
       };
       const runtime: CommandRuntimeContext = {
+        verifySlot: { lane: verifyLane, express: request.isExpressPriority ?? request.express === true, guarded: expressRisk,
+          ...(request.priority === undefined ? {} : { priority: request.priority }) },
+        onVerifyQueueWait,
         ...(request.processRegistry ? { processRegistry: request.processRegistry } : {}),
         ...(request.taskId ? { taskId: request.taskId } : {}),
         worktreePath: resolve(request.repoPath),
@@ -843,7 +867,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
         const activeCommands = allCommands.filter((_, i) => !skips[i]);
         let executed: CommandEvidence[] = [];
         if (activeCommands.length) {
-          const releaseSlot = await acquireVerifySlot(request.projectId, request.signal);
+          const releaseSlot = await waitForVerifySlot(request.projectId, request.signal, runtime.verifySlot, onVerifyQueueWait);
           try {
             request.signal?.throwIfAborted();
             executed = await request.executeClean(head, activeCommands, protectedFiles.addedTests, runtime.dependencySnapshotBase);

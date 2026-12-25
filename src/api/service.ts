@@ -40,10 +40,11 @@ import type { AcceptanceContract, NewTestRunner, TestIdentity, VerifyProfile } f
 import { isPinnedDependencyLink, isRepoPath } from '../verify/git.js';
 import { validateNewTestRunner } from '../verify/new-test-runners.js';
 import { verifyLimits } from '../verify/slots.js';
+import { expressTasks, type TaskLane } from '../scheduler/express.js';
 import { testKey, vitestReporterArg } from '../verify/vitest-baseline.js';
 
 export class ApiError extends Error {
-  constructor(readonly status: number, message: string) { super(message); }
+  constructor(readonly status: number, message: string, readonly details?: Record<string, unknown>) { super(message); }
 }
 
 export function object(value: unknown): Record<string, unknown> {
@@ -398,8 +399,15 @@ export class KernelApiService {
       planRequests[String(status)] = Number(count);
     }
     const schedulerLimits = this.hooks.getSchedulerLimits?.() ?? this.scheduler.limits();
+    const express = expressTasks(this.ledger.db, Date.now());
+    const activeByProject: Record<string, number> = Object.create(null);
+    for (const task of express) {
+      if (task.active) activeByProject[task.projectId] = (activeByProject[task.projectId] ?? 0) + 1;
+    }
     return { status: 'ok', runtimeMode: this.runtimeMode, platform: process.platform, planRequests, now: new Date().toISOString(),
-      ...counts, autopilotProjects, projects: activeProjects, schedulerLimits, verifyLimits: verifyLimits() };
+      ...counts, autopilotProjects, projects: activeProjects, schedulerLimits, verifyLimits: verifyLimits(),
+      expressLimits: { ...this.scheduler.express, reserved: express.length,
+        active: express.filter(task => task.active).length, activeByProject } };
   }
 
   triggerAutopilot(data: Record<string, unknown> = {}) {
@@ -770,6 +778,10 @@ export class KernelApiService {
     const rawSpec = data.spec !== null && typeof data.spec === 'object' && !Array.isArray(data.spec)
       ? { ...(data.spec as Record<string, unknown>) }
       : data.spec === undefined ? {} : data.spec;
+    // Lane admission uses the top-level API fields and is never inherited by fanout.
+    if (rawSpec && typeof rawSpec === 'object' && !Array.isArray(rawSpec)) {
+      delete (rawSpec as Record<string, unknown>).lane;
+    }
 
     let workflowMode: WorkflowMode | undefined;
     const rawWorkflowMode = data.workflowMode ?? (rawSpec && typeof rawSpec === 'object' && !Array.isArray(rawSpec)
@@ -898,6 +910,38 @@ export class KernelApiService {
     };
   }
 
+  private admitTaskLane(id: string, projectId: string, data: Record<string, unknown>, priority: number | undefined,
+    now: number, current: TaskLane = 'normal', excluded: readonly string[] = []) {
+    const explicit = data.lane;
+    if (explicit !== undefined && explicit !== 'normal' && explicit !== 'express') throw new ApiError(400, 'Invalid lane');
+    const demote = data.demoteActiveExpress === undefined ? false : booleanFlag(data.demoteActiveExpress, 'demoteActiveExpress');
+    const { maxGlobal, maxPerProject, autoPriority } = this.scheduler.express;
+    const automatic = explicit === undefined && autoPriority > 0 && priority !== undefined && priority >= autoPriority;
+    const lane: TaskLane = explicit ?? (automatic ? 'express' : current);
+    const demotedExpressTaskIds: string[] = [];
+    if (lane === 'normal' || (current === 'express' && explicit === undefined)) {
+      return { lane, demotedExpressTaskIds };
+    }
+
+    const existing = expressTasks(this.ledger.db, now).filter(task => task.id !== id);
+    const sameProject = existing.filter(task => task.projectId === projectId);
+    const required = Math.max(0, existing.length + 1 - maxGlobal, sameProject.length + 1 - maxPerProject);
+    const replaceable = sameProject.filter(task => !excluded.includes(task.id));
+    if (maxGlobal && maxPerProject && (required === 0 || (demote && replaceable.length >= required))) {
+      for (const task of replaceable.slice(0, required)) {
+        this.state.setTaskLane(task.id, 'normal', now, id);
+        demotedExpressTaskIds.push(task.id);
+      }
+      return { lane, demotedExpressTaskIds };
+    }
+    if (automatic) return { lane: current, laneWarning: 'express_slot_busy', demotedExpressTaskIds };
+    throw new ApiError(409, 'express_slot_busy', {
+      code: 'express_slot_busy',
+      activeExpressTasks: (existing.length >= maxGlobal ? existing : sameProject)
+        .map(({ id, projectId, title, status }) => ({ id, projectId, title, status })),
+    });
+  }
+
   enqueueTask(data: Record<string, unknown>) {
     const id = data.id === undefined ? randomUUID() : stringField(data, 'id', 200);
     const rawSupersedes = data.supersedesTaskIds;
@@ -920,7 +964,14 @@ export class KernelApiService {
       }
       if (!this.ledger.db.prepare('SELECT 1 FROM projects WHERE id=?').get(projectId)) throw new ApiError(404, 'Project not found');
       if (this.ledger.db.prepare('SELECT 1 FROM tasks WHERE id=?').get(id)) throw new ApiError(409, 'Task already exists');
-      this.state.enqueue({ id, projectId, title, spec, priority, maxRework }, now);
+      const admission = this.admitTaskLane(id, projectId, data, priority, now, 'normal', supersedes);
+      const parsedSpec = jsonColumn(spec);
+      if (admission.lane === 'express' && (!parsedSpec || typeof parsedSpec !== 'object' || Array.isArray(parsedSpec))) {
+        throw new ApiError(400, 'Express lane requires an object spec');
+      }
+      const storedSpec = parsedSpec && typeof parsedSpec === 'object' && !Array.isArray(parsedSpec)
+        ? JSON.stringify({ ...parsedSpec, lane: admission.lane }) : spec;
+      this.state.enqueue({ id, projectId, title, spec: storedSpec, priority, maxRework }, now);
       if (dependsOn.length) {
         const edges: ProposedEdge[] = dependsOn.map((fromTaskId) => ({
           fromTaskId,
@@ -946,7 +997,7 @@ export class KernelApiService {
         }
       }
       const task = this.ledger.db.prepare(`SELECT ${taskFields} FROM tasks WHERE id=?`).get(id)!;
-      return { ...task, spec: jsonColumn(task.spec), verdictEvidence: null, ...this.enrichTaskDag(task) };
+      return { ...task, ...admission, spec: jsonColumn(task.spec), verdictEvidence: null, ...this.enrichTaskDag(task) };
     });
     const finish = (failed: string[] = []) => {
       this.notify();
@@ -1474,13 +1525,21 @@ export class KernelApiService {
   reprioritizeTask(id: string, data: Record<string, unknown> = {}) {
     const priority = data.priority === undefined ? undefined : integer(data.priority, 'priority', -Number.MAX_SAFE_INTEGER);
     const pinToTop = data.pinToTop === undefined ? undefined : booleanFlag(data.pinToTop, 'pinToTop');
-    if (priority === undefined && pinToTop === undefined) {
-      throw new ApiError(400, 'Expected priority or pinToTop');
+    if (priority === undefined && pinToTop === undefined && data.lane === undefined) {
+      throw new ApiError(400, 'Expected priority, pinToTop or lane');
     }
-    const result = this.state.reprioritizeTask(id, {
-      ...(priority === undefined ? {} : { priority }),
-      ...(pinToTop === undefined ? {} : { pinToTop }),
-      nowMs: Date.now(),
+    const result = writeTransaction(this.ledger.db, () => {
+      const nowMs = Date.now();
+      const updated = this.state.reprioritizeTask(id, {
+        ...(priority === undefined ? {} : { priority }),
+        ...(pinToTop === undefined ? {} : { pinToTop }),
+        nowMs,
+      });
+      const current = this.ledger.db.prepare("SELECT json_extract(spec_json, '$.lane') AS lane FROM tasks WHERE id=?")
+        .get(id)?.lane === 'express' ? 'express' : 'normal';
+      const admission = this.admitTaskLane(id, updated.projectId, data, priority, nowMs, current);
+      if (admission.lane !== current) this.state.setTaskLane(id, admission.lane, nowMs);
+      return { ...updated, ...admission };
     });
     this.notify();
     this.hooks.taskEnqueued?.();

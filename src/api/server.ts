@@ -151,7 +151,7 @@ export function createKernelApiServer(options: KernelApiOptions) {
     void route(request, response).catch((error: unknown) => {
       const failure = apiError(error);
       if (failure.status === 500) options.onError?.(error);
-      if (!response.headersSent && !response.destroyed) json(response, failure.status, { error: failure.message });
+      if (!response.headersSent && !response.destroyed) json(response, failure.status, { error: failure.message, ...failure.details });
     });
   }
 

@@ -313,7 +313,10 @@ export class Reconciler {
           active = this.state.transitionTask(task.taskId, 'merging', { ownerId, leaseDurationMs: 10_000, nowMs: now });
         }
         if (active.status !== 'merging' || !active.leaseOwner || active.leaseExpiresAt === null || active.leaseExpiresAt <= now) return false;
-        this.state.transitionTask(task.taskId, 'done', { ownerId: active.leaseOwner, fencingToken: active.fencingToken, nowMs: now });
+        this.state.transitionTask(task.taskId, 'done', { ownerId: active.leaseOwner, fencingToken: active.fencingToken, nowMs: now,
+          ...(commit === saved?.baseCommit ? {} : { landed: {
+            baseCommit: saved?.baseCommit ?? '', headCommit: head, branch: task.defaultBranch,
+          } }) });
         for (const eventType of ['reconcile.merge_recovered', 'merge.completed']) {
           this.ledger.appendEvent({ entityType: 'task', entityId: task.taskId, taskId: task.taskId, ts: now,
             fencingToken: active.fencingToken, eventType, payload: { commit, integratedHead: head, recovered: true } });

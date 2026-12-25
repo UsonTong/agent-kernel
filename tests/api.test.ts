@@ -12,6 +12,8 @@ import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createKernelApiServer, Ledger, ObservableLedger, readAutopilotConfig, Scheduler, TaskStateMachine,
   type CompletionReceiver, type KernelApiOptions } from '../src/index.js';
+import { KernelApiService } from '../src/api/service.js';
+import { expressLimits } from '../src/scheduler/express.js';
 
 const token = 'test-bearer-fixture';
 const auth = { Authorization: `Bearer ${token}` };
@@ -57,6 +59,55 @@ function masked(opcode: number, value: Buffer, fin = true): Buffer {
   const encoded = Buffer.from(value.map((byte, index) => byte ^ mask[index % mask.length]!));
   return Buffer.concat([header, mask, encoded]);
 }
+
+test('ADR-14 HTTP and MCP expose busy admissions, soft automatic fallback and metadata-only replacement', async t => {
+  const { port, ledger } = await fixture(t);
+  const post = (path: string, body: unknown) => http(port, path, { method: 'POST', headers: auth, body });
+  const urgent = await post('/api/tasks', { id: 'old-express', title: 'First urgent task', priority: 100 });
+  assert.equal(urgent.status, 201);
+  assert.equal(urgent.body.spec.lane, 'express');
+  const state = new TaskStateMachine(ledger);
+  const first = state.claimTask('old-express', 'fixture', 60_000, Date.now());
+  const options = { ownerId: 'fixture', fencingToken: first.fencingToken };
+  state.transitionTask('old-express', 'running', options);
+  state.recordExecution('old-express', { id: 'author-run', provider: 'codex', status: 'running', startedAt: Date.now() }, options);
+  const busy = await post('/api/tasks', { title: 'Blocked urgent task', lane: 'express' });
+  assert.equal(busy.status, 409);
+  assert.equal(busy.body.code, 'express_slot_busy');
+  assert.deepEqual(busy.body.activeExpressTasks, [{
+    id: 'old-express', projectId: 'adhoc', title: 'First urgent task', status: 'running',
+  }]);
+  const fallback = await post('/api/tasks', { id: 'next', title: 'Next urgent task', priority: 100 });
+  assert.equal(fallback.status, 201);
+  assert.equal(fallback.body.spec.lane, 'normal');
+  assert.equal(fallback.body.priority, 100);
+  assert.equal(fallback.body.laneWarning, 'express_slot_busy');
+
+  const mcp = await post('/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call',
+    params: { name: 'reprioritize', arguments: { taskId: 'next', lane: 'express', priority: 101 } } });
+  assert.equal(mcp.body.result.isError, true);
+  assert.equal(mcp.body.result.structuredContent.code, 'express_slot_busy');
+  assert.equal(ledger.db.prepare("SELECT priority FROM tasks WHERE id='next'").get()?.priority, 100);
+  const replaced = await post('/api/tasks/next/reprioritize', { lane: 'express', demoteActiveExpress: true });
+  assert.equal(replaced.status, 200);
+  assert.equal(replaced.body.lane, 'express');
+  assert.deepEqual(replaced.body.demotedExpressTaskIds, ['old-express']);
+  assert.equal(state.getTask('old-express').status, 'running');
+  assert.equal(state.getTask('old-express').fencingToken, first.fencingToken);
+  assert.equal(ledger.db.prepare("SELECT status FROM executions WHERE id='author-run'").get()?.status, 'running');
+
+  const health = (await http(port, '/health', { headers: auth })).body;
+  assert.equal(health.expressLimits.active, 0);
+  assert.equal(health.expressLimits.reserved, 1);
+  assert.equal(health.verifyLimits.perProject, health.verifyLimits.perProjectHeavy);
+  assert.ok(health.verifyLimits.global >= 1 && health.verifyLimits.perProjectFast >= 0);
+  const disabled = new KernelApiService(ledger, new Scheduler(ledger, {
+    express: expressLimits({ KERNEL_EXPRESS_MAX_GLOBAL: '0' }),
+  }));
+  assert.equal(disabled.health().expressLimits.maxGlobal, 0);
+  assert.throws(() => disabled.enqueueTask({ title: 'disabled', lane: 'express', demoteActiveExpress: true }),
+    { status: 409, message: 'express_slot_busy' });
+});
 
 class RawSocket {
   private buffer: Buffer<ArrayBufferLike> = Buffer.alloc(0);

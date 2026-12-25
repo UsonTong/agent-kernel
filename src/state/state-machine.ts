@@ -4,6 +4,7 @@ import type { Ledger } from '../ledger/ledger.js';
 import { writeTransaction } from '../ledger/transaction.js';
 import type { WorkerDiagnostic } from '../orca/observation.js';
 import { settleImpossibleDagTasks } from '../v2/dag.js';
+import type { TaskLane } from '../scheduler/express.js';
 import { OPTION_FAIL, OPTION_PAUSE, OPTION_RETRY_LOST, reconcileLostCard } from './decision-options.js';
 import {
   ExecutionLeaseConflictError, InvalidStateTransitionError, LeaseExpiredError,
@@ -31,6 +32,7 @@ export interface TransitionOptions {
   fencingToken?: number;
   leaseDurationMs?: number;
   nowMs?: number;
+  landed?: { baseCommit: string; headCommit: string; branch: string };
 }
 
 export interface ExecutionInput {
@@ -220,6 +222,9 @@ export class TaskStateMachine {
         fromStatus: task.status, toStatus: nextStatus, ownerId, expiresAt,
         previousFencingToken: task.fencingToken,
       });
+      if (nextStatus === 'done' && opts.landed) {
+        this.appendExpressLanded(updated, opts.landed.headCommit, opts.landed.baseCommit, opts.landed.branch);
+      }
       return updated;
     });
     if (nextStatus === 'failed' || nextStatus === 'cancelled') {
@@ -624,8 +629,18 @@ export class TaskStateMachine {
       const updated = this.setTaskState(taskId, 'done', null, null, true, nowMs);
       this.appendTaskEvent(updated, 'task.transitioned', { fromStatus: task.status, toStatus: 'done', previousFencingToken: task.fencingToken });
       this.appendTaskEvent(updated, 'task.completed', receipt === undefined ? summary : { ...summary, delivery: receipt });
+      const deliveredBranch = receipt && typeof receipt === 'object' && !Array.isArray(receipt) ? receipt.branch : undefined;
+      this.appendExpressLanded(updated, summary.commit, summary.baseCommit, deliveredBranch ?? summary.branch);
       return updated;
     });
+  }
+
+  private appendExpressLanded(task: TaskLeaseState, headCommit: JsonValue | undefined, baseCommit: JsonValue | undefined,
+    branch: JsonValue | undefined): void {
+    if (typeof headCommit !== 'string' || !headCommit || headCommit === baseCommit || typeof branch !== 'string' || !branch) return;
+    const row = this.ledger.db.prepare(`SELECT project_id AS projectId FROM tasks
+      WHERE id=? AND json_extract(spec_json, '$.lane')='express'`).get(task.id) as { projectId: string } | undefined;
+    if (row) this.appendTaskEvent(task, 'express_landed', { projectId: row.projectId, taskId: task.id, headCommit, branch });
   }
 
   /** Owner-approved: reruns acceptance on a recorded submission under a new lease. */
@@ -865,6 +880,19 @@ export class TaskStateMachine {
         ...receipt,
       });
       return { task: updated, position, priority: top.priority, queueOrder: top.queueOrder };
+    });
+  }
+
+  /** Changes only admission metadata, leaving the lease and worker untouched. */
+  setTaskLane(taskId: string, lane: TaskLane, nowMs: number, replacedBy?: string): void {
+    writeTransaction(this.ledger.db, () => {
+      const task = this.getTask(taskId);
+      const updated = this.ledger.db.prepare(`
+        UPDATE tasks SET spec_json = json_set(spec_json, '$.lane', ?), updated_at = ?
+        WHERE id = ? AND json_type(spec_json) = 'object'
+      `).run(lane, nowMs, taskId);
+      if (!updated.changes) throw new RangeError('Express lane requires an object spec');
+      this.appendTaskEvent({ ...task, updatedAt: nowMs }, 'task.lane_changed', { lane, ...(replacedBy ? { replacedBy } : {}) });
     });
   }
 

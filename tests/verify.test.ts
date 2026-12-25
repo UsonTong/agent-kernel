@@ -159,7 +159,9 @@ if (!changed && args[0] === 'standard') {
   assert.deepEqual(extra.evidence.commands.map(c => c.passedTestFiles), [
     ['apps/web/isolated.test.ts'], ['apps/hono-api/isolated.test.ts'],
   ]);
-  const missing = await fast(omitted, [command, api]);
+  const missing = await verifyCommit(f.request(omitted, {
+    baseCommit, verifyProfile: 'fast', express: true, contract: { commands: [command, api] },
+  }));
   assert.equal(missing.verdict, 'falsified');
   assert.deepEqual(missing.evidence.commands[0]?.incompleteTestFiles, ['apps/web/omitted.test.ts']);
   const standard = await verifyCommit(f.request(style, { baseCommit, contract: { commands: [command] } }));
@@ -414,6 +416,47 @@ test('verification queues the same project and lets other projects use free glob
   assert.equal(secondStarted, true);
   releaseSecond();
   releaseOther();
+});
+
+test('ADR-14 independently admits fast and heavy, reserves the next global slot and can restore a shared lock', async t => {
+  const keys = ['KERNEL_VERIFY_MAX_CONCURRENT', 'KERNEL_VERIFY_MAX_PER_PROJECT_HEAVY', 'KERNEL_VERIFY_MAX_PER_PROJECT_FAST'] as const;
+  const previous = keys.map(key => process.env[key]);
+  t.after(() => keys.forEach((key, i) => {
+    if (previous[i] === undefined) delete process.env[key];
+    else process.env[key] = previous[i]!;
+  }));
+  process.env.KERNEL_VERIFY_MAX_CONCURRENT = '2';
+  process.env.KERNEL_VERIFY_MAX_PER_PROJECT_HEAVY = '1';
+  process.env.KERNEL_VERIFY_MAX_PER_PROJECT_FAST = '1';
+  const slot = (project: string, lane: 'fast' | 'heavy', express = false, guarded = false) =>
+    acquireVerifySlot(project, AbortSignal.timeout(2000), { lane, express, guarded });
+  const fast = await slot('same', 'fast');
+  const heavy = await slot('same', 'heavy');
+  heavy();
+  const otherFast = await slot('other', 'fast');
+  const ordinary = slot('same', 'heavy');
+  const urgent = slot('same', 'heavy', true);
+  const guarded = slot('same', 'heavy', true, true);
+  const freshFast = slot('fresh', 'fast', true);
+  const next = Promise.race([ordinary.then(() => 'ordinary'), urgent.then(() => 'urgent'),
+    guarded.then(() => 'guarded'), freshFast.then(() => 'fast')]);
+  otherFast();
+  assert.equal(await next, 'guarded');
+  (await guarded)();
+  (await urgent)();
+  (await ordinary)();
+  (await freshFast)();
+  fast();
+
+  process.env.KERNEL_VERIFY_MAX_PER_PROJECT_FAST = '0';
+  assert.equal(verifyLimits().perProjectFast, 0);
+  const shared = await slot('shared', 'heavy');
+  let started = false;
+  const blocked = slot('shared', 'fast').then(release => { started = true; return release; });
+  await Promise.resolve();
+  assert.equal(started, false);
+  shared();
+  (await blocked)();
 });
 
 async function exportLinkFixture(t: TestContext, target: string, escape = false) {
@@ -1736,9 +1779,9 @@ test('fast intermediate scopes deterministic commands and leaves guarded command
     { file: 'assembleRelease', guardedOnly: true },
   ];
   const run = (waveRole?: 'intermediate' | 'join', workflowMode: 'v1_standard' | 'v2_guarded' = 'v1_standard',
-    alwaysFullPaths?: string[]) =>
+    alwaysFullPaths?: string[], express = false) =>
     verifyCommit(f.request(head, {
-      verifyProfile: 'fast', workflowMode, ...(waveRole ? { waveRole } : {}),
+      verifyProfile: 'fast', workflowMode, express, ...(waveRole ? { waveRole } : {}),
       contract: { commands, riskPaths: ['src/greet.cjs'], ...(alwaysFullPaths ? { alwaysFullPaths } : {}) },
       executeClean: async (_, active) => active.map(({ file }) => {
         calls.push(file);
@@ -1759,8 +1802,30 @@ test('fast intermediate scopes deterministic commands and leaves guarded command
   const solo = await run();
   assert.equal(solo.evidence.effectiveWorkflowMode, 'v2_guarded');
   assert.deepEqual(calls.splice(0), ['unit', 'otherUnit', 'assembleRelease', 'review']);
+  const express = await run('intermediate', 'v1_standard', undefined, true);
+  assert.equal(express.evidence.effectiveWorkflowMode, 'v2_guarded');
+  assert.deepEqual(calls.splice(0), ['unit', 'otherUnit', 'assembleRelease', 'review']);
   const tampered = f.commit({ 'tests/greet.test.cjs': '// erased' });
   assertBlocked(await verifyCommit(f.request(tampered, { waveRole: 'intermediate', verifyProfile: 'fast' })), 'protected_files');
+});
+
+test('ADR-14 guarded express records heavy telemetry and requires added test evidence', async t => {
+  const f = gitFixture(t);
+  const head = f.commit({ 'src/greet.cjs': legalSource, 'tests/extra.test.cjs': baselineTest });
+  const ledger = new Ledger(join(f.scratch, 'usage.sqlite'));
+  try {
+    const result = await verifyCommit(f.request(head, {
+      ledger, express: true, verifyProfile: 'fast', waveRole: 'intermediate',
+      contract: { commands: [{ file: process.execPath, args: ['tests/greet.test.cjs'] }], riskPaths: ['src/greet.cjs'] },
+    }));
+    assert.equal(result.evidence.effectiveWorkflowMode, 'v2_guarded');
+    assert.equal(result.verdict, 'unverified');
+    assert.match(result.evidence.checks.find(check => check.id === 'clean_commands')?.detail ?? '', /evidence|test/i);
+    const row = ledger.db.prepare(`SELECT json_extract(meta_json, '$.verifyLane') AS lane,
+      json_extract(meta_json, '$.verifyQueueWaitMs') AS wait FROM step_token_usage WHERE stage='verify'`).get();
+    assert.equal(row?.lane, 'heavy');
+    assert.ok(typeof row.wait === 'number' && row.wait >= 0);
+  } finally { ledger.close(); }
 });
 
 test('a proven clean read-only submission can complete at its baseline', async t => {
