@@ -109,10 +109,12 @@ export async function prepareLegacyTestRunners(
   sequence: number,
   newTests: ReadonlySet<string>,
   entries: ReadonlyMap<string, TreeEntry>,
+  explicitSelection = false,
 ): Promise<LegacyRunnerSetup> {
   let temporary: string | undefined;
   const home = baseEnv.HOME!;
-  const vitest = check.knownVitestFailures === undefined ? undefined : await prepareVitestReporter(home, tree, sequence);
+  const vitest = check.knownVitestFailures === undefined && !check.vitestSelection
+    ? undefined : await prepareVitestReporter(home, tree, sequence);
   const node = check.nodeTestBaseline
     ? await prepareNodeReporter(home, tree, sequence, check.nodeTestBaseline, newTests, entries) : undefined;
   const junit = check.junitTestReport && newTests.size
@@ -124,6 +126,7 @@ export async function prepareLegacyTestRunners(
     childEnv.TMPDIR = childEnv.TMP = childEnv.TEMP = temporary;
   }
   const argv = vitest ? args.map((arg) => arg === vitestReporterArg ? `--reporter=${vitest.reporter}` : arg) : [...args];
+  if (vitest && check.vitestSelection && !args.includes(vitestReporterArg)) argv.push(`--reporter=${vitest.reporter}`);
   const wrapped = newTests.size && !vitest && !node && !junit
     ? await prepareWrappedTests(check.file, argv, childEnv, tree, newTests, entries) : undefined;
   const bundle = wrapped && check.appendedEntries?.length
@@ -133,7 +136,10 @@ export async function prepareLegacyTestRunners(
     argv,
     env: childEnv,
     applyEvidence: async (result: CommandEvidence) => {
-      const testRun = vitest ? await readVitestBaseline(vitest.report, result.exitCode, check.knownVitestFailures!, newTests)
+      const selection = check.vitestSelection
+        ? { allowEmpty: !explicitSelection && args.some(arg => arg === '--passWithNoTests' || arg === '--passWithNoTests=true') }
+        : undefined;
+      const testRun = vitest ? await readVitestBaseline(vitest.report, result.exitCode, check.knownVitestFailures ?? [], newTests, selection)
         : node ? await node.read(result.exitCode) : await wrapped?.(result.exitCode);
       if (testRun) {
         const { passedFiles, incompleteFiles, ...commandRun } = testRun;

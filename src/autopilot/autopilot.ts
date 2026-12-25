@@ -2038,6 +2038,7 @@ export class Autopilot {
       const unregister = this.processRegistry.register({ taskId, kind: 'verify', abortController });
       try {
         result = await verifyCommit({ signal: abortController.signal, repoPath: host ? task.repoPath : worktreePath, baseCommit, headCommit, contract,
+          trustedDependencyRepo: task.repoPath,
           projectId: task.projectId, policy: activePolicy, processRegistry: this.processRegistry, taskId,
           ledger: this.ledger, executionId: execution.executionId,
           attempt: Math.max(1, (summary.attempt ?? 1) + task.reworkCount),

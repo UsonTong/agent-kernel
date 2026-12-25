@@ -12,6 +12,7 @@ import { Scheduler } from '../scheduler/scheduler.js';
 import { TaskStateMachine, type ExecutionInput } from '../state/state-machine.js';
 import type { AcceptanceContract, CommandEvidence } from '../verify/contract.js';
 import { projectContract, shrinkProjectBaseline } from '../verify/project-contract.js';
+import { resolveCommandArgs } from '../verify/runner.js';
 import { passedCommand, testKey, vitestReporterArg } from '../verify/vitest-baseline.js';
 
 /** Local operator only. An initialized suite, including an empty retired list, is immutable here. */
@@ -70,7 +71,8 @@ export async function recordPilotBaseline(ledger: Ledger, projectId: string, inp
     const contract = JSON.parse(current.contract_json) as AcceptanceContract;
     const commands = report.commands.map<BaselineCommand>(({ file, args, cwd, exitCode, timedOut, testRun }, index) => {
       const expected = contract.commands[index];
-      if (!expected || file !== expected.file || JSON.stringify(args) !== JSON.stringify(expected.args ?? []) || cwd !== (expected.cwd ?? '.')
+      if (!expected || file !== expected.file || JSON.stringify(args) !== JSON.stringify(resolveCommandArgs(expected, actual).args)
+        || cwd !== (expected.cwd ?? '.')
         || (exitCode !== null && !Number.isSafeInteger(exitCode)) || (timedOut !== undefined && typeof timedOut !== 'boolean')) {
         throw new Error('Baseline command does not match the registered contract');
       }
@@ -81,7 +83,7 @@ export async function recordPilotBaseline(ledger: Ledger, projectId: string, inp
         return result;
       }
       const allowed = new Set(known.map(testKey));
-      const validReport = testRun && Number.isSafeInteger(testRun.executed) && testRun.executed > 0 && Array.isArray(testRun.failures)
+      const validReport = testRun && !testRun.partial && Number.isSafeInteger(testRun.executed) && testRun.executed > 0 && Array.isArray(testRun.failures)
         && testRun.executed >= known.length && new Set(testRun.failures.map(testKey)).size === testRun.failures.length
         && testRun.failures.every((test) => allowed.has(testKey(test)))
         && exitCode === (testRun.failures.length ? 1 : 0);

@@ -16,11 +16,11 @@ import type {
   VerificationEvidence, VerificationResult, VerifyCommitRequest, VerifyProfile,
 } from './contract.js';
 import { verificationCheckIds as checks } from './contract.js';
-import { dependencyInputsUnchanged, isSnapshotInstall, seedDependencySnapshot } from './dependency-snapshot.js';
+import { dependencyInputsUnchanged, isSnapshotInstall, matchingTrustedInstall, seedDependencySnapshot } from './dependency-snapshot.js';
 import { isInside, isRepoPath, VerificationGit, type TreeEntry } from './git.js';
 import { prepareLegacyTestRunners, seedLegacyPrismaCache } from './legacy-adapters.js';
 import { buildNewTestRunnerCommands, creditNewTestRunners, withEntryCoverage } from './new-test-runners.js';
-import { checkProtectedFiles, isReferencePath, isTestPath, sensitivePaths } from './protected-tests.js';
+import { checkProtectedFiles, isReferencePath, isTestPath, isVerificationConfig, sensitivePaths } from './protected-tests.js';
 import { acquireVerifySlot } from './slots.js';
 import { checkSourceTestRefs } from './tamper.js';
 import { passedCommand } from './vitest-baseline.js';
@@ -104,12 +104,20 @@ export interface CommandRuntimeContext {
   worktreePath?: string;
   signal?: AbortSignal;
   dependencySnapshotBase?: string;
+  validateDependencyInstall?: boolean;
+  trustedDependencyRepo?: string;
 }
 
 async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.ProcessEnv, sequence: number,
-  newTests: ReadonlySet<string>, entries: ReadonlyMap<string, TreeEntry>, runtime?: CommandRuntimeContext): Promise<CommandEvidence> {
+  newTests: ReadonlySet<string>, entries: ReadonlyMap<string, TreeEntry>, runtime?: CommandRuntimeContext,
+  explicitFiles?: readonly string[]): Promise<CommandEvidence> {
   const cwd = check.cwd ?? '.';
   const args = [...(check.args ?? [])];
+  if (explicitFiles) {
+    const index = args.findIndex(isChangedArg);
+    args.splice(index, args[index] === '--changed' ? 2 : 1);
+    args.push(...explicitFiles.map(file => join(tree, file).replaceAll('\\', '/')));
+  }
   const timeout = check.timeoutMs ?? 120_000;
   const base = { file: check.file, args, cwd, exitCode: null, timedOut: false, stdoutTail: '', stderrTail: '' };
   let legacyCleanup: (() => Promise<void>) | undefined;
@@ -121,7 +129,8 @@ async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.
     const directory = await realpath(resolve(tree, cwd));
     if (!isInside(tree, directory)) throw new Error('Acceptance command cwd resolves outside the clean checkout');
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2_147_483_647) throw new Error('Invalid acceptance command timeout');
-    const legacy = await prepareLegacyTestRunners(check, args, env, tree, sequence, newTests, entries);
+    const expected = check.vitestSelection ? new Set([...newTests, ...check.vitestSelection.requiredFiles]) : newTests;
+    const legacy = await prepareLegacyTestRunners(check, args, env, tree, sequence, expected, entries, explicitFiles !== undefined);
     legacyCleanup = legacy.cleanup;
     const { argv, env: childEnv } = legacy;
     // Node cannot exec a .bat directly. Never interpolate arbitrary arguments into cmd.
@@ -242,6 +251,29 @@ async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.
       });
     });
     await legacy.applyEvidence(result);
+    if (check.vitestSelection && !explicitFiles && passedCommand(result)) {
+      const missing = check.vitestSelection.requiredFiles.filter(file => !result.passedTestFiles?.includes(file));
+      if (missing.length) {
+        const explicit = await runCommand(check, tree, env, -sequence - 1, newTests, entries, runtime, missing);
+        const covered = [...new Set([...(result.passedTestFiles ?? []), ...(explicit.passedTestFiles ?? [])])];
+        const absent = missing.filter(file => !covered.includes(file));
+        const passed = passedCommand(explicit) && absent.length === 0;
+        return {
+          ...explicit,
+          args: result.args,
+          stdoutTail: tail(`${result.stdoutTail}\n[Explicit Vitest files] ${missing.join(', ')}\n${explicit.stdoutTail}`),
+          passedTestFiles: covered,
+          incompleteTestFiles: absent,
+          testRun: {
+            failures: [...(result.testRun?.failures ?? []), ...(explicit.testRun?.failures ?? [])],
+            executed: (result.testRun?.executed ?? 0) + (explicit.testRun?.executed ?? 0),
+            partial: true,
+            passed,
+            ...(!passed ? { reason: explicit.testRun?.reason ?? `Changed Vitest files lack a passing report: ${absent.join(', ')}` } : {}),
+          },
+        };
+      }
+    }
     return result;
   } catch (error) {
     return { ...base, error: errorMessage(error) };
@@ -342,6 +374,37 @@ function commandPaths(command: VerificationCommand): readonly string[] | undefin
   return undefined;
 }
 
+function isChangedArg(arg: string): boolean {
+  return arg === '--changed' || arg.startsWith('--changed=');
+}
+
+export function resolveCommandArgs(command: VerificationCommand, base: string, fast = false): VerificationCommand {
+  const args = (fast ? command.fastArgs ?? command.args : command.args) ?? [];
+  return { ...command, args: args.map(arg => arg.replaceAll('{baseCommit}', base)) };
+}
+
+async function selectCommands(git: VerificationGit, commands: readonly VerificationCommand[],
+  base: string, head: string, fast: boolean): Promise<VerificationCommand[]> {
+  const selected = commands.map(command => resolveCommandArgs(command, base, fast));
+  const changedMode = commands.map(command => fast && command.fastArgs?.some(isChangedArg));
+  if (!changedMode.some(Boolean)) return selected;
+  const tests = (await git.changedTestCandidates(base, head)).filter(path => /\.[cm]?[jt]sx?$/i.test(path)
+    && isTestPath(path) && !isReferencePath(path) && !isVerificationConfig(path));
+  return selected.map((command, index) => {
+    if (!changedMode[index]) return command;
+    const args = command.args!;
+    const selector = args.findIndex(isChangedArg);
+    if (args.filter(isChangedArg).length !== 1 || (args[selector] !== `--changed=${base}`
+      && !(args[selector] === '--changed' && args[selector + 1] === base))) {
+      throw new Error('Fast Vitest selection requires --changed={baseCommit}');
+    }
+    const prefixes = commandPaths(command);
+    const requiredFiles = tests.filter(path => (!prefixes || prefixes.some(prefix => matchesPathPrefix(path, prefix)))
+      && (!command.cwd || command.cwd === '.' || matchesPathPrefix(path, command.cwd)));
+    return { ...command, vitestSelection: { base, head, requiredFiles } };
+  });
+}
+
 function commandSkips(commands: readonly VerificationCommand[], newTests: ReadonlySet<string>, scope?: CleanCommandScope) {
   if (!scope || scope.forceFull) return commands.map(() => undefined);
   const skips = commands.map((command, index) => {
@@ -357,7 +420,8 @@ function commandSkips(commands: readonly VerificationCommand[], newTests: Readon
     }
     return undefined;
   });
-  if (scope.direct && commands.every((command, i) => skips[i] || isSnapshotInstall(command))) {
+  if (scope.direct && dependencyInputsUnchanged(scope.changedPaths)
+    && commands.every((command, i) => skips[i] || isSnapshotInstall(command))) {
     commands.forEach((_, i) => { skips[i] ??= 'Skipped dependency install because no direct check needs it'; });
   }
   return skips;
@@ -383,11 +447,18 @@ export async function runCleanCommands(
     if (await seedLegacyPrismaCache(scratch)) prismaScratch = scratch;
     await mkdir(tree);
     await git.exportTree(entries, tree);
+    const selection = commands.find((command, index) => !skips[index] && command.vitestSelection)?.vitestSelection;
+    if (selection) await git.seedChangedTestGit(tree, selection.base, selection.head);
     const installs = commands.map((command, index) => !skips[index] && isSnapshotInstall(command));
-    if (runtime?.dependencySnapshotBase && installs.some(Boolean)
-      && await seedDependencySnapshot(tree, scratch, entries, runtime.dependencySnapshotBase)) {
+    if (runtime?.dependencySnapshotBase && installs.some(Boolean)) {
+      const trusted = runtime.trustedDependencyRepo
+        ? await matchingTrustedInstall(runtime.trustedDependencyRepo, tree, hooks, entries) : undefined;
+      const reused = await seedDependencySnapshot(tree, scratch, entries, runtime.dependencySnapshotBase,
+        trusted, runtime.validateDependencyInstall);
       installs.forEach((install, index) => {
-        if (install) skips[index] = 'Reused frozen dependency snapshot in the clean export';
+        if (install && reused) skips[index] = runtime.validateDependencyInstall
+          ? 'Reused verified pnpm layout in the clean export: dependency inputs unchanged and install healthy'
+          : 'Reused frozen dependency snapshot in the clean export';
       });
     }
     const env = commandEnv(scratch, hooks);
@@ -486,7 +557,7 @@ export async function checkProjectBaseline(repoPath: string, branch: string, con
     const commit = await git.resolveCommit(`refs/heads/${branch}`);
     const tree = await git.tree(commit);
     const { fingerprints } = await checkProtectedFiles(git, tree, tree, contract.protectedPaths);
-    await runCleanCommands(git, tree, contract.commands, directory, hooks, commands);
+    await runCleanCommands(git, tree, contract.commands.map(command => resolveCommandArgs(command, commit)), directory, hooks, commands);
     return { commit, commands, protectedFingerprints: fingerprints,
       ok: commands.length > 0 && commands.length === contract.commands.length && commands.every(passedCommand) };
   } finally {
@@ -733,7 +804,9 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
       if (!contract.commands.length) return finish('unverified', 'No trusted acceptance commands were configured');
       const newTests = new Set(protectedFiles.addedTests);
       const runnerCommands = buildNewTestRunnerCommands(contract.newTestRunners, protectedFiles.addedTests);
-      const allCommands = [...withEntryCoverage(contract.commands, protectedFiles.appendedFiles), ...runnerCommands];
+      const selected = await selectCommands(git, contract.commands, base, head, verifyProfile === 'fast' && !workflowDecision.forceFullCommands);
+      const allCommands = [...withEntryCoverage(selected, protectedFiles.appendedFiles),
+        ...runnerCommands.map(command => resolveCommandArgs(command, base))];
       const scope: CleanCommandScope = {
         changedPaths: changed,
         ...(contract.alwaysFullPaths ? { alwaysFullPaths: contract.alwaysFullPaths } : {}),
@@ -749,6 +822,11 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
         ...(request.projectId !== undefined ? { projectId: request.projectId } : {}),
         ...(request.signal ? { signal: request.signal } : {}),
         ...(!scope.forceFull && dependencyInputsUnchanged(changed) ? { dependencySnapshotBase: base } : {}),
+        ...(process.platform === 'win32' && verifyProfile === 'fast' && !scope.forceFull
+          && process.env.KERNEL_VERIFY_PNPM_NATIVE_REUSE !== '0' ? {
+            validateDependencyInstall: true,
+            ...(request.trustedDependencyRepo ? { trustedDependencyRepo: request.trustedDependencyRepo } : {}),
+          } : {}),
       };
       const skips = commandSkips(allCommands, newTests, scope);
       if (skips.every(Boolean) && !safeRegularDiff) {
@@ -788,6 +866,13 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
       if (failure?.timedOut) return finish('unverified', 'Acceptance command timed out');
       if (failure?.exitCode === null) return finish('unverified', `Acceptance command could not complete (${failure.error ?? 'process error'})`);
       if (failure) return finish('falsified', failure.testRun?.reason ?? `Acceptance command exited ${failure.exitCode}`);
+      for (const [index, command] of allCommands.entries()) {
+        if (!command.vitestSelection || evidence.commands[index]?.skipped) continue;
+        const report = evidence.commands[index];
+        const absent = command.vitestSelection.requiredFiles.filter(file => !report?.passedTestFiles?.includes(file));
+        if (!report?.testRun?.passed || absent.length) return finish('unverified', 'Incomplete changed Vitest evidence', absent);
+        report.testRun.partial = true;
+      }
       const missingTests = missingTestFiles(protectedFiles.addedTests, evidence.commands, headTree);
       pending = missingTests.filter((file) => contract.externalTestDirectories?.some((dir) => file.startsWith(`${dir}/`)));
       const missingLocal = missingTests.filter((file) => !pending.includes(file));

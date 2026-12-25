@@ -1,6 +1,6 @@
 # Windows 原生 V2 现行架构
 
-`bot:项目` 是唯一任务前台，`project-queue` 提供队列、进度和决策入口。MCP Bridge 连接本机计划任务 `AgentKernelWinV2`，监听 `127.0.0.1:7420`。产品使用自身配置和账本，接入无需 UT。
+`bot:项目` 是唯一任务前台，`project-queue` 提供队列、进度和决策入口。MCP Bridge 连接本机计划任务 `AgentKernelWinV2`，监听 `127.0.0.1:7420`。产品使用自身配置和账本。
 
 ```mermaid
 flowchart LR
@@ -33,7 +33,10 @@ Orca 邮箱重建后，适配器按邮箱缓存 Run 绑定拒绝，直接从目�
 - 调研任务及显式只读的 `v0_direct` 任务在工作树干净且 HEAD 等于基线时可以零提交结案。新增测试需要真实的逐文件通过证据，Gradle 结果按独立模块归属。
 - Windows 调和只轮询已配置的执行环境，并对终态和被覆盖的受管工作树使用长路径清理，保护活动工作区与主检出并避开目录联接。磁盘余量低于 `KERNEL_MIN_FREE_DISK_GB`（默认 5 GiB）时按卷暂缓派单并去重告警，空间恢复后自动继续。
 - 项目并发、默认并发策略与单厂商默认上限放宽至 24（单厂商硬上限 64）。全局编码与待决积压默认各 48，项目名额覆盖验收与审查。验货命令同时受 `KERNEL_VERIFY_MAX_CONCURRENT`（默认 4）和 `KERNEL_VERIFY_MAX_PER_PROJECT`（默认 1，接受正整数）限制，`/health` 的 `verifyLimits` 显示生效值。等待名额的任务保持续租，命令启动后才计时。调低项目配额后等待在途任务释放。同一项目内重叠的 `ownedPaths` 互斥，同名 `resourceLock`/`resourceLocks` 跨项目互斥。
-- 使用统一验货的非 `v0_direct` 编码工位只运行精准自测，内核在提交后执行适用的验货契约。
+- 工位简报列明验收条件和断言保护要求。工位只做受影响范围的精准自测，前端和 UI 优先在开发态通过 HMR 校验。内核在提交后执行适用的验货契约。
+- ADR-13 在契约命令中新增可选 `fastArgs`。快速档优先使用该数组，标准档、风险升档及项目基线检查使用原有 `args`。两组参数中的 `{baseCommit}` 都替换为本次验货解析出的完整 Git 提交 ID。
+- Vitest 快速选测在私有导出中准备基线及候选 Git 数据，使用 `--changed={baseCommit}` 运行依赖图选中的测试。内核按两提交间的 Git diff、`whenPaths` 和 `cwd` 确定有变更的测试。首次报告缺少通过证据的文件用显式参数补跑。仅有合法空报告及 `--passWithNoTests` 正常退出时可接受零项，变更测试仍须逐文件获得通过证据。选测报告不参与已知失败基线的收缩。
+- Windows 原生快速验货在依赖清单相同且冻结安装通过健康检查时，可从发布快照或已登记的可信项目检出复制私有依赖布局。安装元数据、工作区依赖、可执行入口和链接边界均须通过检查。内核将 Windows junction 改写到私有导出，并记录跳过安装的原因。任何不一致或不完整都会回退到契约的冻结安装。灰度和回滚见 [运维急救卡](RUNBOOK.md)，后续阶段见 [三阶段迭代路线图](ITERATION-PLAN.md)。
 - `POST /api/tasks` 和 MCP `enqueue_task` 可用 `supersedesTaskIds` 声明被新单替代的任务，响应返回实际取消的 `supersededTaskIds`。取消事件记录 `superseded_by:<newTaskId>`。规划请求可能仅答疑或生成多项交付任务，替代关系应由明确入队的任务声明。
 - `enqueue_task`、`fanout_tasks` 和 `submit_request` 支持 `baseRef`。扇出和规划产生的子任务与合龙任务继承该值。内核在主仓解析分支、标签或提交，首派用完整提交 ID 创建工作树并记录为验货基准。后续尝试沿用已记录的基准。任务规格与规划提交事件保存 `baseRef`。
 - 实时模型设置可选 `xhigh`。Orca 明确拒收该 effort 时，`OrcaAdapter` 降为 `high` 重试一次。

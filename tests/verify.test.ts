@@ -10,7 +10,7 @@ import { decideRework, isDocsOnlyDiff, verifyCommit, type VerificationCheckId, t
 import { GitCommandError, VerificationGit } from '../src/verify/git.js';
 import { acceptanceContract } from '../src/api/service.js';
 import { checkProjectBaseline, missingTestFiles, runCleanCommands } from '../src/verify/runner.js';
-import { dependencyInputsUnchanged, seedDependencySnapshot } from '../src/verify/dependency-snapshot.js';
+import { dependencyInputsUnchanged, matchingTrustedInstall, seedDependencySnapshot } from '../src/verify/dependency-snapshot.js';
 import { prepareVitestReporter, readVitestBaseline } from '../src/verify/vitest-baseline.js';
 import { shrinkProjectBaseline } from '../src/verify/project-contract.js';
 import { acquireVerifySlot, verifyLimits } from '../src/verify/slots.js';
@@ -27,6 +27,18 @@ const baselineTest = [
   '',
 ].join('\n');
 const legalSource = "exports.greet = (input) => input.trim().toLowerCase();\n";
+
+test('ADR-13 cloud contract preserves full scripts and validates fastArgs as argv', () => {
+  const commands = ['web', 'api'].map((suite) => ({
+    file: 'pnpm', args: ['run', `test:${suite}`],
+    fastArgs: ['run', `test:${suite}`, '--changed={baseCommit}', '--passWithNoTests'],
+    whenPaths: [suite === 'web' ? 'apps/web/' : 'apps/hono-api/'],
+  }));
+  const accepted = acceptanceContract({ commands });
+  assert.deepEqual(accepted.commands.map(c => c.args), [['run', 'test:web'], ['run', 'test:api']]);
+  assert.deepEqual(accepted.commands.map(c => c.fastArgs), commands.map(c => c.fastArgs));
+  assert.throws(() => acceptanceContract({ commands: [{ ...commands[0], fastArgs: ['run', 1] }] }), /arguments/i);
+});
 
 function gitFixture(t: TestContext) {
   const directory = mkdtempSync(join(process.cwd(), '.test-tmp-verify-fixture-'));
@@ -79,6 +91,95 @@ function gitFixture(t: TestContext) {
 
   return { baseCommit, repo, scratch, request, git, commit, changedFile };
 }
+
+test('fast Vitest resolves the Git baseline, credits explicit files and permits a reported empty graph', async (t) => {
+  const f = gitFixture(t);
+  const driver = `
+import { execFileSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+const args = process.argv.slice(2);
+const changed = args.find(arg => arg.startsWith('--changed='));
+if (!changed && args[0] === 'standard') {
+  if (!/^[0-9a-f]{40}$/.test(args[1])) process.exit(1);
+} else {
+  const setting = args.find(arg => arg.startsWith('--reporter='));
+  const reporter = new (await import(pathToFileURL(setting.slice('--reporter='.length)).href)).default();
+  if (changed) {
+    const base = changed.slice('--changed='.length);
+    const diff = execFileSync('git', ['diff', '--name-only', base + '...HEAD'], { encoding: 'utf8' });
+    if (!diff.includes('apps/web/')) process.exit(2);
+    await reporter.onFinished([], []);
+  } else {
+    const picked = args.filter(arg => arg.endsWith('.test.ts'));
+    await reporter.onFinished(picked.filter(file => !file.includes('omitted.test.ts')).map(filepath => ({
+      filepath, tasks: [{ type: 'test', name: 'runs explicitly', result: { state: 'pass' } }]
+    })), []);
+  }
+}
+`;
+  const baseCommit = f.commit({ 'tools/driver.mjs': driver, 'apps/web/style.css': 'a {}' });
+  const style = f.commit({ 'apps/web/style.css': 'a { color: red }' });
+  const added = f.commit({ 'apps/web/isolated.test.ts': 'test code', 'apps/hono-api/isolated.test.ts': 'api test code' });
+  const omitted = f.commit({ 'apps/web/omitted.test.ts': 'test still not discovered' });
+  const command = {
+    file: process.execPath, cwd: 'apps/web', whenPaths: ['apps/web/'],
+    args: ['../../tools/driver.mjs', 'standard', '{baseCommit}'],
+    fastArgs: ['../../tools/driver.mjs', '--changed={baseCommit}', '--passWithNoTests'],
+  };
+  const api = { ...command, cwd: 'apps/hono-api', whenPaths: ['apps/hono-api/'] };
+  const fast = (head: string, commands = [command]) => verifyCommit(f.request(head, {
+    baseCommit, verifyProfile: 'fast', contract: { commands },
+  }));
+  const noTests = await fast(style);
+  assert.equal(noTests.verdict, 'verified', JSON.stringify(noTests.evidence));
+  assert.equal(noTests.evidence.commands[0]?.testRun?.executed, 0);
+  const extra = await fast(added, [command, api]);
+  assert.equal(extra.verdict, 'verified', JSON.stringify(extra.evidence));
+  assert.deepEqual(extra.evidence.commands.map(c => c.passedTestFiles), [
+    ['apps/web/isolated.test.ts'], ['apps/hono-api/isolated.test.ts'],
+  ]);
+  const missing = await fast(omitted, [command, api]);
+  assert.equal(missing.verdict, 'falsified');
+  assert.deepEqual(missing.evidence.commands[0]?.incompleteTestFiles, ['apps/web/omitted.test.ts']);
+  const standard = await verifyCommit(f.request(style, { baseCommit, contract: { commands: [command] } }));
+  assert.equal(standard.verdict, 'verified');
+  assert.deepEqual(standard.evidence.commands[0]?.args, ['../../tools/driver.mjs', 'standard', baseCommit]);
+});
+
+test('trusted pnpm layouts require matching inputs, metadata and workspace dependencies', async (t) => {
+  const f = gitFixture(t);
+  const manifest = '{"dependencies":{"example":"1.0.0"}}';
+  const lock = 'lockfileVersion: 9.0\n';
+  const base = f.commit({ 'package.json': '{}', 'apps/web/package.json': manifest, 'pnpm-lock.yaml': lock,
+    'pnpm-workspace.yaml': 'packages: ["apps/*"]\n' });
+  const git = new VerificationGit(f.repo, join(f.scratch, 'hooks'));
+  const entries = await git.tree(base);
+  const tree = join(f.scratch, 'export');
+  mkdirSync(tree);
+  await git.exportTree(entries, tree);
+  const store = join(f.repo, 'node_modules/.pnpm');
+  mkdirSync(store, { recursive: true });
+  writeFileSync(join(store, 'lock.yaml'), lock);
+  writeFileSync(join(f.repo, 'node_modules/.modules.yaml'),
+    'layoutVersion: 5\npackageManager: pnpm@10.0.0\nincluded: {dependencies: true, devDependencies: true, optionalDependencies: true}\n');
+  const installed = join(store, 'example@1.0.0/node_modules/example');
+  mkdirSync(installed, { recursive: true });
+  writeFileSync(join(installed, 'package.json'), '{"name":"example","version":"1.0.0"}');
+  const workspace = join(f.repo, 'apps/web/node_modules');
+  mkdirSync(workspace);
+  const source = await matchingTrustedInstall(f.repo, tree, f.scratch, entries);
+  assert.ok(source);
+  assert.equal(await seedDependencySnapshot(tree, f.scratch, entries, base, source, true), false);
+  assert.equal(existsSync(join(tree, 'node_modules')), false);
+  symlinkSync(process.platform === 'win32' ? installed : '../../../node_modules/.pnpm/example@1.0.0/node_modules/example',
+    join(workspace, 'example'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(await seedDependencySnapshot(tree, f.scratch, entries, base, source, true), true);
+  assert.equal(realpathSync(join(tree, 'apps/web/node_modules/example')),
+    join(tree, 'node_modules/.pnpm/example@1.0.0/node_modules/example'));
+  f.changedFile('.pnpmrc', 'node-linker=hoisted');
+  assert.equal(await matchingTrustedInstall(f.repo, tree, f.scratch, entries), undefined);
+  assert.equal(dependencyInputsUnchanged(['apps/web/.pnpmrc']), false);
+});
 
 test('batched Git blobs retry a Windows process failure and retain path and stderr on exhaustion', async (t) => {
   const fixture = gitFixture(t);
