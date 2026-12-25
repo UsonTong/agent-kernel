@@ -185,12 +185,16 @@ const taskFields = `${taskMetadataFields},verdict_evidence_json AS verdictEviden
 const cardFields = 'id,project_id AS projectId,task_id AS taskId,kind,title,context_md AS contextMd,question,options_json AS options,recommended_option AS recommendedOption,status,answer_text AS answerText,answered_at AS answeredAt,created_at AS createdAt';
 
 const terminalListCacheLimit = 1000;
+const taskListSnapshotLimit = 16;
 type ListTaskDetails = {
   spec: JsonValue;
   verdictEvidence: JsonValue;
   verdictSummary?: JsonValue;
   executionHealth: ReturnType<typeof readExecutionHealth>;
 };
+type ListedTask = ListTaskDetails & ReturnType<typeof taskDagFields> & { id: string; status: string };
+type TaskListWatermark = { totalChanges: number; dataVersion: number };
+type TaskListSnapshot = TaskListWatermark & { result: ListedTask[] };
 
 function knownFailures(input: unknown): TestIdentity[] {
   if (!Array.isArray(input) || input.length > 100) throw new ApiError(400, 'Invalid failure list');
@@ -408,6 +412,8 @@ export class KernelApiService {
   private readonly autopilotProjects: ReadonlySet<string>;
   private readonly cancellingTasks = new Set<string>();
   private readonly terminalListCache = new Map<string, ListTaskDetails>();
+  private readonly taskListSnapshots = new Map<string, TaskListSnapshot>();
+  private taskListWatermark: TaskListWatermark | undefined;
   readonly policyStore: PolicyStore;
   readonly processRegistry: ProcessRegistry;
   private readonly runtimeMode: KernelRuntimeMode;
@@ -768,14 +774,48 @@ export class KernelApiService {
     };
   }
 
-  listTasks(filter: Record<string, unknown>) {
+  private readTaskListWatermark(): TaskListWatermark | undefined {
+    const db = this.ledger.db;
+    // A rollback does not rewind total_changes(), so never cache transaction-local reads.
+    if (db.isTransaction) return undefined;
+    if (db.isTransaction === undefined) {
+      // Node 22.13–22.15 do not expose DatabaseSync.isTransaction.
+      try {
+        db.exec('BEGIN');
+      } catch (error) {
+        if (error instanceof Error && error.message.includes('cannot start a transaction within a transaction')) return undefined;
+        throw error;
+      }
+      db.exec('ROLLBACK');
+    }
+    return {
+      totalChanges: Number(db.prepare('SELECT total_changes() AS tc').get()!.tc),
+      dataVersion: Number(db.prepare('PRAGMA data_version').get()!.data_version),
+    };
+  }
+
+  listTasks(filter: Record<string, unknown>): ListedTask[] {
     const status = filter.status === undefined ? null : stringField(filter, 'status');
     if (status !== null && !TASK_STATUSES.some((value) => value === status)) throw new ApiError(400, 'Invalid task status');
     const projectId = filter.projectId === undefined ? null : stringField(filter, 'projectId', 200);
     const limit = filter.limit === undefined ? null : integer(filter.limit, 'limit', 1, 500);
     const compact = filter.compact === undefined ? false : booleanFlag(filter.compact, 'compact');
+    const filterKey = JSON.stringify([status, projectId, limit, compact]);
+    const watermark = this.readTaskListWatermark();
+    if (watermark) {
+      const previous = this.taskListWatermark;
+      if (previous?.totalChanges !== watermark.totalChanges || previous.dataVersion !== watermark.dataVersion) {
+        this.terminalListCache.clear();
+        this.taskListSnapshots.clear();
+        this.taskListWatermark = watermark;
+      }
+      const cached = this.taskListSnapshots.get(filterKey);
+      if (cached?.totalChanges === watermark.totalChanges && cached.dataVersion === watermark.dataVersion) {
+        return structuredClone(cached.result);
+      }
+    }
     // Reconciliation can still update the health of an unsettled terminal execution.
-    const sql = `SELECT ${taskMetadataFields},${taskHistoryFields},fencing_token AS fencingToken,
+    const sql = `SELECT ${taskMetadataFields},${taskHistoryFields},fencing_token AS fencingToken,lease_owner AS leaseOwner,
       CASE WHEN status IN ('done','failed','cancelled') AND lease_owner IS NULL THEN NOT EXISTS (
         SELECT 1 FROM executions e WHERE e.task_id=tasks.id AND e.fencing_token=tasks.fencing_token-1
           AND e.status IN ('starting','running')
@@ -785,11 +825,10 @@ export class KernelApiService {
     const rows = limit === null
       ? this.ledger.db.prepare(sql).all(status, status, projectId, projectId)
       : this.ledger.db.prepare(sql).all(status, status, projectId, projectId, limit);
-    if (!rows.length) return [];
     const pendingIds: string[] = [];
-    const tasks = rows.map(({ fencingToken, cacheable, ...task }) => {
+    const tasks = rows.map(({ fencingToken, cacheable, leaseOwner, ...task }) => {
       const id = String(task.id);
-      const cacheKey = cacheable
+      const cacheKey = watermark && cacheable
         ? `${id}:${task.status}:${fencingToken}:${task.updatedAt}:${compact ? 'c' : 'f'}` : null;
       const cached = cacheKey === null ? undefined : this.terminalListCache.get(cacheKey);
       if (!cached) pendingIds.push(id);
@@ -802,8 +841,8 @@ export class KernelApiService {
         WHERE id IN (${ids.map(() => '?').join(',')})`).all(...ids);
       for (const row of evidenceRows) evidenceByTask.set(String(row.id), row.verdict_evidence_json);
     }
-    const dependencies = evaluateTaskDependenciesBatch(this.ledger.db, tasks.map(({ id }) => id));
-    return tasks.map(({ task, id, cacheKey, cached }) => {
+    const dependencies = tasks.length ? evaluateTaskDependenciesBatch(this.ledger.db, tasks.map(({ id }) => id)) : null;
+    const result = tasks.map(({ task, id, cacheKey, cached }) => {
       let details = cached;
       if (!details) {
         const evidence = jsonColumn(evidenceByTask.get(id));
@@ -821,9 +860,16 @@ export class KernelApiService {
         }
       }
       // Service callers may mutate returned data without affecting the cache.
-      return { ...task, id, ...(cacheKey === null ? details : structuredClone(details)),
-        ...taskDagFields(task.status, dependencies.get(id)) };
+      return { ...task, id, status: String(task.status), ...(cacheKey === null ? details : structuredClone(details)),
+        ...taskDagFields(task.status, dependencies?.get(id)) };
     });
+    if (watermark && rows.every((row) => row.status !== 'running' && row.leaseOwner === null)) {
+      if (this.taskListSnapshots.size >= taskListSnapshotLimit) {
+        this.taskListSnapshots.delete(this.taskListSnapshots.keys().next().value!);
+      }
+      this.taskListSnapshots.set(filterKey, { ...watermark, result: structuredClone(result) });
+    }
+    return result;
   }
 
   private validateBaseRef(projectId: string, value: unknown, workspaceKind?: WorkspaceKind): string | undefined {

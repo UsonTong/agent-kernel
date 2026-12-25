@@ -8,6 +8,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { request } from 'node:http';
 import { connect, type Socket } from 'node:net';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createKernelApiServer, Ledger, ObservableLedger, readAutopilotConfig, Scheduler, TaskStateMachine,
@@ -811,7 +812,7 @@ test('task list caches terminal details per mode and refreshes them when the tas
   setTask('queued', 3, 5, 'still-mutable');
   read();
   read();
-  assertReads(2, 0);
+  assertReads(1, 0);
 
   // The reconciler may settle a worker after the task has already reached a terminal state.
   setTask('cancelled', 2, 6, 'cancelled');
@@ -827,6 +828,75 @@ test('task list caches terminal details per mode and refreshes them when the tas
   assertReads(1, 1);
   assert.deepEqual(read(), settled);
   assertReads(0, 0);
+});
+
+test('idle task list snapshots skip the table scan and refresh on local and external writes', async (t) => {
+  const { ledger } = await fixture(t);
+  const service = new KernelApiService(ledger);
+  const prepare = t.mock.method(ledger.db, 'prepare');
+  const list = (filter: Record<string, unknown>, expectedScans: number) => {
+    prepare.mock.resetCalls();
+    const result = service.listTasks(filter);
+    assert.equal(prepare.mock.calls.filter(({ arguments: [sql] }) => /ORDER BY priority DESC,queue_order/.test(sql)).length,
+      expectedScans);
+    return result;
+  };
+  assert.deepEqual(list({}, 1), []);
+  assert.deepEqual(list({ compact: '0' }, 0), []);
+  service.enqueueTask({ id: 'idle', title: 'Idle task', spec: { goal: 'Original goal' } });
+  const original = list({}, 1);
+  assert.equal(original[0]?.id, 'idle');
+  assert.deepEqual(list({}, 0), original);
+  (original[0]!.spec as { goal: string }).goal = 'Caller mutation';
+  assert.equal((list({}, 0)[0]!.spec as { goal: string }).goal, 'Original goal');
+  assert.deepEqual(list({ status: 'done' }, 1), []);
+  assert.deepEqual(list({ status: 'done' }, 0), []);
+
+  ledger.db.exec(`UPDATE tasks SET status='done', verdict_evidence_json='{"headCommit":"initial"}' WHERE id='idle'`);
+  assert.deepEqual(list({}, 1)[0]?.verdictEvidence, { headCommit: 'initial' });
+  ledger.db.exec(`UPDATE tasks SET verdict_evidence_json='{"headCommit":"local"}' WHERE id='idle'`);
+  assert.deepEqual(list({}, 1)[0]?.verdictEvidence, { headCommit: 'local' });
+  const secondConnection = new DatabaseSync(ledger.path);
+  try {
+    secondConnection.exec(`UPDATE tasks SET verdict_evidence_json='{"headCommit":"external"}' WHERE id='idle'`);
+    assert.deepEqual(list({}, 1)[0]?.verdictEvidence, { headCommit: 'external' });
+    assert.deepEqual(list({}, 0)[0]?.verdictEvidence, { headCommit: 'external' });
+  } finally {
+    secondConnection.close();
+  }
+
+  ledger.db.exec('BEGIN');
+  try {
+    ledger.db.exec(`UPDATE tasks SET verdict_evidence_json='{"headCommit":"uncommitted"}' WHERE id='idle'`);
+    assert.deepEqual(list({}, 1)[0]?.verdictEvidence, { headCommit: 'uncommitted' });
+  } finally {
+    ledger.db.exec('ROLLBACK');
+  }
+  assert.deepEqual(list({}, 1)[0]?.verdictEvidence, { headCommit: 'external' });
+});
+
+test('task lists recompute health as time advances for claimed and running tasks without ledger writes', async (t) => {
+  const { ledger } = await fixture(t);
+  const service = new KernelApiService(ledger);
+  const state = new TaskStateMachine(ledger);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  service.enqueueTask({ id: 'leased', title: 'Leased task' });
+  assert.equal(service.listTasks({})[0]?.status, 'queued');
+  state.claimTask('leased', 'fixture', 100, now);
+  const health = () => service.listTasks({})[0]?.executionHealth?.health;
+  assert.equal(health(), 'unknown');
+  now += 100;
+  assert.equal(health(), 'heartbeat_expired');
+
+  state.reclaimExpiredLeases(now);
+  const lease = state.claimTask('leased', 'fixture', 30 * 60_000, now);
+  const guard = { ownerId: 'fixture', fencingToken: lease.fencingToken, nowMs: now };
+  state.recordExecution('leased', { id: 'author', provider: 'codex', status: 'running', dispatchId: 'author', startedAt: now }, guard);
+  state.transitionTask('leased', 'running', guard);
+  assert.equal(health(), 'unknown');
+  now += 20 * 60_000;
+  assert.equal(health(), 'report_stale');
 });
 
 test('task list batches DAG dependencies with the same states and ordering as task detail', async (t) => {
