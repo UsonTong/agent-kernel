@@ -110,6 +110,7 @@ export async function prepareLegacyTestRunners(
   newTests: ReadonlySet<string>,
   entries: ReadonlyMap<string, TreeEntry>,
   explicitSelection = false,
+  hasScopedNewTests = newTests.size > 0,
 ): Promise<LegacyRunnerSetup> {
   let temporary: string | undefined;
   const home = baseEnv.HOME!;
@@ -137,7 +138,11 @@ export async function prepareLegacyTestRunners(
     env: childEnv,
     applyEvidence: async (result: CommandEvidence) => {
       const selection = check.vitestSelection
-        ? { allowEmpty: !explicitSelection && args.some(arg => arg === '--passWithNoTests' || arg === '--passWithNoTests=true') }
+        ? {
+          allowEmpty: !explicitSelection && args.some(arg => arg === '--passWithNoTests' || arg === '--passWithNoTests=true'),
+          hasRequiredFiles: hasScopedNewTests || check.vitestSelection.requiredFiles.length > 0,
+          output: result,
+        }
         : undefined;
       const testRun = vitest ? await readVitestBaseline(vitest.report, result.exitCode, check.knownVitestFailures ?? [], newTests, selection)
         : node ? await node.read(result.exitCode) : await wrapped?.(result.exitCode);

@@ -29,13 +29,13 @@ Orca 邮箱重建后，适配器按邮箱缓存 Run 绑定拒绝，直接从目�
 - `v1_standard` 默认按 `whenPaths` 或可识别的子包目录裁剪，保留轻量跨模型审查。根目录依赖及共享路径改动可扩大增量范围。命中风险路径时升到 `v2_guarded`，执行全量验收（含 `guardedOnly` 命令）与独立跨模型盲审。匹配的可信 pnpm 依赖快照可供增量验收复制到隔离导出。配置见 [运维急救卡](RUNBOOK.md)。
 - MCP `fanout_tasks` 单批原子建最多 24 个子任务并建立 DAG 依赖。运行中的根任务持有效租约，通过 `POST /api/tasks/:id/spawn-subtasks` 或 MCP `spawn_subtasks` 建最多 24 个同项目子任务，可指定 `joinTask` 等全部子任务成功再执行。根层深度 0，子任务和汇总层深度 1（`maxDepth=1`），各根任务仅可提交一批。
 - 只读 `Planner` 支持 GSD 波次与 Phase 0 契约拆解：≤3 耦合文件的小活单任务直出；≥3 独立对象或跨模块大活按 Wave 0（可选共享契约前置）→ Wave 1（最多 24 路零重叠 `ownedPaths` 并行并标明 `workflowMode`）→ Wave 2（`joinTask` 合龙）自动拆单，确定性校验路径重叠/无环依赖/24 路上限后单事务落盘为 SQLite DAG 与 `fanout_parent_id` 扇出树。
-- 有合龙的波次默认中间任务用 `fast`，仍执行敏感路径、基线和确定性验收。合龙默认用 `v2_guarded` 执行重构建与独立审查。单兵任务沿用风险升档。原生 Android / iOS 强类型对接归 `backend`。
+- 有合龙的波次默认中间任务用 `fast`，仍执行敏感路径和基线检查，确定性验收按 `whenPaths` 裁剪，共享路径与 `alwaysFullPaths` 可扩大检查范围。合龙默认用 `v2_guarded` 执行重构建与独立审查。单兵任务沿用风险升档。原生 Android / iOS 强类型对接归 `backend`。
 - 调研任务及显式只读的 `v0_direct` 任务在工作树干净且 HEAD 等于基线时可以零提交结案。新增测试需要真实的逐文件通过证据，Gradle 结果按独立模块归属。
 - Windows 调和只轮询已配置的执行环境，并对终态和被覆盖的受管工作树使用长路径清理，保护活动工作区与主检出并避开目录联接。磁盘余量低于 `KERNEL_MIN_FREE_DISK_GB`（默认 5 GiB）时按卷暂缓派单并去重告警，空间恢复后自动继续。
 - 项目并发、默认并发策略与单厂商默认上限放宽至 24（单厂商硬上限 64）。全局编码与待决积压默认各 48，项目名额覆盖验收与审查。验货命令同时受 `KERNEL_VERIFY_MAX_CONCURRENT`（默认 4）和 `KERNEL_VERIFY_MAX_PER_PROJECT`（默认 1，接受正整数）限制，`/health` 的 `verifyLimits` 显示生效值。等待名额的任务保持续租，命令启动后才计时。调低项目配额后等待在途任务释放。同一项目内重叠的 `ownedPaths` 互斥，同名 `resourceLock`/`resourceLocks` 跨项目互斥。
 - 工位简报列明验收条件和断言保护要求。工位只做受影响范围的精准自测，前端和 UI 优先在开发态通过 HMR 校验。内核在提交后执行适用的验货契约。
 - ADR-13 在契约命令中新增可选 `fastArgs`。快速档优先使用该数组，标准档、风险升档及项目基线检查使用原有 `args`。两组参数中的 `{baseCommit}` 都替换为本次验货解析出的完整 Git 提交 ID。
-- Vitest 快速选测在私有导出中准备基线及候选 Git 数据，使用 `--changed={baseCommit}` 运行依赖图选中的测试。内核按两提交间的 Git diff、`whenPaths` 和 `cwd` 确定有变更的测试。首次报告缺少通过证据的文件用显式参数补跑。仅有合法空报告及 `--passWithNoTests` 正常退出时可接受零项，变更测试仍须逐文件获得通过证据。选测报告不参与已知失败基线的收缩。
+- Vitest 快速选测在私有导出中准备基线及候选 Git 数据，使用 `--changed={baseCommit}` 运行依赖图选中的测试。内核按两提交间的 Git diff、`whenPaths` 和 `cwd` 确定有变更的测试。首次报告缺少通过证据的文件用显式参数补跑。`--passWithNoTests` 正常退出时可接受合法空报告。若报告文件不存在，仅在输出明确提示未找到测试文件且命令范围内没有必跑文件时接受零项。变更测试仍须逐文件获得通过证据。选测报告不参与已知失败基线的收缩。
 - Windows 原生快速验货在依赖清单相同且冻结安装通过健康检查时，可从发布快照或已登记的可信项目检出复制私有依赖布局。安装元数据、工作区依赖、可执行入口和链接边界均须通过检查。内核将 Windows junction 改写到私有导出，并记录跳过安装的原因。任何不一致或不完整都会回退到契约的冻结安装。灰度和回滚见 [运维急救卡](RUNBOOK.md)，后续阶段见 [三阶段迭代路线图](ITERATION-PLAN.md)。
 - `POST /api/tasks` 和 MCP `enqueue_task` 可用 `supersedesTaskIds` 声明被新单替代的任务，响应返回实际取消的 `supersededTaskIds`。取消事件记录 `superseded_by:<newTaskId>`。规划请求可能仅答疑或生成多项交付任务，替代关系应由明确入队的任务声明。
 - `enqueue_task`、`fanout_tasks` 和 `submit_request` 支持 `baseRef`。扇出和规划产生的子任务与合龙任务继承该值。内核在主仓解析分支、标签或提交，首派用完整提交 ID 创建工作树并记录为验货基准。后续尝试沿用已记录的基准。任务规格与规划提交事件保存 `baseRef`。

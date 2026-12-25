@@ -130,7 +130,9 @@ async function runCommand(check: VerificationCommand, tree: string, env: NodeJS.
     if (!isInside(tree, directory)) throw new Error('Acceptance command cwd resolves outside the clean checkout');
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2_147_483_647) throw new Error('Invalid acceptance command timeout');
     const expected = check.vitestSelection ? new Set([...newTests, ...check.vitestSelection.requiredFiles]) : newTests;
-    const legacy = await prepareLegacyTestRunners(check, args, env, tree, sequence, expected, entries, explicitFiles !== undefined);
+    const hasScopedNewTests = check.vitestSelection ? [...newTests].some(inCommandTestScope(check)) : undefined;
+    const legacy = await prepareLegacyTestRunners(check, args, env, tree, sequence, expected, entries,
+      explicitFiles !== undefined, hasScopedNewTests);
     legacyCleanup = legacy.cleanup;
     const { argv, env: childEnv } = legacy;
     // Node cannot exec a .bat directly. Never interpolate arbitrary arguments into cmd.
@@ -354,7 +356,6 @@ function parallelMax(): number {
 }
 
 export interface CleanCommandScope {
-  waveIntermediate?: boolean;
   changedPaths: readonly string[];
   alwaysFullPaths?: readonly string[];
   forceFull?: boolean;
@@ -372,6 +373,13 @@ function commandPaths(command: VerificationCommand): readonly string[] | undefin
   if (target && isRepoPath(target) && /^(?:apps|packages|services)\/[\w.-]+$/.test(target)) return [target];
   if (command.cwd && /^(?:apps|packages|services)\/[\w.-]+$/.test(command.cwd)) return [command.cwd];
   return undefined;
+}
+
+function inCommandTestScope(command: VerificationCommand): (path: string) => boolean {
+  const prefixes = commandPaths(command);
+  const cwd = command.cwd;
+  return path => (!prefixes || prefixes.some(prefix => matchesPathPrefix(path, prefix)))
+    && (!cwd || cwd === '.' || matchesPathPrefix(path, cwd));
 }
 
 function isChangedArg(arg: string): boolean {
@@ -398,9 +406,7 @@ async function selectCommands(git: VerificationGit, commands: readonly Verificat
       && !(args[selector] === '--changed' && args[selector + 1] === base))) {
       throw new Error('Fast Vitest selection requires --changed={baseCommit}');
     }
-    const prefixes = commandPaths(command);
-    const requiredFiles = tests.filter(path => (!prefixes || prefixes.some(prefix => matchesPathPrefix(path, prefix)))
-      && (!command.cwd || command.cwd === '.' || matchesPathPrefix(path, command.cwd)));
+    const requiredFiles = tests.filter(inCommandTestScope(command));
     return { ...command, vitestSelection: { base, head, requiredFiles } };
   });
 }
@@ -410,7 +416,7 @@ function commandSkips(commands: readonly VerificationCommand[], newTests: Readon
   const skips = commands.map((command, index) => {
     if (index >= (scope.contractCommandCount ?? commands.length)) return undefined;
     const whenPaths = commandPaths(command);
-    if (!scope.waveIntermediate && whenPaths && !shouldRunCommand({ whenPaths }, scope.changedPaths, newTests, scope.alwaysFullPaths)) {
+    if (whenPaths && !shouldRunCommand({ whenPaths }, scope.changedPaths, newTests, scope.alwaysFullPaths)) {
       return `Scoped skip: no changed paths matched whenPaths (${whenPaths.join(', ')})`;
     }
     if (command.guardedOnly || [command.file, ...(command.args ?? [])].some(arg =>
@@ -812,7 +818,6 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
         ...(contract.alwaysFullPaths ? { alwaysFullPaths: contract.alwaysFullPaths } : {}),
         ...(workflowDecision.forceFullCommands ? { forceFull: true } : {}),
         direct: !fastIntermediate && workflowDecision.allowZeroCommands,
-        ...(fastIntermediate ? { waveIntermediate: true } : {}),
         contractCommandCount: contract.commands.length,
       };
       const runtime: CommandRuntimeContext = {

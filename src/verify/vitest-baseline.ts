@@ -1,5 +1,6 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import type { CommandEvidence, TestIdentity } from './contract.js';
 import { isRepoPath } from './git.js';
 
@@ -106,12 +107,33 @@ export function compareTestReport(data: TestReport, exitCode: number | null, kno
     ...(passed ? {} : { reason: 'New, skipped or ambiguous test failure, incomplete run, or suite error' }) };
 }
 
+type VitestSelection = {
+  allowEmpty: boolean;
+  hasRequiredFiles?: boolean;
+  output?: Pick<CommandEvidence, 'stdoutTail' | 'stderrTail'>;
+};
+
+const noTestFilesFound = /^\s*No test files found(?:, exiting with code 0)?\s*$/im;
+
 export async function readVitestBaseline(report: string, exitCode: number | null, known: readonly TestIdentity[],
-  newTests?: ReadonlySet<string>, selection?: { allowEmpty: boolean }): Promise<TestRun> {
+  newTests?: ReadonlySet<string>, selection?: VitestSelection): Promise<TestRun> {
+  const invalidReport = { failures: [], executed: 0, passed: false, reason: 'Vitest did not produce a valid completion report' };
+  let raw: string;
   try {
-    return compareTestReport(JSON.parse(await readFile(report, 'utf8')) as TestReport, exitCode, known, newTests, undefined, selection);
+    raw = await readFile(report, 'utf8');
+  } catch (error) {
+    // Vitest 1 exits before the reporter's completion hook when no files match.
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT' && exitCode === 0 && selection?.allowEmpty === true
+      && !(selection.hasRequiredFiles ?? newTests?.size) && selection.output
+      && [selection.output.stdoutTail, selection.output.stderrTail].some(output => noTestFilesFound.test(stripVTControlCharacters(output)))) {
+      return { failures: [], executed: 0, passed: true, partial: true };
+    }
+    return invalidReport;
+  }
+  try {
+    return compareTestReport(JSON.parse(raw) as TestReport, exitCode, known, newTests, undefined, selection);
   } catch {
-    return { failures: [], executed: 0, passed: false, reason: 'Vitest did not produce a valid completion report' };
+    return invalidReport;
   }
 }
 

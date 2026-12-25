@@ -108,6 +108,10 @@ if (!changed && args[0] === 'standard') {
     const base = changed.slice('--changed='.length);
     const diff = execFileSync('git', ['diff', '--name-only', base + '...HEAD'], { encoding: 'utf8' });
     if (!diff.includes('apps/web/')) process.exit(2);
+    if (args.includes('--simulate-no-files')) {
+      console.error('No test files found, exiting with code 0');
+      process.exit(0);
+    }
     await reporter.onFinished([], []);
   } else {
     const picked = args.filter(arg => arg.endsWith('.test.ts'));
@@ -117,9 +121,14 @@ if (!changed && args[0] === 'standard') {
   }
 }
 `;
-  const baseCommit = f.commit({ 'tools/driver.mjs': driver, 'apps/web/style.css': 'a {}' });
+  const baseCommit = f.commit({
+    'tools/driver.mjs': driver,
+    'apps/web/style.css': 'a {}',
+    'apps/hono-api/index.ts': 'export {};',
+  });
   const style = f.commit({ 'apps/web/style.css': 'a { color: red }' });
-  const added = f.commit({ 'apps/web/isolated.test.ts': 'test code', 'apps/hono-api/isolated.test.ts': 'api test code' });
+  const webOnly = f.commit({ 'apps/web/isolated.test.ts': 'test code' });
+  const added = f.commit({ 'apps/hono-api/isolated.test.ts': 'api test code' });
   const omitted = f.commit({ 'apps/web/omitted.test.ts': 'test still not discovered' });
   const command = {
     file: process.execPath, cwd: 'apps/web', whenPaths: ['apps/web/'],
@@ -127,12 +136,24 @@ if (!changed && args[0] === 'standard') {
     fastArgs: ['../../tools/driver.mjs', '--changed={baseCommit}', '--passWithNoTests'],
   };
   const api = { ...command, cwd: 'apps/hono-api', whenPaths: ['apps/hono-api/'] };
+  const earlyExit = { ...command, fastArgs: [...command.fastArgs, '--simulate-no-files'] };
+  const apiEarlyExit = { ...api, fastArgs: earlyExit.fastArgs, whenPaths: ['apps/'] };
   const fast = (head: string, commands = [command]) => verifyCommit(f.request(head, {
     baseCommit, verifyProfile: 'fast', contract: { commands },
   }));
   const noTests = await fast(style);
   assert.equal(noTests.verdict, 'verified', JSON.stringify(noTests.evidence));
   assert.equal(noTests.evidence.commands[0]?.testRun?.executed, 0);
+  const empty = { failures: [], executed: 0, passed: true, partial: true };
+  const noReport = await fast(style, [earlyExit]);
+  assert.equal(noReport.verdict, 'verified', JSON.stringify(noReport.evidence));
+  assert.deepEqual(noReport.evidence.commands[0]?.testRun, empty);
+  const outOfScope = await fast(webOnly, [command, apiEarlyExit]);
+  assert.equal(outOfScope.verdict, 'verified', JSON.stringify(outOfScope.evidence));
+  assert.deepEqual(outOfScope.evidence.commands[1]?.testRun, empty);
+  const required = await fast(added, [command, apiEarlyExit]);
+  assert.equal(required.verdict, 'falsified');
+  assert.equal(required.evidence.commands[1]?.testRun?.passed, false);
   const extra = await fast(added, [command, api]);
   assert.equal(extra.verdict, 'verified', JSON.stringify(extra.evidence));
   assert.deepEqual(extra.evidence.commands.map(c => c.passedTestFiles), [
@@ -144,6 +165,30 @@ if (!changed && args[0] === 'standard') {
   const standard = await verifyCommit(f.request(style, { baseCommit, contract: { commands: [command] } }));
   assert.equal(standard.verdict, 'verified');
   assert.deepEqual(standard.evidence.commands[0]?.args, ['../../tools/driver.mjs', 'standard', baseCommit]);
+});
+
+test('missing Vitest reports require an allowed, successful no-files exit with no required tests', async (t) => {
+  const { scratch } = gitFixture(t);
+  const report = join(scratch, 'vitest.json');
+  const selection = {
+    allowEmpty: true,
+    output: { stdoutTail: '\u001b[33mNo test files found, exiting with code 0\u001b[39m', stderrTail: '' },
+  };
+  assert.deepEqual(await readVitestBaseline(report, 0, [], new Set(), selection),
+    { failures: [], executed: 0, passed: true, partial: true });
+  for (const [label, exitCode, options, required] of [
+    ['no signal', 0, { ...selection, output: { stdoutTail: '', stderrTail: 'done' } }, []],
+    ['nonzero exit', 1, selection, []],
+    ['empty selection disabled', 0, { ...selection, allowEmpty: false }, []],
+    ['full run', 0, undefined, []],
+    ['new test file', 0, selection, ['apps/web/added.test.ts']],
+    ['required changed test file', 0, { ...selection, hasRequiredFiles: true }, []],
+  ] as const) {
+    assert.equal((await readVitestBaseline(report, exitCode, [], new Set(required), options)).passed, false, label);
+  }
+  assert.equal((await readVitestBaseline(scratch, 0, [], new Set(), selection)).passed, false, 'report read error');
+  writeFileSync(report, '{');
+  assert.equal((await readVitestBaseline(report, 0, [], new Set(), selection)).passed, false, 'corrupt report');
 });
 
 test('trusted pnpm layouts require matching inputs, metadata and workspace dependencies', async (t) => {
@@ -1681,15 +1726,20 @@ test('contracts validate appendOnlyPaths and newTestRunners', () => {
   }
 });
 
-test('fast intermediate keeps deterministic gates and leaves guarded commands and review to the join', async t => {
+test('fast intermediate scopes deterministic commands and leaves guarded commands and review to the join', async t => {
   const f = gitFixture(t);
   const head = f.commit({ 'src/greet.cjs': legalSource });
   const calls: string[] = [];
-  const commands = [{ file: 'unit', whenPaths: ['other-package/'] }, { file: 'assembleRelease', guardedOnly: true }];
-  const run = (waveRole?: 'intermediate' | 'join', workflowMode = 'v1_standard' as 'v1_standard' | 'v2_guarded') =>
+  const commands = [
+    { file: 'unit', whenPaths: ['src/'] },
+    { file: 'otherUnit', whenPaths: ['other-package/'] },
+    { file: 'assembleRelease', guardedOnly: true },
+  ];
+  const run = (waveRole?: 'intermediate' | 'join', workflowMode: 'v1_standard' | 'v2_guarded' = 'v1_standard',
+    alwaysFullPaths?: string[]) =>
     verifyCommit(f.request(head, {
       verifyProfile: 'fast', workflowMode, ...(waveRole ? { waveRole } : {}),
-      contract: { commands, riskPaths: ['src/greet.cjs'] },
+      contract: { commands, riskPaths: ['src/greet.cjs'], ...(alwaysFullPaths ? { alwaysFullPaths } : {}) },
       executeClean: async (_, active) => active.map(({ file }) => {
         calls.push(file);
         return { file, cwd: '.', args: [], exitCode: 0, timedOut: false, stdoutTail: '', stderrTail: '' };
@@ -1699,13 +1749,16 @@ test('fast intermediate keeps deterministic gates and leaves guarded commands an
   const light = await run('intermediate');
   assert.equal(light.verdict, 'verified');
   assert.deepEqual(calls.splice(0), ['unit']);
-  assert.equal(light.evidence.commands[1]?.skipped, true);
+  assert.match(light.evidence.commands[1]?.skipReason ?? '', /no changed paths matched whenPaths/);
+  assert.equal(light.evidence.commands[2]?.skipped, true);
   assert.equal(light.evidence.review.status, 'not_run');
+  assert.equal((await run('intermediate', 'v1_standard', ['src/'])).verdict, 'verified');
+  assert.deepEqual(calls.splice(0), ['unit', 'otherUnit']);
   assert.equal((await run('join', 'v2_guarded')).verdict, 'verified');
-  assert.deepEqual(calls.splice(0), ['unit', 'assembleRelease', 'review']);
+  assert.deepEqual(calls.splice(0), ['unit', 'otherUnit', 'assembleRelease', 'review']);
   const solo = await run();
   assert.equal(solo.evidence.effectiveWorkflowMode, 'v2_guarded');
-  assert.deepEqual(calls.splice(0), ['unit', 'assembleRelease', 'review']);
+  assert.deepEqual(calls.splice(0), ['unit', 'otherUnit', 'assembleRelease', 'review']);
   const tampered = f.commit({ 'tests/greet.test.cjs': '// erased' });
   assertBlocked(await verifyCommit(f.request(tampered, { waveRole: 'intermediate', verifyProfile: 'fast' })), 'protected_files');
 });
