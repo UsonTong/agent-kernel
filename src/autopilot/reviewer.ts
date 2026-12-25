@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process';
-import { chmod, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { createKernelTempDir, removeKernelTempDir } from '../runtime/temp-directories.js';
 import { observeDispatch, type WorkerObserver } from '../orca/observation.js';
 import type { OrcaWorkerEvent } from '../orca/adapter.js';
 import { OrcaWorkerBlockedError } from '../orca/runner.js';
@@ -39,6 +40,7 @@ export interface ReviewContext {
   /** Exact Orca selector of the task worktree, id:<repo>::<path>. */
   worktreeSelector: string;
   reader?: string;
+  tempRoot?: string;
   windows?: Pick<WindowsConfig, 'exchange' | 'distro'>;
   branch: string;
   model?: string;
@@ -147,10 +149,10 @@ async function withBrief<T>(context: ReviewContext, request: Parameters<CrossMod
   dispatch: (spec: string) => Promise<T>): Promise<T> {
   const { reader, windows } = context;
   if (windows && (!/^[\w.-]+$/.test(windows.distro) || !windows.exchange.startsWith('/'))) throw new Error('Invalid Windows exchange');
-  const root = await realpath(windows?.exchange ?? (reader ? '/dev/shm' : tmpdir()));
+  const root = await realpath(windows?.exchange ?? (reader ? '/dev/shm' : context.tempRoot ?? tmpdir()));
   const workspace = context.worktreeSelector.replace(/^(?:id:.*?::|path:)/, '');
   if (!windows && isAbsolute(workspace) && isInside(await realpath(workspace), root)) throw new Error('Review directory inside worktree');
-  const dir = await mkdtemp(join(root, 'agent-kernel-review-'));
+  const dir = await createKernelTempDir('review', root);
   try {
     const file = join(dir, 'review-brief.md');
     await writeFile(file, reviewBrief(context, request), { flag: 'wx', mode: 0o400 });
@@ -178,7 +180,7 @@ async function withBrief<T>(context: ReviewContext, request: Parameters<CrossMod
     if (spec.split(/[\r\n\u2028\u2029]/).length !== 8 || Buffer.byteLength(spec) > 1536) throw new Error('Invalid review instruction size');
     return await dispatch(spec);
   } finally {
-    await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+    await removeKernelTempDir(dir);
   }
 }
 

@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 export const KERNEL_RUNTIME_MODES = ['windows-native', 'wsl-legacy'] as const;
@@ -12,6 +12,7 @@ export interface WindowsNativeRuntimeConfig {
   policyPath: string;
   worktreesDir: string;
   scratchDir: string;
+  tempRoot: string;
   modelSettingsPath: string | undefined;
   orcaBin: string;
   executionEnvironment: string;
@@ -88,6 +89,7 @@ export function resolveWindowsNativeConfig(env: NodeJS.ProcessEnv = process.env)
     policyPath,
     worktreesDir,
     scratchDir,
+    tempRoot: env.KERNEL_TEMP_ROOT?.trim() ? resolve(env.KERNEL_TEMP_ROOT.trim()) : tmpdir(),
     modelSettingsPath,
     orcaBin,
     executionEnvironment: runtimeMode === 'windows-native' ? 'win-native' : 'wsl-local',

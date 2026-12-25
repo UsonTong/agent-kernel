@@ -10,6 +10,7 @@ import type { TaskStatus } from '../state/status.js';
 import { followDispatch } from '../orca/observation.js';
 import type { ObservedWorker, ReconcileOrca } from './orca.js';
 import { isStopUnknown } from '../orca/runner.js';
+import { pruneOrphanTempDirs } from '../runtime/temp-directories.js';
 import { pruneManagedWorktrees } from './worktree-cleanup.js';
 
 export type ReconcileReason = 'periodic' | 'wake_from_sleep' | 'startup';
@@ -29,6 +30,8 @@ export interface ReconcilerOptions {
   maxConsecutiveReconcileLost?: number;
   clock?: () => number;
   tempRoot?: string;
+  kernelStartedAtMs?: number;
+  tempDirGraceMs?: number;
   verifyRecoveredCommit?: (candidate: RecoveredCommitRequest) => boolean | Promise<boolean>;
   onError?: (error: unknown) => void;
 }
@@ -40,6 +43,7 @@ export interface ReconcileReport {
   settledExecutions: string[];
   cleanedWorkers: string[];
   prunedWorktrees: string[];
+  prunedTempDirs: number;
   errors: { subject: string; message: string }[];
 }
 
@@ -65,6 +69,8 @@ export class Reconciler {
   private readonly clock: () => number;
   private readonly intervalMs: number;
   private readonly wakeThresholdMs: number;
+  private readonly kernelStartedAtMs: number;
+  private readonly tempDirGraceMs: number;
   private previousTick: number | undefined;
   private timer: NodeJS.Timeout | undefined;
   private active: Promise<ReconcileReport> | undefined;
@@ -75,8 +81,11 @@ export class Reconciler {
     this.intervalMs = options.intervalMs ?? 240_000;
     this.wakeThresholdMs = options.wakeThresholdMs ?? 480_000;
     this.clock = options.clock ?? Date.now;
+    this.kernelStartedAtMs = options.kernelStartedAtMs ?? this.clock();
+    this.tempDirGraceMs = options.tempDirGraceMs ?? 60 * 60_000;
     if (!Number.isSafeInteger(this.intervalMs) || this.intervalMs < 1 || this.intervalMs > 2_147_483_647
       || !Number.isSafeInteger(this.wakeThresholdMs) || this.wakeThresholdMs < 1) throw new RangeError('Invalid reconciliation interval');
+    if (!Number.isSafeInteger(this.tempDirGraceMs) || this.tempDirGraceMs < 0) throw new RangeError('Invalid temp directory grace period');
     const previous = ledger.db.prepare("SELECT ts FROM events WHERE event_type = 'reconcile.cycle_completed' ORDER BY seq DESC LIMIT 1").get();
     if (typeof previous?.ts === 'number') this.previousTick = previous.ts;
   }
@@ -97,26 +106,37 @@ export class Reconciler {
 
   tick(defaultReason: 'periodic' | 'startup' = 'periodic'): Promise<ReconcileReport> {
     const elapsed = this.previousTick === undefined ? 0 : this.clock() - this.previousTick;
-    return this.reconcile(elapsed > Math.max(this.intervalMs * 2, this.wakeThresholdMs) ? 'wake_from_sleep' : defaultReason);
+    return this.runCycle(elapsed > Math.max(this.intervalMs * 2, this.wakeThresholdMs) ? 'wake_from_sleep' : defaultReason,
+      defaultReason === 'startup');
   }
 
   reconcile(reason: ReconcileReason): Promise<ReconcileReport> {
+    return this.runCycle(reason, reason === 'startup');
+  }
+
+  private runCycle(reason: ReconcileReason, startup: boolean): Promise<ReconcileReport> {
     if (this.active) return this.active;
     const now = this.clock();
     if (reason === 'wake_from_sleep') this.ledger.appendEvent({ ts: now, entityType: 'kernel', entityId: 'reconciler',
       eventType: 'reconcile.wake_detected', payload: { previousTick: this.previousTick ?? null, now } });
     this.previousTick = now;
-    this.active = this.run(reason, now).finally(() => { this.active = undefined; });
+    const tempCutoff = startup ? this.kernelStartedAtMs : now - this.tempDirGraceMs;
+    this.active = this.run(reason, now, tempCutoff).finally(() => { this.active = undefined; });
     return this.active;
   }
 
-  private async run(reason: ReconcileReason, now: number): Promise<ReconcileReport> {
+  private async run(reason: ReconcileReason, now: number, tempCutoff: number): Promise<ReconcileReport> {
     const report: ReconcileReport = { reason, reclaimed: this.state.reclaimExpiredLeases(now).map(({ id }) => id),
-      recoveredMerges: [], settledExecutions: [], cleanedWorkers: [], prunedWorktrees: [], errors: [] };
+      recoveredMerges: [], settledExecutions: [], cleanedWorkers: [], prunedWorktrees: [], prunedTempDirs: 0, errors: [] };
     const reportError = (subject: string, error: unknown): void => {
       const message = error instanceof Error ? error.message : String(error);
       report.errors.push({ subject, message: message.slice(0, 1200) });
     };
+    report.prunedTempDirs = await pruneOrphanTempDirs(this.options.tempRoot, tempCutoff, error => reportError('temp_prune', error));
+    if (report.prunedTempDirs > 0) {
+      this.ledger.appendEvent({ ts: this.clock(), entityType: 'kernel', entityId: 'reconciler',
+        eventType: 'reconcile.temp_pruned', payload: { reason, count: report.prunedTempDirs } });
+    }
     const merging = this.ledger.db.prepare(`
       SELECT t.id AS taskId, p.repo_path AS repoPath, p.default_branch AS defaultBranch, t.status,
         t.verdict, t.verdict_evidence_json AS verdictEvidence, t.fencing_token AS fencingToken
@@ -229,7 +249,7 @@ export class Reconciler {
     this.ledger.appendEvent({ ts: this.clock(), entityType: 'kernel', entityId: 'reconciler', eventType: 'reconcile.cycle_completed',
       payload: { reason, reclaimed: report.reclaimed.length, recoveredMerges: report.recoveredMerges.length,
         settledExecutions: report.settledExecutions.length, cleanedWorkers: report.cleanedWorkers.length,
-        prunedWorktrees: report.prunedWorktrees.length, errors: report.errors.length } });
+        prunedWorktrees: report.prunedWorktrees.length, prunedTempDirs: report.prunedTempDirs, errors: report.errors.length } });
     return report;
   }
 

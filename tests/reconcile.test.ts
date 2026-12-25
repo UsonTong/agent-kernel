@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, win32 } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { KernelApiService } from '../src/api/service.js';
+import { createKernelTempDir, pruneOrphanTempDirs, removeKernelTempDir } from '../src/runtime/temp-directories.js';
 import { isSafeManagedWorktreePath, Ledger, Reconciler, runWithWatchdog, StaleFencingTokenError, TaskStateMachine, WorktreeWriterLock,
   type ObservedWorker, type ReconcileOrca } from '../src/index.js';
+import { isolateSystemTemp } from './isolated-temp.js';
 
 function fixture(t: TestContext) {
+  isolateSystemTemp(t);
   const root = mkdtempSync(join(process.cwd(), '.test-tmp-reconcile-'));
   const repo = join(root, 'repo');
   const hooks = join(root, 'hooks');
@@ -55,6 +59,117 @@ class FixtureOrca implements ReconcileOrca {
     return true;
   }
 }
+
+test('startup and later reconciliation prune only expired, inactive managed temp directories in both roots', async (t) => {
+  const f = fixture(t);
+  const started = Date.UTC(2026, 0, 1);
+  let now = started;
+  const grace = 60_000;
+  const old = started - 1000;
+  const setMtime = (path: string, timestamp: number) => utimesSync(path, timestamp / 1000, timestamp / 1000);
+  const makeDir = (path: string, timestamp: number) => {
+    mkdirSync(path);
+    setMtime(path, timestamp);
+    return path;
+  };
+  const orphans = [
+    makeDir(join(f.scratch, 'agent-kernel-verify-Ab1_'), old),
+    makeDir(join(f.scratch, 'agent-kernel-review-Ab_2'), old),
+    makeDir(join(tmpdir(), 'agent-kernel-git-A-03'), old),
+    makeDir(join(tmpdir(), 'agent-kernel-baseline-A004'), old),
+  ];
+  const active: string[] = [];
+  t.after(async () => { for (const directory of active) await removeKernelTempDir(directory); });
+  for (const kind of ['verify', 'review', 'git', 'baseline'] as const) {
+    const path = await createKernelTempDir(kind, f.scratch);
+    active.push(path);
+    setMtime(path, old - grace);
+  }
+  const other = [
+    makeDir(join(f.scratch, 'agent-kernel-megrim-test'), old - grace),
+    makeDir(join(f.scratch, 'yunling-test'), old - grace),
+    makeDir(join(f.scratch, 'agent-kernel-verify-abc'), old - grace),
+  ];
+  other.push(makeDir(join(other[0]!, 'agent-kernel-verify-nested'), old - grace));
+  const file = join(f.scratch, 'agent-kernel-verify-file');
+  writeFileSync(file, 'keep');
+  setMtime(file, old - grace);
+  const link = join(f.scratch, 'agent-kernel-verify-link');
+  symlinkSync(other[0]!, link, process.platform === 'win32' ? 'junction' : 'dir');
+  symlinkSync(other[0]!, join(orphans[0]!, 'dependency-link'), process.platform === 'win32' ? 'junction' : 'dir');
+  setMtime(orphans[0]!, old);
+  const atStartup = makeDir(join(f.scratch, 'agent-kernel-verify-startup'), started);
+  const recent = makeDir(join(f.scratch, 'agent-kernel-verify-recent'), started + 2000);
+  const loop = new Reconciler(f.ledger, new FixtureOrca(), { clock: () => now, tempRoot: f.scratch,
+    tempDirGraceMs: grace, intervalMs: 1000, wakeThresholdMs: 90_000 });
+  try {
+    const startup = await loop.start();
+    assert.equal(startup.reason, 'startup');
+    assert.equal(startup.prunedTempDirs, 4);
+    assert.ok(orphans.every(path => !existsSync(path)));
+    assert.ok([...active, ...other, file, link, atStartup, recent].every(path => existsSync(path)));
+
+    now += grace + 2000;
+    const periodic = await loop.tick();
+    assert.equal(periodic.reason, 'periodic');
+    assert.equal(periodic.prunedTempDirs, 1);
+    assert.ok(!existsSync(atStartup));
+    assert.ok(existsSync(recent));
+
+    now += 100_000;
+    const waking = await loop.tick();
+    assert.equal(waking.reason, 'wake_from_sleep');
+    assert.equal(waking.prunedTempDirs, 1);
+    assert.ok(!existsSync(recent));
+    assert.ok([...active, ...other, file, link].every(path => existsSync(path)));
+
+    const events = f.ledger.queryEvents();
+    assert.deepEqual(events.filter(event => event.eventType === 'reconcile.temp_pruned').map(event => event.payload),
+      [{ reason: 'startup', count: 4 }, { reason: 'periodic', count: 1 }, { reason: 'wake_from_sleep', count: 1 }]);
+    assert.deepEqual(events.filter(event => event.eventType === 'reconcile.cycle_completed')
+      .map(event => (event.payload as { prunedTempDirs: number }).prunedTempDirs), [4, 1, 1]);
+    assert.deepEqual([...startup.errors, ...periodic.errors, ...waking.errors], []);
+  } finally {
+    await loop.stop();
+  }
+});
+
+test('the system temp scan preserves a matching ancestor of the configured root', async (t) => {
+  isolateSystemTemp(t);
+  const parent = join(tmpdir(), 'agent-kernel-verify-root');
+  const root = join(parent, 'configured');
+  const orphan = join(root, 'agent-kernel-verify-orphan');
+  mkdirSync(orphan, { recursive: true });
+  const old = Date.UTC(2026, 0, 1) / 1000;
+  utimesSync(parent, old, old);
+  utimesSync(orphan, old, old);
+  assert.equal(await pruneOrphanTempDirs(root, (old + 1) * 1000, (error) => { throw error; }), 1);
+  assert.ok(existsSync(root));
+  assert.ok(!existsSync(orphan));
+});
+
+test('exit cleanup and orphan pruning remove Windows temp trees with paths beyond MAX_PATH',
+  { skip: process.platform !== 'win32' }, async (t) => {
+    isolateSystemTemp(t);
+    const root = tmpdir();
+    const active = await createKernelTempDir('verify', root);
+    const orphan = join(root, 'agent-kernel-verify-orphan');
+    for (const directory of [active, orphan]) {
+      const nested = join(directory, 'node_modules', '.pnpm', 'a'.repeat(90), 'b'.repeat(90), 'c'.repeat(90));
+      const file = join(nested, 'package.json');
+      assert.ok(file.length > 260);
+      mkdirSync(win32.toNamespacedPath(nested), { recursive: true });
+      writeFileSync(win32.toNamespacedPath(file), '{}');
+      assert.ok(existsSync(win32.toNamespacedPath(file)));
+    }
+    const old = Date.UTC(2026, 0, 1) / 1000;
+    utimesSync(orphan, old, old);
+
+    await removeKernelTempDir(active);
+    assert.ok(!existsSync(active));
+    assert.equal(await pruneOrphanTempDirs(root, (old + 1) * 1000, (error) => { throw error; }), 1);
+    assert.ok(!existsSync(orphan));
+  });
 
 test('three consecutive lost workers open one card, and the selected action governs recovery', async (t) => {
   const f = fixture(t);

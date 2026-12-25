@@ -2,10 +2,13 @@ import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
-import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { buildLocalOrcaOptions, startKernel } from '../src/cli.js';
+import { resolveWindowsNativeConfig } from '../src/runtime/windows-native.js';
+import { isolateSystemTemp } from './isolated-temp.js';
 import {
   ADHOC_PROJECT_ID, Autopilot, createDefaultPolicy, createKernelApiServer, ObservableLedger,
   OrcaAdapter, OrcaReconcileClient, Reconciler, Scheduler, TaskStateMachine, verifyCommit,
@@ -422,13 +425,21 @@ test('non-coding adhoc + scratch zero-Git task enqueues, stores task_artifacts, 
   assert.equal(existsSync(reportFile), true);
 });
 
+test('kernel temp root resolves an explicit path and defaults to system temp', () => {
+  assert.equal(resolveWindowsNativeConfig({}).tempRoot, tmpdir());
+  assert.equal(resolveWindowsNativeConfig({ KERNEL_TEMP_ROOT: '  ' }).tempRoot, tmpdir());
+  assert.equal(resolveWindowsNativeConfig({ KERNEL_TEMP_ROOT: '  kernel temp  ' }).tempRoot, resolve('kernel temp'));
+});
+
 test('independent temp Windows-native daemon starts cleanly and serves /health, /api/policy, /api/workflows/fanout, and /api/tasks/:id/artifacts', async (t) => {
   const dir = mkdtempSync(join(process.cwd(), '.test-tmp-v2-daemon-'));
+  const tempRoot = join(dir, 'temp', 'kernel');
   let stopDaemon: (() => Promise<void>) | undefined;
   t.after(async () => {
     await stopDaemon?.();
     rmSync(dir, { recursive: true, force: true });
   });
+  isolateSystemTemp(t);
 
   const daemon = await startKernel({
     ...process.env,
@@ -436,12 +447,14 @@ test('independent temp Windows-native daemon starts cleanly and serves /health, 
     KERNEL_DATA_DIR: dir,
     KERNEL_DB_PATH: join(dir, 'ledger.sqlite'),
     KERNEL_POLICY_PATH: join(dir, 'policy.json'),
+    KERNEL_TEMP_ROOT: tempRoot,
     KERNEL_HOST: '127.0.0.1',
     KERNEL_PORT: '0',
     KERNEL_TOKEN: token,
     KERNEL_AUTOPILOT_PROJECTS: 'off',
   });
   stopDaemon = daemon.stop;
+  assert.ok(existsSync(tempRoot));
 
   const port = daemon.address.port;
   const health = await http(port, '/health', { headers: auth });
@@ -581,6 +594,7 @@ test('cutover-to-windows-v2.ps1 -DryRun and rollback-to-wsl-v1.ps1 -DryRun parse
 });
 
 test('windows-native mode omits --environment on local Orca CLI and treats win-native as local in Autopilot and Reconciler', async (t) => {
+  isolateSystemTemp(t);
   // 1. buildLocalOrcaOptions omits environment for windows-native, keeps wsl-local for wsl-legacy
   const nativeOpts = buildLocalOrcaOptions({ runtimeMode: 'windows-native', orcaBin: 'C:\\orca\\orca.exe' });
   assert.deepEqual(nativeOpts, { executable: 'C:\\orca\\orca.exe' });
