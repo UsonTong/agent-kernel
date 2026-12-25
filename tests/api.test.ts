@@ -14,6 +14,7 @@ import { createKernelApiServer, Ledger, ObservableLedger, readAutopilotConfig, S
   type CompletionReceiver, type KernelApiOptions } from '../src/index.js';
 import { KernelApiService } from '../src/api/service.js';
 import { expressLimits } from '../src/scheduler/express.js';
+import { addTaskEdges } from '../src/v2/dag.js';
 
 const token = 'test-bearer-fixture';
 const auth = { Authorization: `Bearer ${token}` };
@@ -678,9 +679,13 @@ test('MCP list_tasks returns compact summaries by default while GET /api/tasks/:
     baseCommit: '1111111111111111111111111111111111111111',
     headCommit: '2222222222222222222222222222222222222222',
     verifyProfile: 'fast',
+    branch: 'fixture',
+    protectedFingerprints: { 'package.json': 'x'.repeat(200_000) },
     checks: [{ id: 'clean_commands', status: 'passed', detail: 'ok' }],
     commands: [
-      { file: 'pnpm', args: ['test'], cwd: '.', exitCode: 0, timedOut: false, stdoutTail: 'x'.repeat(250_000), stderrTail: '' },
+      { file: 'pnpm', args: ['test'], cwd: '.', exitCode: 0, timedOut: false,
+        stdoutTail: 'x'.repeat(250_000), stderrTail: 'stderr', passedTestFiles: ['a.test.js'], incompleteTestFiles: ['b.test.js'],
+        testRun: { executed: 1, passed: true, runner: 'node', durationMs: 10, failures: [{ file: 'b.test.js', title: 'known' }] } },
       { file: 'pnpm', args: ['build'], cwd: '.', exitCode: 0, timedOut: false, stdoutTail: '', stderrTail: '', skipped: true },
     ],
     review: { status: 'not_run', authorProvider: 'codex', reviewerProvider: 'claude' },
@@ -693,11 +698,19 @@ test('MCP list_tasks returns compact summaries by default while GET /api/tasks/:
     });
   }
 
-  // Default HTTP GET /api/tasks preserves full backward compatibility for existing consumers.
+  const { protectedFingerprints, ...metadata } = largeEvidence;
+  const projected = {
+    ...metadata,
+    commands: [
+      { file: 'pnpm', args: ['test'], cwd: '.', exitCode: 0, timedOut: false,
+        testRun: { executed: 1, passed: true, runner: 'node', durationMs: 10 } },
+      { file: 'pnpm', args: ['build'], cwd: '.', exitCode: 0, timedOut: false, skipped: true },
+    ],
+  };
   const restDefault = await http(port, '/api/tasks?projectId=p', { headers: auth });
   assert.equal(restDefault.status, 200);
   assert.equal(restDefault.body.length, 2);
-  assert.equal(restDefault.body[0].verdictEvidence.commands[0].stdoutTail.length, 250_000);
+  assert.deepEqual(restDefault.body[0].verdictEvidence, projected);
 
   // HTTP GET /api/tasks?compact=true&limit=1 trims verdictEvidence and honors limit.
   const restCompact = await http(port, '/api/tasks?projectId=p&compact=true&limit=1', { headers: auth });
@@ -718,7 +731,7 @@ test('MCP list_tasks returns compact summaries by default while GET /api/tasks/:
   // HTTP GET /api/tasks/:id returns full verdictEvidence (and 404 for unknown).
   const restSingle = await http(port, '/api/tasks/t1', { headers: auth });
   assert.equal(restSingle.status, 200);
-  assert.equal(restSingle.body.verdictEvidence.commands[0].stdoutTail.length, 250_000);
+  assert.deepEqual(restSingle.body.verdictEvidence, largeEvidence);
   assert.equal((await http(port, '/api/tasks/missing', { headers: auth })).status, 404);
 
   // MCP list_tasks defaults to compact mode (small payload) and supports limit & includeEvidence.
@@ -732,13 +745,117 @@ test('MCP list_tasks returns compact summaries by default while GET /api/tasks/:
   const mcpLimited = JSON.parse((await rpc('list_tasks', { projectId: 'p', limit: 1 })).body.result.content[0].text);
   assert.equal(mcpLimited.length, 1);
 
-  const mcpFullList = JSON.parse((await rpc('list_tasks', { projectId: 'p', includeEvidence: true })).body.result.content[0].text);
-  assert.equal(mcpFullList[0].verdictEvidence.commands[0].stdoutTail.length, 250_000);
+  const mcpEvidenceList = JSON.parse((await rpc('list_tasks', { projectId: 'p', includeEvidence: true })).body.result.content[0].text);
+  assert.deepEqual(mcpEvidenceList[0].verdictEvidence, projected);
 
   // MCP get_task returns full verdictEvidence for a single task.
   const mcpSingle = JSON.parse((await rpc('get_task', { taskId: 't1' })).body.result.content[0].text);
   assert.equal(mcpSingle.id, 't1');
-  assert.equal(mcpSingle.verdictEvidence.commands[0].stdoutTail.length, 250_000);
+  assert.deepEqual(mcpSingle.verdictEvidence, largeEvidence);
+});
+
+test('task list caches terminal details per mode and refreshes them when the task version changes', async (t) => {
+  const { ledger } = await fixture(t);
+  const service = new KernelApiService(ledger);
+  service.enqueueTask({ id: 'cached', title: 'Cached' });
+  ledger.db.prepare(`INSERT INTO executions (id,task_id,fencing_token,provider,status,started_at,finished_at)
+    VALUES ('completed','cached',1,'codex','completed',1,2)`).run();
+  ledger.appendEvent({ entityType: 'execution', entityId: 'completed', taskId: 'cached',
+    fencingToken: 1, eventType: 'execution.progress', ts: 1, payload: {} });
+  const update = ledger.db.prepare(`UPDATE tasks SET status=?, fencing_token=?, updated_at=?, verdict_evidence_json=?
+    WHERE id='cached'`);
+  const setTask = (status: string, token: number, updatedAt: number, headCommit: string) =>
+    update.run(status, token, updatedAt, JSON.stringify({ headCommit }));
+  setTask('done', 2, 3, 'first');
+  assert.deepEqual(service.getTask('cached').verdictEvidence, { headCommit: 'first' });
+  const prepare = t.mock.method(ledger.db, 'prepare');
+  const read = (compact = false) => service.listTasks({ compact })[0]!;
+  const assertReads = (count: number, eventCount: number) => {
+    const queries = prepare.mock.calls.map(({ arguments: [sql] }) => sql);
+    assert.equal(queries.filter((sql) => /verdict_evidence_json/.test(sql)).length, count);
+    assert.equal(queries.filter((sql) => /LEFT JOIN executions/.test(sql)).length, count);
+    assert.equal(queries.filter((sql) => /FROM events/.test(sql)).length, eventCount);
+    prepare.mock.resetCalls();
+  };
+
+  const first = read();
+  assert.deepEqual(first.verdictEvidence, { headCommit: 'first' });
+  assert.equal(first.executionHealth?.executionId, 'completed');
+  assertReads(1, 1);
+  assert.deepEqual(read(), first);
+  assertReads(0, 0);
+
+  const compact = read(true);
+  assert.equal(compact.verdictEvidence, null);
+  assert.equal((compact.verdictSummary as { headCommit: string }).headCommit, 'first');
+  assert.deepEqual(compact.executionHealth, first.executionHealth);
+  assertReads(1, 1);
+  assert.deepEqual(read(true), compact);
+  assert.deepEqual(read(), first);
+  assertReads(0, 0);
+
+  setTask('failed', 2, 3, 'new-status');
+  assert.deepEqual(read().verdictEvidence, { headCommit: 'new-status' });
+  assertReads(1, 1);
+  setTask('failed', 3, 3, 'new-fence');
+  const fenced = read();
+  assert.deepEqual(fenced.verdictEvidence, { headCommit: 'new-fence' });
+  assert.equal(fenced.executionHealth, null);
+  assertReads(1, 0);
+  setTask('failed', 3, 4, 'new-timestamp');
+  assert.deepEqual(read().verdictEvidence, { headCommit: 'new-timestamp' });
+  assertReads(1, 0);
+  assert.equal((read(true).verdictSummary as { headCommit: string }).headCommit, 'new-timestamp');
+  assertReads(1, 0);
+
+  setTask('queued', 3, 5, 'still-mutable');
+  read();
+  read();
+  assertReads(2, 0);
+
+  // The reconciler may settle a worker after the task has already reached a terminal state.
+  setTask('cancelled', 2, 6, 'cancelled');
+  ledger.db.prepare("UPDATE executions SET status='running', dispatch_id='author', finished_at=NULL WHERE id='completed'").run();
+  assert.equal(read().executionHealth?.health, 'unknown');
+  assertReads(1, 1);
+  assert.equal(new TaskStateMachine(ledger).reconcileLostExecution(
+    { taskId: 'cached', executionId: 'completed', fencingToken: 1, dispatchId: 'author' },
+    'reconciled_lost', { orcaState: 'exited' }, 6), true);
+  prepare.mock.resetCalls();
+  const settled = read();
+  assert.equal(settled.executionHealth?.health, 'exited');
+  assertReads(1, 1);
+  assert.deepEqual(read(), settled);
+  assertReads(0, 0);
+});
+
+test('task list batches DAG dependencies with the same states and ordering as task detail', async (t) => {
+  const { ledger } = await fixture(t);
+  const service = new KernelApiService(ledger);
+  for (const id of ['a-failed', 'b-done', 'c-pending', 'all', 'any', 'blocked', 'none', 'soft']) {
+    service.enqueueTask({ id, title: id });
+  }
+  ledger.db.exec(`UPDATE tasks SET status='done' WHERE id='b-done';
+    UPDATE tasks SET status='failed' WHERE id='a-failed';
+    UPDATE tasks SET status='paused' WHERE id='blocked';`);
+  addTaskEdges(ledger.db, [
+    { fromTaskId: 'c-pending', toTaskId: 'all', kind: 'depends_on', joinPolicy: 'all' },
+    { fromTaskId: 'a-failed', toTaskId: 'all', kind: 'depends_on', joinPolicy: 'all' },
+    { fromTaskId: 'a-failed', toTaskId: 'any', kind: 'depends_on', joinPolicy: 'all' },
+    { fromTaskId: 'b-done', toTaskId: 'any', kind: 'depends_on', joinPolicy: 'any' },
+    { fromTaskId: 'a-failed', toTaskId: 'blocked', kind: 'depends_on', joinPolicy: 'all' },
+    { fromTaskId: 'a-failed', toTaskId: 'soft', kind: 'soft_depends', joinPolicy: 'all' },
+  ]);
+  const dag = ({ blockedBy, dagStatus }: ReturnType<KernelApiService['getTask']>) =>
+    ({ blockedBy, ...(dagStatus ? { dagStatus } : {}) });
+  const prepare = t.mock.method(ledger.db, 'prepare');
+  const listed = service.listTasks({ compact: true });
+  assert.equal(prepare.mock.calls.filter(({ arguments: [sql] }) => /FROM task_edges/.test(sql)).length, 1);
+  for (const task of listed) assert.deepEqual(dag(task), dag(service.getTask(String(task.id))));
+  assert.deepEqual(dag(listed.find((task) => task.id === 'all')!),
+    { blockedBy: ['a-failed', 'c-pending'], dagStatus: 'waiting' });
+  assert.deepEqual(dag(listed.find((task) => task.id === 'blocked')!), { blockedBy: ['a-failed'], dagStatus: 'blocked' });
+  for (const id of ['any', 'none', 'soft']) assert.deepEqual(dag(listed.find((task) => task.id === id)!), { blockedBy: [] });
 });
 
 test('registerProject reads policy defaultProjectConcurrency and PUT /api/policy broadcasts eventHub and invokes hook', async (t) => {

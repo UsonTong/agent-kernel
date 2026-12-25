@@ -128,9 +128,13 @@ export class Reconciler {
   private async run(reason: ReconcileReason, now: number, tempCutoff: number): Promise<ReconcileReport> {
     const report: ReconcileReport = { reason, reclaimed: this.state.reclaimExpiredLeases(now).map(({ id }) => id),
       recoveredMerges: [], settledExecutions: [], cleanedWorkers: [], prunedWorktrees: [], prunedTempDirs: 0, errors: [] };
+    const token = process.env.KERNEL_TOKEN;
     const reportError = (subject: string, error: unknown): void => {
       const message = error instanceof Error ? error.message : String(error);
-      report.errors.push({ subject, message: message.slice(0, 1200) });
+      report.errors.push({
+        subject: token ? subject.replaceAll(token, '[redacted]') : subject,
+        message: (token ? message.replaceAll(token, '[redacted]') : message).slice(0, 1200),
+      });
     };
     report.prunedTempDirs = await pruneOrphanTempDirs(this.options.tempRoot, tempCutoff, error => reportError('temp_prune', error));
     if (report.prunedTempDirs > 0) {
@@ -249,7 +253,9 @@ export class Reconciler {
     this.ledger.appendEvent({ ts: this.clock(), entityType: 'kernel', entityId: 'reconciler', eventType: 'reconcile.cycle_completed',
       payload: { reason, reclaimed: report.reclaimed.length, recoveredMerges: report.recoveredMerges.length,
         settledExecutions: report.settledExecutions.length, cleanedWorkers: report.cleanedWorkers.length,
-        prunedWorktrees: report.prunedWorktrees.length, prunedTempDirs: report.prunedTempDirs, errors: report.errors.length } });
+        prunedWorktrees: report.prunedWorktrees.length, prunedTempDirs: report.prunedTempDirs, errors: report.errors.length,
+        ...(report.errors.length ? { errorSamples: report.errors.slice(0, 5).map(({ subject, message }) =>
+          ({ subject, message: message.slice(0, 200) })) } : {}) } });
     return report;
   }
 

@@ -168,15 +168,38 @@ export function listTaskEdges(db: DatabaseSync, taskId: string): { incoming: Tas
   return { incoming, outgoing };
 }
 
+type DependencyRow = { fromTaskId: string; joinPolicy: JoinPolicy; fromStatus: string };
+const dependencyFields = 'e.from_task_id AS fromTaskId, e.join_policy AS joinPolicy, t.status AS fromStatus';
+
 export function evaluateTaskDependencies(db: DatabaseSync, taskId: string): DagDependencyStatus {
   const rows = db.prepare(`
-    SELECT e.from_task_id AS fromTaskId, e.join_policy AS joinPolicy, t.status AS fromStatus
+    SELECT ${dependencyFields}
     FROM task_edges e
     JOIN tasks t ON t.id = e.from_task_id
     WHERE e.to_task_id = ? AND e.kind = 'depends_on'
     ORDER BY e.from_task_id ASC
-  `).all(taskId) as { fromTaskId: string; joinPolicy: JoinPolicy; fromStatus: string }[];
+  `).all(taskId) as DependencyRow[];
+  return evaluateDependencyRows(rows);
+}
 
+export function evaluateTaskDependenciesBatch(db: DatabaseSync, taskIds: string[]): Map<string, DagDependencyStatus> {
+  const rows = db.prepare(`
+    SELECT e.to_task_id AS taskId, ${dependencyFields}
+    FROM task_edges e
+    JOIN tasks t ON t.id = e.from_task_id
+    WHERE e.to_task_id IN (SELECT value FROM json_each(?)) AND e.kind = 'depends_on'
+    ORDER BY e.to_task_id, e.from_task_id
+  `).all(JSON.stringify(taskIds)) as (DependencyRow & { taskId: string })[];
+  const byTask = new Map<string, DependencyRow[]>();
+  for (const row of rows) {
+    const incoming = byTask.get(row.taskId);
+    if (incoming) incoming.push(row);
+    else byTask.set(row.taskId, [row]);
+  }
+  return new Map([...byTask].map(([taskId, incoming]) => [taskId, evaluateDependencyRows(incoming)]));
+}
+
+function evaluateDependencyRows(rows: DependencyRow[]): DagDependencyStatus {
   if (!rows.length) {
     return { satisfied: true, blockedBy: [], failedUpstreams: [], joinPolicy: 'all', impossible: false };
   }

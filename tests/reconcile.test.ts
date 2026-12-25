@@ -126,12 +126,51 @@ test('startup and later reconciliation prune only expired, inactive managed temp
     const events = f.ledger.queryEvents();
     assert.deepEqual(events.filter(event => event.eventType === 'reconcile.temp_pruned').map(event => event.payload),
       [{ reason: 'startup', count: 4 }, { reason: 'periodic', count: 1 }, { reason: 'wake_from_sleep', count: 1 }]);
-    assert.deepEqual(events.filter(event => event.eventType === 'reconcile.cycle_completed')
-      .map(event => (event.payload as { prunedTempDirs: number }).prunedTempDirs), [4, 1, 1]);
+    const cycles = events.filter(event => event.eventType === 'reconcile.cycle_completed')
+      .map(event => event.payload as { prunedTempDirs: number; errors: number });
+    assert.deepEqual(cycles.map(cycle => cycle.prunedTempDirs), [4, 1, 1]);
+    assert.ok(cycles.every(cycle => cycle.errors === 0 && !Object.hasOwn(cycle, 'errorSamples')));
     assert.deepEqual([...startup.errors, ...periodic.errors, ...waking.errors], []);
   } finally {
     await loop.stop();
   }
+});
+
+test('reconciliation records the total errors and the first five truncated samples', async (t) => {
+  const f = fixture(t);
+  const orca = new FixtureOrca();
+  const now = Date.now();
+  const previousToken = process.env.KERNEL_TOKEN;
+  const fixtureToken = 'fixture-reconcile-secret';
+  process.env.KERNEL_TOKEN = fixtureToken;
+  t.after(() => {
+    if (previousToken === undefined) delete process.env.KERNEL_TOKEN;
+    else process.env.KERNEL_TOKEN = previousToken;
+  });
+  const prefix = 'Fixture inspect error: ';
+  const longMessage = 'x'.repeat(210);
+  t.mock.method(orca, 'inspectWorker', async (dispatchId: string) => {
+    throw new Error(prefix + dispatchId + ' ' + fixtureToken + ' ' + longMessage);
+  });
+  const dispatches = Array.from({ length: 7 }, (_, i) => `dispatch-${i}`);
+  for (const dispatchId of dispatches) {
+    f.task(dispatchId);
+    const lease = f.state.claimTask(dispatchId, 'fixture', 60_000, now);
+    const opts = { ownerId: 'fixture', fencingToken: lease.fencingToken, nowMs: now };
+    f.state.recordExecution(dispatchId, {
+      id: dispatchId, provider: 'codex', status: 'running', startedAt: now, dispatchId,
+    }, opts);
+    f.state.transitionTask(dispatchId, 'running', opts);
+  }
+  const reconciler = new Reconciler(f.ledger, orca, { clock: () => now, tempRoot: f.scratch });
+  const report = await reconciler.reconcile('periodic');
+  assert.equal(report.errors.length, 7);
+  const cycle = f.ledger.queryEvents().find(event => event.eventType === 'reconcile.cycle_completed')!;
+  const payload = cycle.payload as { errors: number; errorSamples: { subject: string; message: string }[] };
+  assert.equal(payload.errors, 7);
+  assert.deepEqual(payload.errorSamples, dispatches.slice(0, 5).map(subject => ({
+    subject, message: (prefix + subject + ' [redacted] ' + longMessage).slice(0, 200),
+  })));
 });
 
 test('the system temp scan preserves a matching ancestor of the configured root', async (t) => {

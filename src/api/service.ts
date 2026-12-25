@@ -26,9 +26,9 @@ import { TaskStateMachine } from '../state/state-machine.js';
 import { readExecutionHealth } from '../state/execution-health.js';
 import { TASK_STATUSES } from '../state/status.js';
 import {
-  addTaskEdges, ARTIFACT_KINDS, CycleDetectedError, evaluateTaskDependencies, isDagBlockedTask,
+  addTaskEdges, ARTIFACT_KINDS, CycleDetectedError, evaluateTaskDependencies, evaluateTaskDependenciesBatch,
   JOIN_POLICIES, listTaskArtifacts, listTaskEdges, recordTaskArtifact,
-  type ArtifactKind, type JoinPolicy, type ProposedEdge,
+  type ArtifactKind, type DagDependencyStatus, type JoinPolicy, type ProposedEdge,
 } from '../v2/dag.js';
 import {
   ADHOC_PROJECT_ID, ensureAdhocProject, isWorkflowMode, isWorkspaceKind, workflowModeToVerifyProfile,
@@ -82,6 +82,37 @@ export function apiError(error: unknown): ApiError {
 
 function jsonColumn(value: unknown): JsonValue {
   return typeof value === 'string' ? JSON.parse(value) as JsonValue : null;
+}
+
+function projectListVerdictEvidence(evidence: JsonValue): JsonValue;
+function projectListVerdictEvidence(evidence: unknown): unknown {
+  if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence)) return evidence;
+  const { protectedFingerprints, ...projection } = evidence as Record<string, unknown>;
+  if (Array.isArray(projection.commands)) {
+    projection.commands = projection.commands.map((command: unknown) => {
+      if (!command || typeof command !== 'object' || Array.isArray(command)) return command;
+      const { stdoutTail, stderrTail, passedTestFiles, incompleteTestFiles, ...summary } = command as Record<string, unknown>;
+      const { testRun } = summary;
+      if (testRun && typeof testRun === 'object' && !Array.isArray(testRun)) {
+        summary.testRun = Object.fromEntries(Object.entries(testRun).filter(([, value]) =>
+          value === null || ['boolean', 'number', 'string'].includes(typeof value)));
+      }
+      return summary;
+    });
+  }
+  return projection;
+}
+
+function taskDagFields(status: unknown, dependency?: DagDependencyStatus): {
+  blockedBy: string[];
+  dagStatus?: 'blocked' | 'waiting';
+} {
+  const blockedBy = dependency?.blockedBy ?? [];
+  return {
+    blockedBy,
+    ...(status === 'paused' && dependency?.impossible ? { dagStatus: 'blocked' }
+      : blockedBy.length ? { dagStatus: 'waiting' } : {}),
+  };
 }
 
 function booleanFlag(value: unknown, field: string): boolean {
@@ -148,8 +179,18 @@ function summarizeVerdictEvidence(evidence: JsonValue): JsonValue {
 }
 
 const projectFields = 'id,name,repo_path AS repoPath,default_branch AS defaultBranch,verify_command AS verifyCommand,max_concurrency AS maxConcurrency,status,created_at AS createdAt,updated_at AS updatedAt,contract_json AS contract,routes_json AS routes,pilot_since AS pilotSince,execution_environment,orca_repo,autopilot_enabled AS autopilotPersisted';
-const taskFields = 'id,project_id AS projectId,title,spec_json AS spec,status,priority,queue_order AS queueOrder,defer_count AS deferCount,rework_count AS reworkCount,max_rework AS maxRework,verdict,verdict_evidence_json AS verdictEvidence,created_at AS createdAt,updated_at AS updatedAt,fanout_parent_id AS fanoutParentId,fanout_depth AS fanoutDepth';
+const taskMetadataFields = 'id,project_id AS projectId,title,spec_json AS spec,status,priority,queue_order AS queueOrder,defer_count AS deferCount,rework_count AS reworkCount,max_rework AS maxRework,verdict';
+const taskHistoryFields = 'created_at AS createdAt,updated_at AS updatedAt,fanout_parent_id AS fanoutParentId,fanout_depth AS fanoutDepth';
+const taskFields = `${taskMetadataFields},verdict_evidence_json AS verdictEvidence,${taskHistoryFields}`;
 const cardFields = 'id,project_id AS projectId,task_id AS taskId,kind,title,context_md AS contextMd,question,options_json AS options,recommended_option AS recommendedOption,status,answer_text AS answerText,answered_at AS answeredAt,created_at AS createdAt';
+
+const terminalListCacheLimit = 1000;
+type ListTaskDetails = {
+  spec: JsonValue;
+  verdictEvidence: JsonValue;
+  verdictSummary?: JsonValue;
+  executionHealth: ReturnType<typeof readExecutionHealth>;
+};
 
 function knownFailures(input: unknown): TestIdentity[] {
   if (!Array.isArray(input) || input.length > 100) throw new ApiError(400, 'Invalid failure list');
@@ -366,6 +407,7 @@ export class KernelApiService {
   private readonly state: TaskStateMachine;
   private readonly autopilotProjects: ReadonlySet<string>;
   private readonly cancellingTasks = new Set<string>();
+  private readonly terminalListCache = new Map<string, ListTaskDetails>();
   readonly policyStore: PolicyStore;
   readonly processRegistry: ProcessRegistry;
   private readonly runtimeMode: KernelRuntimeMode;
@@ -709,14 +751,7 @@ export class KernelApiService {
   }
 
   private enrichTaskDag(task: Record<string, unknown>) {
-    const id = String(task.id);
-    const status = String(task.status);
-    const dep = evaluateTaskDependencies(this.ledger.db, id);
-    const blocked = isDagBlockedTask(this.ledger.db, id, status);
-    return {
-      blockedBy: dep.blockedBy,
-      ...(blocked ? { dagStatus: 'blocked' as const } : dep.blockedBy.length ? { dagStatus: 'waiting' as const } : {}),
-    };
+    return taskDagFields(task.status, evaluateTaskDependencies(this.ledger.db, String(task.id)));
   }
 
   getTask(id: string) {
@@ -739,18 +774,55 @@ export class KernelApiService {
     const projectId = filter.projectId === undefined ? null : stringField(filter, 'projectId', 200);
     const limit = filter.limit === undefined ? null : integer(filter.limit, 'limit', 1, 500);
     const compact = filter.compact === undefined ? false : booleanFlag(filter.compact, 'compact');
-    const sql = `SELECT ${taskFields} FROM tasks WHERE (? IS NULL OR status=?) AND (? IS NULL OR project_id=?)
+    // Reconciliation can still update the health of an unsettled terminal execution.
+    const sql = `SELECT ${taskMetadataFields},${taskHistoryFields},fencing_token AS fencingToken,
+      CASE WHEN status IN ('done','failed','cancelled') AND lease_owner IS NULL THEN NOT EXISTS (
+        SELECT 1 FROM executions e WHERE e.task_id=tasks.id AND e.fencing_token=tasks.fencing_token-1
+          AND e.status IN ('starting','running')
+      ) ELSE 0 END AS cacheable
+      FROM tasks WHERE (? IS NULL OR status=?) AND (? IS NULL OR project_id=?)
       ORDER BY priority DESC,queue_order,created_at,id${limit === null ? '' : ' LIMIT ?'}`;
     const rows = limit === null
       ? this.ledger.db.prepare(sql).all(status, status, projectId, projectId)
       : this.ledger.db.prepare(sql).all(status, status, projectId, projectId, limit);
-    return rows.map((task) => {
-      const evidence = jsonColumn(task.verdictEvidence);
-      const dag = { ...this.enrichTaskDag(task), executionHealth: readExecutionHealth(this.ledger, String(task.id)) };
-      if (compact) {
-        return { ...task, spec: jsonColumn(task.spec), verdictEvidence: null, verdictSummary: summarizeVerdictEvidence(evidence), ...dag };
+    if (!rows.length) return [];
+    const pendingIds: string[] = [];
+    const tasks = rows.map(({ fencingToken, cacheable, ...task }) => {
+      const id = String(task.id);
+      const cacheKey = cacheable
+        ? `${id}:${task.status}:${fencingToken}:${task.updatedAt}:${compact ? 'c' : 'f'}` : null;
+      const cached = cacheKey === null ? undefined : this.terminalListCache.get(cacheKey);
+      if (!cached) pendingIds.push(id);
+      return { task, id, cacheKey, cached };
+    });
+    const evidenceByTask = new Map<string, unknown>();
+    for (let offset = 0; offset < pendingIds.length; offset += 500) {
+      const ids = pendingIds.slice(offset, offset + 500);
+      const evidenceRows = this.ledger.db.prepare(`SELECT id, verdict_evidence_json FROM tasks
+        WHERE id IN (${ids.map(() => '?').join(',')})`).all(...ids);
+      for (const row of evidenceRows) evidenceByTask.set(String(row.id), row.verdict_evidence_json);
+    }
+    const dependencies = evaluateTaskDependenciesBatch(this.ledger.db, tasks.map(({ id }) => id));
+    return tasks.map(({ task, id, cacheKey, cached }) => {
+      let details = cached;
+      if (!details) {
+        const evidence = jsonColumn(evidenceByTask.get(id));
+        details = {
+          spec: jsonColumn(task.spec),
+          verdictEvidence: compact ? null : projectListVerdictEvidence(evidence),
+          ...(compact ? { verdictSummary: summarizeVerdictEvidence(evidence) } : {}),
+          executionHealth: readExecutionHealth(this.ledger, id),
+        };
+        if (cacheKey !== null) {
+          if (this.terminalListCache.size >= terminalListCacheLimit) {
+            this.terminalListCache.delete(this.terminalListCache.keys().next().value!);
+          }
+          this.terminalListCache.set(cacheKey, details);
+        }
       }
-      return { ...task, spec: jsonColumn(task.spec), verdictEvidence: evidence, ...dag };
+      // Service callers may mutate returned data without affecting the cache.
+      return { ...task, id, ...(cacheKey === null ? details : structuredClone(details)),
+        ...taskDagFields(task.status, dependencies.get(id)) };
     });
   }
 
