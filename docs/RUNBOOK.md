@@ -65,3 +65,31 @@ npm.cmd run baseline -- --db "$restored" --limit 20 --json
 审批后从最新只读账本用 `--output <已存在的私有目录>` 生成契约请求体与 `concurrency-updates.json`，核对差异。为含已知失败基线的 AIGC 请求补齐 `approval.by` 和 `approval.reason`，再使用现有受认证的 `PUT /api/projects/<id>/contract` 与 `POST /api/projects/<id>/concurrency` 提交变更。应用前保留旧契约与旧并发值用于回退。
 
 重验货受全局 `KERNEL_VERIFY_MAX_CONCURRENT=4`（1..16）和项目级 `KERNEL_VERIFY_MAX_PER_PROJECT=1`（正整数）限制。可在 `/health` 的 `verifyLimits` 核对生效值。等待名额期间验货命令尚未启动计时。单次本地验货内的并行组由 `KERNEL_VERIFY_PARALLEL_MAX=2` 控制。可选设置 `KERNEL_VERIFY_PNPM_SNAPSHOT` 为由运维发布的只读目录。子目录按 `<platform>-<arch>-<Node版本>/<基线commit>` 命名，包含在同一平台对该基线执行冻结无脚本安装生成的根和各子包 `node_modules`，保留相对链接与工作区布局。仅发布完整、可迁移、不会嵌入基线工作区源码的安装快照。内核复制或写时复制到验货导出，依赖输入变化、快照缺失或无效时照常安装。
+
+### ADR-13 云灵快速档灰度
+
+先在隔离环境确认 `test:web` 和 `test:api` 是 Vitest 单次运行脚本，并能转发附加参数及显式文件路径。以下是 `aigc-canvas-studio` 的契约片段。把 `fastArgs` 合入两条现有命令，保留原有 `args`、超时、并行组、安装及其他命令。若原命令配置了 `knownVitestFailures`，两个参数数组都保留 `--reporter={kernel-vitest-reporter}`。
+
+```json
+{
+  "commands": [
+    {
+      "file": "pnpm",
+      "args": ["run", "test:web"],
+      "fastArgs": ["run", "test:web", "--changed={baseCommit}", "--passWithNoTests"],
+      "whenPaths": ["apps/web/"]
+    },
+    {
+      "file": "pnpm",
+      "args": ["run", "test:api"],
+      "fastArgs": ["run", "test:api", "--changed={baseCommit}", "--passWithNoTests"],
+      "whenPaths": ["apps/hono-api/"]
+    }
+  ]
+}
+```
+
+1. 保存当前 `verifyCommand` 和完整契约为可直接提交的回滚请求体。按上文用受认证的 `PUT /api/projects/aigc-canvas-studio/contract` 应用灰度契约，含失败基线时为变更和回滚分别附审批记录。共享包能影响多个套件时，两条命令都配置对应的 `whenPaths` 或项目级 `alwaysFullPaths`。
+2. 先用普通代码改动、样式改动以及独立新增测试各验一单。核对证据中的完整基线 ID、选测报告和新增文件逐项通过记录，再用标准档核对两个原全量脚本。需要整个守卫档覆盖时使用 `v2_guarded`。
+3. Windows 原生快速档可从已发布快照或已登记的可信项目检出复用冻结安装。只有任务差异未改依赖输入、可信检出中的依赖清单与导出一致、且锁文件、安装元数据、依赖和链接校验通过时，才会出现 `Reused verified pnpm layout`。锁文件、任意包清单、工作区配置或 npm/pnpm 配置变化，以及不完整布局，均应看到完整的冻结安装。
+4. 选测一键回滚使用同一个契约接口提交已保存的旧请求体。依赖复用独立回滚时在维护窗口设置 `KERNEL_VERIFY_PNPM_NATIVE_REUSE=0`，恢复原快照策略。关闭所有复用时一并撤回 `KERNEL_VERIFY_PNPM_SNAPSHOT`。整批代码可在维护窗口回退 ADR-13 提交。

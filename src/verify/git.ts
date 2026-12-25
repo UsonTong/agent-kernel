@@ -173,6 +173,29 @@ export class VerificationGit {
     return (await this.run(['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--binary', base, head, '--'])).toString('utf8');
   }
 
+  async changedTestCandidates(base: string, head: string): Promise<string[]> {
+    const output = await this.run(['diff', '--name-only', '-z', '--no-renames', '--diff-filter=AMT',
+      '--no-ext-diff', '--no-textconv', `${base}..${head}`, '--']);
+    return decoder.decode(output).split('\0').filter(Boolean);
+  }
+
+  async filesMatching(pathspec: readonly string[]): Promise<string[]> {
+    const output = await this.run(['ls-files', '-z', '--cached', '--others', '--', ...pathspec]);
+    return [...new Set(decoder.decode(output).split('\0').filter(Boolean))];
+  }
+
+  async seedChangedTestGit(directory: string, base: string, head: string): Promise<void> {
+    const git = new VerificationGit(directory, this.hooksDir);
+    const format = head.length === 64 ? 'sha256' : 'sha1';
+    // Vitest diffs base...HEAD, which requires the parent chain as well as both endpoints.
+    const count = Number((await this.run(['rev-list', '--count', `${base}..${head}`])).toString('ascii').trim());
+    await git.run(['init', '--template=', `--object-format=${format}`]);
+    await git.run(['-c', 'protocol.file.allow=always', 'fetch', `--depth=${count + 1}`, '--no-tags',
+      '--no-recurse-submodules', '--no-write-fetch-head', '--', this.repoPath, base, head]);
+    await git.run(['update-ref', '--no-deref', 'HEAD', head]);
+    await git.run(['-c', 'core.autocrlf=false', 'read-tree', head]);
+  }
+
   async exportTree(entries: ReadonlyMap<string, TreeEntry>, directory: string): Promise<void> {
     this.assertGitlinks(entries);
     await this.assertDependencyLinks(entries);

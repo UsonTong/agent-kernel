@@ -6,7 +6,7 @@ import type { AcceptanceContract, CommandEvidence, VerificationCheck, Verificati
 import { isInside, VerificationGit } from '../verify/git.js';
 import { buildNewTestRunnerCommands, creditNewTestRunners, withEntryCoverage } from '../verify/new-test-runners.js';
 import { checkProtectedFiles, sensitivePaths } from '../verify/protected-tests.js';
-import { enforceBashPipefail, missingTestDetail, missingTestFiles, runCleanCommands, verifyCommit } from '../verify/runner.js';
+import { enforceBashPipefail, missingTestDetail, missingTestFiles, resolveCommandArgs, runCleanCommands, verifyCommit } from '../verify/runner.js';
 import { passedCommand } from '../verify/vitest-baseline.js';
 import type { KernelGit } from './git.js';
 
@@ -112,7 +112,7 @@ export async function verifyCheckpoint(git: KernelGit, repoPath: string, baseCom
     exportPath = await mkdtemp(join(git.directory, 'clean-'));
     const runnerCommands = buildNewTestRunnerCommands(contract.newTestRunners, protection.addedTests);
     const commands = [...withEntryCoverage(contract.commands, protection.appendedFiles), ...runnerCommands];
-    await runCleanCommands(reader, headTree, commands, exportPath, git.hooksDir,
+    await runCleanCommands(reader, headTree, commands.map(command => resolveCommandArgs(command, baseCommit)), exportPath, git.hooksDir,
       result.evidence.commands, new Set(protection.addedTests));
     creditNewTestRunners(runnerCommands, result.evidence.commands.slice(contract.commands.length));
     const failure = result.evidence.commands.find((command) => !passedCommand(command));

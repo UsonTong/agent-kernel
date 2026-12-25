@@ -71,7 +71,7 @@ cd ~/wt && agy -p "Reply with exactly: OK"
 
 **验证**：输出 `OK`。
 
-**已知风险**：官方文档写明，agy 在 Linux 上通过 D-Bus 的 secret-service（GNOME Keyring 或 KWallet）保存会话 token。这个 WSL 里没有装 keyring。如果登录或调用时报 `secret keyring is locked` 或 D-Bus 相关错误，把报错原文发给 UT，由 UT 决定是装 `gnome-keyring` 并配置一个无头可解锁的 keyring，还是采用其他方案。不要自己去复制 Windows 端的凭证。
+**已知风险**：官方文档写明，agy 在 Linux 上通过 D-Bus 的 secret-service（GNOME Keyring 或 KWallet）保存会话 token。这个 WSL 里没有装 keyring。如果登录或调用时报 `secret keyring is locked` 或 D-Bus 相关错误，把报错发给运维负责人，由其决定是安装 `gnome-keyring` 并配置无头解锁，还是采用其他方案。禁止复制 Windows 端的凭证。
 
 ## 4. Grok
 

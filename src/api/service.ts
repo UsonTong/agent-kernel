@@ -179,8 +179,10 @@ export function acceptanceContract(input: unknown): AcceptanceContract {
   const commands = data.commands.map((item) => {
     const command = object(item);
     const file = stringField(command, 'file');
-    const { args = [], cwd = '.', timeoutMs = 120_000, continueAfterFailure = false } = command;
-    if (!Array.isArray(args) || args.length > 100 || args.some((arg) => typeof arg !== 'string' || arg.includes('\0') || arg.length > 4000)) {
+    const { args = [], fastArgs, cwd = '.', timeoutMs = 120_000, continueAfterFailure = false } = command;
+    const validArgs = (value: unknown): value is string[] => Array.isArray(value) && value.length <= 100
+      && value.every((arg) => typeof arg === 'string' && !arg.includes('\0') && arg.length <= 4000);
+    if (!validArgs(args) || (fastArgs !== undefined && !validArgs(fastArgs))) {
       throw new ApiError(400, 'Invalid acceptance command arguments');
     }
     if (typeof cwd !== 'string' || (cwd !== '.' && !isRepoPath(cwd))) throw new ApiError(400, 'Invalid acceptance command cwd');
@@ -197,12 +199,16 @@ export function acceptanceContract(input: unknown): AcceptanceContract {
       parallelGroup = command.parallelGroup;
     }
     const base = {
-      file, args: args as string[], cwd, timeoutMs: integer(timeoutMs, 'timeoutMs', 1, 2_147_483_647), continueAfterFailure,
+      file, args, cwd, timeoutMs: integer(timeoutMs, 'timeoutMs', 1, 2_147_483_647), continueAfterFailure,
+      ...(fastArgs === undefined ? {} : { fastArgs }),
       ...(whenPaths === undefined ? {} : { whenPaths }),
       ...(command.guardedOnly === undefined ? {} : { guardedOnly: command.guardedOnly }),
       ...(parallelGroup === undefined ? {} : { parallelGroup }),
     };
     const reporters = args.filter((arg) => arg === vitestReporterArg).length;
+    if (fastArgs && fastArgs.filter((arg) => arg === vitestReporterArg).length !== reporters) {
+      throw new ApiError(400, 'Acceptance command variants must use the same Vitest reporter configuration');
+    }
     if (command.vitestTmpfs !== undefined && (typeof command.vitestTmpfs !== 'boolean' || !reporters)) {
       throw new ApiError(400, 'Invalid Vitest temporary directory setting');
     }

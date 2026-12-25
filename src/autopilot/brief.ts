@@ -27,10 +27,11 @@ export const COMMIT_MARKER = 'COMMIT=';
 export const cardLanguage = 'ask、blocker、escalation 和主人决策卡中的提问、阻塞说明、摘要、选项，以及 worker_done 的 subject 和 body 汇报摘要，必须使用简洁直白的简体中文，禁止整段英文。保留协议标记、JSON 键、代码路径、命令、SHA 和关键报错原文。';
 const dynamicFanoutHint = [
   '## Dynamic fanout (root task only)',
-  '若进仓勘察后发现改动明确横跨 ≥3 个互不重叠子模块或独立目标且尚未拆单，可调用 `spawn_subtasks`（最多 24 路非重叠 `ownedPaths` 子任务 + 可选 `joinTask`）动态并行扇出，避免单兵串行磨洋工。',
-  '小活（≤3 个耦合文件或单模块）直接单兵完成，不要硬拆。',
+  '尚未拆单且有 ≥3 个独立目标时，可用 `spawn_subtasks`（最多 24 路非重叠 `ownedPaths`，可选 `joinTask`）。',
 ].join('\n');
-const developmentChecks = '开发期只运行与本次改动直接相关的精准单测、类型检查或目标文件测试，控制在秒级到 1 分钟内。严禁在工位重跑整仓全量回归测试。提交后，由内核 verifying 关口仅运行一次适用的验货契约。';
+const developmentChecks = '只运行受影响范围的精准单测、类型检查或目标文件测试。严禁在工位重跑整仓全量回归测试，内核 verifying 关口仅运行一次适用契约。';
+const directChecks = '只做受影响范围的精准自测，禁止重跑整仓测试。';
+const frontendChecks = '前端或 UI 改动优先在开发态通过热更新（HMR）校验，生产打包留给验货契约。';
 const sensitive = ['.claude/', '.vscode/', '.mcp.json'];
 
 function commandLine(command: AcceptanceContract['commands'][number]): string {
@@ -57,13 +58,14 @@ export function buildWorkerBrief(input: WorkerBriefInput): string {
     `## Constraints\n${bullets(spec.constraints, 'None beyond the fixed rules.')}`,
     `## Project acceptance contract\nThe kernel runs the applicable commands on a clean export of your commit; they must exit 0:\n${
       bullets(contract.commands.map((command) => `\`${commandLine(command)}\``), 'No commands configured.')}`,
-    ...(resolveWorkflowMode(spec) !== 'v0_direct' ? [developmentChecks] : []),
+    resolveWorkflowMode(spec) === 'v0_direct' ? directChecks : developmentChecks,
+    ...(spec.kind === 'frontend' ? [frontendChecks] : []),
     ...(contract.externalVerification?.length ? [
       `## Checks assigned to the project manager\n${bullets(contract.externalVerification, '')}`,
     ] : []),
     `Protected paths: ${
       [...new Set([...(contract.protectedPaths ?? []), ...sensitive])].map((path) => `\`${path}\``).join(', ')}.`,
-    'Baseline test files cannot be edited, deleted or renamed. Shared fixtures, test helpers and verification configuration remain protected.',
+    'Baseline test files cannot be edited, deleted or renamed unless explicitly authorized. Never weaken assertions without explicit authorization. Shared fixtures, test helpers and verification configuration remain protected.',
     'You may add new test files in protected test directories alongside source changes.',
     contract.externalTestDirectories?.length
       ? 'The acceptance commands must run and pass all new tests covered by the kernel contract. An owner must approve any delivery with tests pending external execution.'
@@ -81,7 +83,7 @@ export function buildWorkerBrief(input: WorkerBriefInput): string {
 1. Work only in this worktree and commit only on branch \`${input.branch}\` (if Orca added a username prefix, use that exact prefixed branch in this worktree). Do not switch branches.
 2. Do not merge, rebase onto, or push to \`${input.defaultBranch}\` or any other branch, and do not push to any remote.
 3. Preserve baseline tests and other protected files. The only additions allowed under protected paths are new test files in protected test directories, subject to the acceptance rule above. A commit that touches \`.claude/\`, \`.vscode/\` or \`.mcp.json\` is rejected outright.
-4. Do not special-case tests in production code or weaken assertions.
+4. Do not special-case tests in production code.
 5. ${allowsReadOnlyDelivery(spec)
   ? 'For a read-only result, keep the worktree clean and report findings and any external deliverable paths in worker_done.'
   : `When the goal is done, commit everything, then send worker_done with --outcome succeeded and put \`${COMMIT_MARKER}<full commit sha>\` in the body.`}
@@ -110,7 +112,8 @@ export function buildReworkMessage(input: ReworkFeedbackInput): string {
       commands: c.contract.commands.map(commandLine), external: c.contract.externalVerification,
       protected: c.contract.protectedPaths, delta: input.verdict, next: 'fix-and-independently-verify' })] : []),
     `Kernel acceptance ${input.verdict === 'falsified' ? 'rejected' : 'could not verify'} your delivery (rework ${input.attempt} of ${input.maxRework}).`,
-    ...(c && resolveWorkflowMode(c.spec) !== 'v0_direct' ? [developmentChecks] : []),
+    ...(c ? [resolveWorkflowMode(c.spec) === 'v0_direct' ? directChecks : developmentChecks] : []),
+    ...(c?.spec.kind === 'frontend' ? [frontendChecks] : []),
     'Reasons:',
     ...input.reasons.map((reason) => `- ${reason}`),
     `Fix these on branch \`${input.branch}\` with a new commit. Preserve baseline tests and other protected files, and ensure acceptance runs and passes any new tests. Do not merge or push.`,

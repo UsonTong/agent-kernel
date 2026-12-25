@@ -2,7 +2,7 @@
 
 ## 30 秒接手
 
-Windows 原生无头多 Agent 编排内核 V2，`AgentKernelWinV2` 监听 `127.0.0.1:7420`。单前台 `bot:项目` 通过 MCP Bridge 使用内核，`project-queue` 展示队列并处理决策，形成独立闭环产品。接入与运行无需研发者 UT、其私有目录或服务。
+Windows 原生无头多 Agent 编排内核 V2，`AgentKernelWinV2` 监听 `127.0.0.1:7420`。单前台 `bot:项目` 通过 MCP Bridge 使用内核，`project-queue` 展示队列并处理决策，形成独立闭环产品。接入与运行只依赖产品自身配置。
 
 从 [现行架构](docs/ARCHITECTURE.md)、[决策账本](docs/DECISIONS.md) 和 [运维急救卡](docs/RUNBOOK.md) 开始。
 

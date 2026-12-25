@@ -16,7 +16,7 @@ export function shrinkProjectBaseline(
     if (evidence[index]?.skipped) return command;
     const run = evidence[index]?.testRun;
     const known = command.knownVitestFailures ?? command.nodeTestBaseline?.failures;
-    if (!known || !run?.passed) return command;
+    if (!known || !run?.passed || run.partial) return command;
     const observed = new Set(run.failures.map(testKey));
     if (run.failures.some((failure) => !known.some((test) => testKey(failure) === testKey(test)))) {
       throw new Error('The acceptance report contains a failure outside the current baseline');

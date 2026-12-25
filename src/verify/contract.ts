@@ -14,6 +14,9 @@ export interface VerificationCommand {
   vitestTmpfs?: boolean;
   file: string;
   args?: readonly string[];
+  fastArgs?: readonly string[];
+  /** Resolved by the kernel for direct Vitest changed runs, never read from contract input. */
+  vitestSelection?: { base: string; head: string; requiredFiles: readonly string[] };
   cwd?: string;
   timeoutMs?: number;
   knownVitestFailures?: readonly TestIdentity[];
@@ -89,7 +92,7 @@ export type CommandEvidence = {
   stdoutTail: string;
   stderrTail: string;
   error?: string;
-  testRun?: { failures: TestIdentity[]; executed: number; passed: boolean; reason?: string };
+  testRun?: { failures: TestIdentity[]; executed: number; passed: boolean; reason?: string; partial?: boolean };
   passedTestFiles?: string[];
   incompleteTestFiles?: string[];
   skipped?: boolean;
@@ -157,6 +160,8 @@ export type CrossModelReviewer = (request: CrossModelReviewRequest) => CrossMode
 
 export interface VerifyCommitRequest {
   repoPath: string;
+  /** Registered project checkout, supplied by the kernel independently of the worker checkout. */
+  trustedDependencyRepo?: string;
   baseCommit: string;
   headCommit: string;
   contract: AcceptanceContract;
