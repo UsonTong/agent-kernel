@@ -64,12 +64,14 @@ function hostTargets(env: NodeJS.ProcessEnv) {
 }
 
 export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
+  const kernelStartedAtMs = Date.now();
   const nativeConfig = resolveWindowsNativeConfig(env);
   const explicitNative = env.KERNEL_RUNTIME_MODE?.trim().toLowerCase() === 'windows-native';
   const dbPath = explicitNative ? nativeConfig.dbPath : resolve(required(env, 'KERNEL_DB_PATH'));
   mkdirSync(dirname(dbPath), { recursive: true });
   const token = required(env, 'KERNEL_TOKEN');
   if (/\s/.test(token)) throw new Error('KERNEL_TOKEN must not contain whitespace');
+  if (env.KERNEL_TEMP_ROOT?.trim()) mkdirSync(nativeConfig.tempRoot, { recursive: true });
   const port = nativeConfig.port;
   const onError = (error: unknown): void => { process.stderr.write(`Agent kernel: ${error instanceof Error ? error.message : String(error)}\n`); };
   const config = readAutopilotConfig(env);
@@ -88,6 +90,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   const localEnvironment = nativeConfig.executionEnvironment;
   const orca = new OrcaReconcileClient(orcaOptions);
   const reconciler = new Reconciler(ledger, orca, { onError, localEnvironment, maxConsecutiveReconcileLost: config.maxConsecutiveReconcileLost,
+    tempRoot: nativeConfig.tempRoot, kernelStartedAtMs,
     targets: new Map([...targets].map(([environment, { host }]) =>
       [environment, { host, orca: new OrcaReconcileClient({ ...orcaOptions, environment }) }])) });
   let autopilot: Autopilot | undefined;
@@ -107,6 +110,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
       autopilot = new Autopilot(ledger, new OrcaAdapter({ ...orcaOptions, mailboxWorktree,
         ...(mailboxFolder ? { mailboxFolder } : {}), mailboxTitle: 'kernel-autopilot-mailbox' }), {
         projectIds: effectiveProjectIds, projectOrigins, targets, localEnvironment, intervalMs: config.intervalMs, leaseDurationMs: config.leaseDurationMs,
+        tempRoot: nativeConfig.tempRoot,
         ...(process.platform === 'linux' && userInfo().username === 'kernel' ? { reviewReader: env.KERNEL_REVIEW_READER ?? 'agent' } : {}),
         ...(nativeConfig.modelSettingsPath ? { modelSettingsPath: nativeConfig.modelSettingsPath } : {}),
         workerStartTimeoutMs: config.workerStartTimeoutMs, workerStallMs: config.workerStallMs, reviewTimeoutMs: config.reviewTimeoutMs, reviewerProviders: config.reviewerProviders,

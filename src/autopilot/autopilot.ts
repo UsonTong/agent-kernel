@@ -2030,6 +2030,7 @@ export class Autopilot {
         review: { status: 'not_run', authorProvider: execution.provider, reviewerProvider }, verifyProfile } };
     } else {
       const context = { taskId, fencingToken: task.fencingToken, title: task.title, spec, branch,
+        ...(this.options.tempRoot ? { tempRoot: this.options.tempRoot } : {}),
         ...(host?.reviewExchange ? { windows: host.reviewExchange } : this.options.reviewReader ? { reader: this.options.reviewReader } : {}),
         worktreeSelector: summary.worktreeSelector ?? `path:${worktreePath}`, timeoutMs: this.options.reviewTimeoutMs ?? 20 * 60_000 };
       const reviewer = !candidates.length

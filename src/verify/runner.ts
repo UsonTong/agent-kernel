@@ -2,12 +2,12 @@
 // Copyright (c) 2026 enderfga. See THIRD_PARTY_NOTICES.md.
 
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, mkdtemp, realpath } from 'node:fs/promises';
 import { isAbsolute, join, posix, resolve } from 'node:path';
 import type { ProcessRegistry } from '../control/process-registry.js';
 import { DEFAULT_POLICY, matchRiskPaths } from '../policy/policy.js';
 import { killProcessGroup } from '../reconcile/watchdog.js';
+import { createKernelTempDir, removeKernelTempDir, removeTempTree } from '../runtime/temp-directories.js';
 import type { Verdict } from '../state/state-machine.js';
 import { safeRecordStepUsage, type StepOutcome } from '../telemetry/step-usage.js';
 import { evaluateWorkflowEscalation, resolveWorkflowMode } from '../v2/workflow-modes.js';
@@ -530,7 +530,7 @@ export async function runCleanCommands(
     }
   } finally {
     try {
-      if (prismaScratch) await rm(prismaScratch, { recursive: true, force: true, maxRetries: 3 });
+      if (prismaScratch) await removeTempTree(prismaScratch);
     } finally {
       releaseSlot();
     }
@@ -565,9 +565,9 @@ export function missingTestDetail(commands: readonly CommandEvidence[]): string 
   return `New test files lack a passing run in the acceptance reports. ${details.join(' | ')}`.slice(0, 2000);
 }
 
-export async function checkProjectBaseline(repoPath: string, branch: string, contract: AcceptanceContract, tempRoot = tmpdir()) {
+export async function checkProjectBaseline(repoPath: string, branch: string, contract: AcceptanceContract, tempRoot?: string) {
   const commands: CommandEvidence[] = [];
-  const directory = await mkdtemp(join(resolve(tempRoot), 'agent-kernel-baseline-'));
+  const directory = await createKernelTempDir('baseline', tempRoot);
   try {
     const hooks = join(directory, 'empty-hooks');
     await mkdir(hooks);
@@ -579,7 +579,7 @@ export async function checkProjectBaseline(repoPath: string, branch: string, con
     return { commit, commands, protectedFingerprints: fingerprints,
       ok: commands.length > 0 && commands.length === contract.commands.length && commands.every(passedCommand) };
   } finally {
-    await rm(directory, { recursive: true, force: true, maxRetries: 3 });
+    await removeKernelTempDir(directory);
   }
 }
 
@@ -708,7 +708,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
   try {
     const contract = structuredClone(request.contract);
     if (contract.externalVerification?.length) evidence.externalVerification = [...contract.externalVerification];
-    directory = await mkdtemp(join(resolve(request.tempRoot ?? tmpdir()), 'agent-kernel-verify-'));
+    directory = await createKernelTempDir('verify', request.tempRoot);
     const hooks = join(directory, 'empty-hooks');
     await mkdir(hooks);
     const git = new VerificationGit(resolve(request.repoPath), hooks, contract.pinnedGitlinks, contract.pinnedDependencyLinks);
@@ -966,7 +966,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
   } finally {
     if (directory) {
       try {
-        await rm(directory, { recursive: true, force: true, maxRetries: 3 });
+        await removeKernelTempDir(directory);
       } catch (error) {
         evidence.cleanupError = errorMessage(error);
       }

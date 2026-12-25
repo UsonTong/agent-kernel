@@ -1,7 +1,7 @@
 import { execFile, spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { mkdir, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { createKernelTempDir, removeKernelTempDir } from '../runtime/temp-directories.js';
 
 export class KernelGitError extends Error {
   constructor(readonly command: string, readonly exitCode: number | null, readonly stderr: string, cause: unknown) {
@@ -69,12 +69,12 @@ export class KernelGit {
 }
 
 export async function withKernelGit<T>(tempRoot: string | undefined, operation: (git: KernelGit) => Promise<T>): Promise<T> {
-  const directory = await mkdtemp(join(resolve(tempRoot ?? tmpdir()), 'agent-kernel-git-'));
+  const directory = await createKernelTempDir('git', tempRoot);
   const git = new KernelGit(directory);
   try {
     await mkdir(git.hooksDir);
     return await operation(git);
   } finally {
-    await rm(directory, { recursive: true, force: true, maxRetries: 3 });
+    await removeKernelTempDir(directory);
   }
 }
