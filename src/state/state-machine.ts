@@ -218,10 +218,15 @@ export class TaskStateMachine {
       if (task.status === 'paused' && nextStatus === 'queued') {
         this.supersedeDecisions(taskId, updated.fencingToken, nowMs, 'task_resumed');
       }
-      this.appendTaskEvent(updated, 'task.transitioned', {
+      const transition = this.appendTaskEvent(updated, 'task.transitioned', {
         fromStatus: task.status, toStatus: nextStatus, ownerId, expiresAt,
         previousFencingToken: task.fencingToken,
+        ...(opts.landed ? { headCommit: opts.landed.headCommit } : {}),
       });
+      // Generic transitions (including merges) have no separate terminal task event.
+      if (nextStatus === 'done' || nextStatus === 'failed') {
+        this.ledger.outbox.enqueue(transition, nextStatus === 'done' ? 'task.completed' : 'task.failed');
+      }
       if (nextStatus === 'done' && opts.landed) {
         this.appendExpressLanded(updated, opts.landed.headCommit, opts.landed.baseCommit, opts.landed.branch);
       }
@@ -458,11 +463,11 @@ export class TaskStateMachine {
       let active = task;
       const ownsCurrent = task.fencingToken === observed.fencingToken && task.leaseExpiresAt !== null
         && task.leaseExpiresAt > nowMs && task.leaseOwner !== null;
-      const move = (status: TaskStatus, release = false): void => {
+      const move = (status: TaskStatus, release = false) => {
         const previous = active;
         active = this.setTaskState(task.id, status, release ? null : previous.leaseOwner,
           release ? null : previous.leaseExpiresAt, release, nowMs);
-        this.appendTaskEvent(active, 'task.transitioned', {
+        return this.appendTaskEvent(active, 'task.transitioned', {
           fromStatus: previous.status, toStatus: status, previousFencingToken: previous.fencingToken,
           reason: 'worker_reconciliation',
         });
@@ -475,7 +480,8 @@ export class TaskStateMachine {
       const card = outcome === 'reconciled_lost' && (canSettle || justReclaimed) ? this.lostCircuitCard(task.id, 1) : undefined;
       if (card) {
         this.supersedeWorkerQuestions(task.id, task.fencingToken, nowMs, card.kind);
-        move('needs_decision', true);
+        const transition = move('needs_decision', true);
+        this.ledger.outbox.enqueue(transition, 'task.circuit_broken');
         this.insertDecisionCard(task.id, card, nowMs, active.fencingToken);
       } else if (canSettle) {
         if (outcome === 'completed') {
@@ -552,8 +558,9 @@ export class TaskStateMachine {
       this.appendTaskEvent({ ...task, updatedAt: timestamp(opts.nowMs) }, 'pilot.probe_returned', evidence);
       if (!passed) this.recordVerdict(taskId, 'falsified', { ...evidence, reason: 'read_only_probe_mismatch' }, opts);
       const updated = this.setTaskState(taskId, passed ? 'done' : 'failed', null, null, true, timestamp(opts.nowMs));
-      this.appendTaskEvent(updated, passed ? 'task.completed' : 'task.transitioned',
+      const probeEvent = this.appendTaskEvent(updated, passed ? 'task.completed' : 'task.transitioned',
         { fromStatus: task.status, toStatus: updated.status, previousFencingToken: task.fencingToken, ...evidence });
+      if (!passed) this.ledger.outbox.enqueue(probeEvent, 'task.failed');
       return updated;
     });
   }
@@ -618,8 +625,11 @@ export class TaskStateMachine {
       if (execution) this.recordExecution(taskId, execution, opts);
       this.supersedeWorkerQuestions(taskId, task.fencingToken, nowMs, card.kind);
       const updated = this.setTaskState(taskId, 'needs_decision', null, null, true, nowMs);
-      this.appendTaskEvent(updated, 'task.transitioned', { fromStatus: task.status, toStatus: 'needs_decision',
+      const transition = this.appendTaskEvent(updated, 'task.transitioned', { fromStatus: task.status, toStatus: 'needs_decision',
         previousFencingToken: task.fencingToken, reason: card.kind, decisionId: card.id });
+      if (card.kind === 'circuit_tripped' || card.kind === reconcileLostCard) {
+        this.ledger.outbox.enqueue(transition, 'task.circuit_broken');
+      }
       if (event) this.appendTaskEvent(updated, event.type, event.payload);
       this.insertDecisionCard(taskId, card, nowMs, updated.fencingToken);
       return updated;
@@ -1103,8 +1113,8 @@ export class TaskStateMachine {
     return { ...updated } as unknown as TaskLeaseState;
   }
 
-  private appendTaskEvent(task: TaskLeaseState, eventType: string, payload: JsonValue): void {
-    this.ledger.appendEvent({
+  private appendTaskEvent(task: TaskLeaseState, eventType: string, payload: JsonValue) {
+    return this.ledger.appendEvent({
       entityType: 'task', entityId: task.id, taskId: task.id, ts: task.updatedAt,
       fencingToken: task.fencingToken, eventType, payload,
     });

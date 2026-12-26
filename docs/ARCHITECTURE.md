@@ -6,7 +6,9 @@
 flowchart LR
     Bot["bot:项目 · project-queue"] --> Bridge["MCP Bridge"]
     Bridge --> Kernel["AgentKernelWinV2 · 127.0.0.1:7420"]
-    Kernel --> Ledger["ledger.sqlite · v7 · 无价格表"]
+    Kernel --> Ledger["ledger.sqlite · v8 · 无价格表"]
+    Ledger --> Relay["notification_outbox · 守护进程投递器"]
+    Relay --> Home["环境配置的 Orca Bot"]
     Kernel --> Policy["policy.json"]
     Policy --> Adapter["OrcaAdapter"]
     Kernel --> Adapter
@@ -22,6 +24,14 @@ flowchart LR
 `TaskStateMachine` 在事务内核验租约与 fencing token，并写入状态、执行、判决和事件。代码任务从独立 worktree 交付验收过的分支。跨模型审查独立于作者执行。Scratch 直出保留工作目录。账本用真实计数计算 `tokenShare` 和 `cacheHitRate`，缺失用量记为 `unavailable`。
 
 Orca 邮箱重建后，适配器按邮箱缓存 Run 绑定拒绝，直接从目标 Run 的协调者邮箱读取未读工作者消息。写信遇到明确的 Run 绑定拒绝时，临时终端接回目标 Run，完成发送或回复后关闭。
+
+## ADR-19 原生 SQLite Transactional Outbox
+
+任务状态、决策卡、事件和通知在同一 `BEGIN IMMEDIATE` 事务写入。v8 只新建独立表和索引，不扫描历史事件。普通根任务、合龙任务和急单进入通知范围，标为 `waveRole=intermediate` 的普通波次和非合龙子任务保持静默。每个完成、失败、熔断事件按事件类型和任务去重，每张人工决策卡按卡号去重。通知引用事件 ID 和序号，正文在投递时读取。
+
+最外层事务提交后唤醒投递器，回滚丢弃唤醒。守护进程每 5 秒兜底检查，先回收过期租约，再按任务挑最早未结束的通知。最多同时发送四个不同任务，退避中的队首阻止同任务后续通知。发送前复核任务和卡片状态，已取消、已失效或已答的通知按规则跳过。发送期间不持有数据库事务，回执须匹配领用时间和尝试次数。停止时等待在途投递。
+
+投递采用至少一次语义。Orca 收到消息后，若进程在落账前退出，租约回收可能触发重复发送。下游按正文的稳定事件 ID 去重，重放沿用该 ID。开关和处理流程见[运维急救卡](RUNBOOK.md)。
 
 ## 工作流、扇出和并发
 

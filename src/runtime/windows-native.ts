@@ -27,6 +27,19 @@ export function detectRuntimeMode(env: NodeJS.ProcessEnv = process.env): KernelR
   return process.platform === 'win32' ? 'windows-native' : 'wsl-legacy';
 }
 
+export function resolveOrcaBin(env: NodeJS.ProcessEnv): string {
+  const explicit = env.KERNEL_ORCA_BIN?.trim() || env.ORCA_BIN?.trim() || env.ORCA_CLI_COMMAND?.trim();
+  if (explicit && !/^orca(?:\.exe)?$/i.test(explicit)) return explicit;
+  if (process.platform === 'win32' && env.LOCALAPPDATA?.trim()) {
+    const dir = join(env.LOCALAPPDATA.trim(), 'Programs', 'orca', 'resources', 'bin');
+    for (const name of ['orca.exe', 'orca.cmd']) {
+      const path = join(dir, name);
+      if (existsSync(path)) return path;
+    }
+  }
+  return explicit || (process.platform === 'win32' ? 'orca.exe' : 'orca-ide');
+}
+
 export function defaultWindowsDataDir(env: NodeJS.ProcessEnv = process.env): string {
   if (env.KERNEL_DATA_DIR?.trim()) return resolve(env.KERNEL_DATA_DIR.trim());
   if (process.platform === 'win32') {
@@ -74,9 +87,7 @@ export function resolveWindowsNativeConfig(env: NodeJS.ProcessEnv = process.env)
     throw new Error('Invalid KERNEL_PORT');
   }
 
-  const orcaBin = env.KERNEL_ORCA_BIN?.trim()
-    || env.ORCA_CLI_COMMAND?.trim()
-    || (process.platform === 'win32' ? 'orca.exe' : 'orca-ide');
+  const orcaBin = resolveOrcaBin(env);
 
   const modelSettingsPath = runtimeMode === 'windows-native'
     ? defaultWindowsModelConfigPath(env)

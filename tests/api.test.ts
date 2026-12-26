@@ -20,9 +20,9 @@ import { addTaskEdges } from '../src/v2/dag.js';
 const token = 'test-bearer-fixture';
 const auth = { Authorization: `Bearer ${token}` };
 
-async function fixture(t: TestContext, settings: Partial<KernelApiOptions> = {}) {
+async function fixture(t: TestContext, settings: Partial<KernelApiOptions> = {}, env?: NodeJS.ProcessEnv) {
   const root = mkdtempSync(join(process.cwd(), '.test-tmp-api-'));
-  const ledger = new ObservableLedger(join(root, 'ledger.sqlite'));
+  const ledger = new ObservableLedger(join(root, 'ledger.sqlite'), undefined, env);
   const api = createKernelApiServer({ ledger, token, pollIntervalMs: 10, ...settings });
   const { port } = await api.listen();
   t.after(async () => { await api.close(); ledger.close(); rmSync(root, { recursive: true }); });
@@ -1035,4 +1035,76 @@ test('/health exposes schedulerLimits including global coding occupancy and back
     maxPendingReview: 2,
     backpressurePaused: true,
   });
+});
+
+test('outbox health, authenticated listing and dead-only single and bulk replay match the queue contract', async t => {
+  const { ledger, port } = await fixture(t, {}, { KERNEL_NOTIFY_TARGET: 'bot:demo' });
+  const get = (path: string) => http(port, path, { headers: auth });
+  const post = (path: string, body?: unknown) => http(port, path, { method: 'POST', headers: auth, body });
+  for (const path of ['/api/health', '/api/outbox', '/api/outbox/1/replay', '/api/outbox/replay-dead']) {
+    assert.equal((await http(port, path, { method: path.includes('replay') ? 'POST' : 'GET' })).status, 401);
+  }
+  const health = (await get('/api/health')).body;
+  assert.equal(health.status, 'ok');
+  assert.deepEqual(health.outbox, { enabled: true, pendingCount: 0, sendingCount: 0, deadCount: 0,
+    oldestPendingAgeMs: 0, lastError: null, lastErrorCode: null, lastSuccessAt: null });
+  assert.deepEqual(health.outbox, (await get('/health')).body.outbox);
+
+  const state = new TaskStateMachine(ledger);
+  const now = Date.now();
+  for (const id of ['old', 'second', 'third', 'fourth', 'new']) {
+    assert.equal((await post('/api/tasks', { id, title: id })).status, 201);
+    state.completeDirectTask(id, { nowMs: id === 'old' ? now - 60_000 : now });
+  }
+  const [sending, ...failed] = ledger.outbox.claim(now, 4);
+  for (const row of failed) ledger.outbox.fail(row, 'CONFIG_ERROR', '配置无效', now, null);
+  const summary = (await get('/api/health')).body.outbox;
+  assert.equal(summary.pendingCount, 1);
+  assert.equal(summary.sendingCount, 1);
+  assert.equal(summary.deadCount, 3);
+  assert.ok(summary.oldestPendingAgeMs >= 60_000);
+  assert.equal(summary.lastErrorCode, 'CONFIG_ERROR');
+  assert.equal(summary.lastError, '配置无效');
+  const listing = await get('/api/outbox?status=pending,sending,dead&limit=50');
+  assert.equal(listing.status, 200);
+  assert.equal(listing.body.summary.deadCount, 3);
+  assert.equal(listing.body.items.length, 5);
+  assert.deepEqual(Object.keys(listing.body.items[0]).sort(), [
+    'id', 'eventId', 'entityKey', 'eventType', 'target', 'channel', 'dedupeKey', 'status', 'attempts',
+    'maxAttempts', 'nextAttemptAt', 'claimedAt', 'lastError', 'lastErrorCode', 'createdAt', 'sentAt',
+    'taskId', 'projectId', 'decisionId', 'title',
+  ].sort());
+  assert.equal((await get('/api/outbox?status=dead&limit=1')).body.items.length, 1);
+  assert.equal((await get('/api/outbox?status=bogus')).status, 400);
+  assert.equal((await get('/api/outbox?limit=0')).status, 400);
+  assert.equal((await post('/api/outbox/999/replay')).status, 404);
+  assert.equal((await post(`/api/outbox/${sending!.id}/replay`)).status, 409);
+  const dead = (await get('/api/outbox?status=dead')).body.items;
+  const { id, eventId, dedupeKey } = dead[0];
+  let wakes = 0;
+  ledger.outbox.notify = () => { wakes++; };
+  assert.deepEqual((await post(`/api/outbox/${id}/replay`)).body, { ok: true, replayed: 1, ids: [id] });
+  assert.equal((await post(`/api/outbox/${id}/replay`)).status, 409);
+  const reset = (await get('/api/outbox?status=pending')).body.items.find((item: { id: number }) => item.id === id);
+  assert.equal(reset.eventId, eventId);
+  assert.equal(reset.dedupeKey, dedupeKey);
+  assert.equal(reset.attempts, 0);
+  assert.ok(Date.parse(reset.nextAttemptAt) >= now);
+  assert.deepEqual([reset.claimedAt, reset.lastError, reset.lastErrorCode], [null, null, null]);
+  const batch = '/api/outbox/replay-dead';
+  assert.equal((await post(batch, { ids: ['x'] })).status, 400);
+  assert.equal((await post(batch, { ids: [] })).body.replayed, 0);
+  assert.deepEqual((await post(batch, { ids: [id, dead[1].id], limit: 1 })).body,
+    { ok: true, replayed: 1, ids: [dead[1].id] });
+  assert.deepEqual((await post(batch)).body, { ok: true, replayed: 1, ids: [dead[2].id] });
+  assert.equal(wakes, 3);
+  assert.equal((await get('/api/health')).body.outbox.deadCount, 0);
+  const projectId = String(ledger.db.prepare('SELECT project_id FROM tasks WHERE id=?').get('old')!.project_id);
+  for (let i = 0; i < 201; i++) {
+    const id = 'bulk-' + i;
+    state.enqueue({ id, projectId, title: id, spec: '{}', priority: 0, maxRework: 1 }, now);
+    state.completeDirectTask(id, { nowMs: now });
+  }
+  assert.equal((await get('/api/outbox')).body.items.length, 50);
+  assert.equal((await get('/api/outbox?limit=300')).body.items.length, 200);
 });

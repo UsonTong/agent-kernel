@@ -1766,8 +1766,10 @@ export class Autopilot {
   }
 
   private receive(task: TaskRow, event: OrcaWorkerEvent): number {
+    const reportPath = event.payload.reportPath ?? event.payload.report_path;
     return this.ledger.appendEvent({ ts: this.clock(), entityType: 'orca_message', entityId: event.id, taskId: task.taskId,
       fencingToken: task.fencingToken, eventType: 'autopilot.message_received', payload: { type: event.type, dispatchId: event.dispatchId,
+        ...(typeof reportPath === 'string' ? { reportPath: reportPath.slice(0, 2048) } : {}),
         subject: event.subject?.slice(0, 500) ?? null, body: event.body?.slice(0, 4000) ?? null,
         outcome: typeof event.payload.outcome === 'string' ? event.payload.outcome : null, stopReason: event.stopReason ?? null } }).ts;
   }

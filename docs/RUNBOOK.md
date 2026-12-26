@@ -14,6 +14,14 @@
 - 按 dispatch 核对 `execution.network_retry_scheduled` 的 `attempt`、`nextRetryAt` 和 `execution.network_retry_sent`。默认依次等待 2、5、15 分钟，`KERNEL_NETWORK_RETRY_DELAYS_MS` 可指定 1 至 3 个逗号分隔的正整数毫秒值。等待期间避免手动重复轻推。认证、地区、额度、审批、业务提问和编译测试失败均不自动轻推。
 - 核对 `reconcile.orphan_worker_cleaned` 与 `reconcile.worker_abandoned` 的执行编号，再查下轮 `reconcile.cycle_completed.errors`。放弃清理仅表示停止自动重试，`stop_unknown` 仍需人工确认进程是否退出。若错误数仍非零，按 `errorSamples` 排查其他故障。
 
+## 通知积压与死信重放（ADR-19）
+
+1. 升级前按下节备份并确认完整性为 `ok`。v8 不回填旧任务或旧决策。切换时停用旧轮询转发器，避免重复通知。服务环境中设置 `KERNEL_NOTIFY_TARGET`（示例 `bot:demo`）。目标为空或 `KERNEL_OUTBOX_ENABLED=false` 时暂停入队和发送，已有记录保留。重新启用后继续处理积压，既有记录沿用入队目标。
+2. 通过已鉴权客户端检查 `GET /api/health` 或 `GET /health` 的 `outbox`。核对 `enabled`、`pendingCount`、`sendingCount`、`deadCount`、`lastSuccessAt`。若 `oldestPendingAgeMs` 持续增长，查 `GET /api/outbox?status=pending,sending,dead&limit=50`（默认 50，最多 200），按 `entityKey` 找最早未完成的 ID。
+3. `pending` 等待首发或退避，`sending` 持有租约。默认超过 90 秒（`KERNEL_OUTBOX_LEASE_MS`）按 `LEASE_TIMEOUT` 回收，未耗尽尝试次数时立即重排。成功为 `sent`，发前判定过时为 `superseded`。可重试故障依次等待 10 秒、30 秒、2 分钟、5 分钟，此后保持 5 分钟，均有上下 20% 抖动。第 6 次失败或配置错误进入 `dead`。
+4. 对照 `lastErrorCode`、`lastError` 和 `notification_outbox` 的 `error` 日志。遇 `ENOENT_BINARY` 核实服务环境中的 `KERNEL_ORCA_BIN`、`ORCA_BIN`、`ORCA_CLI_COMMAND` 和本地安装目录下的 `orca.exe` 或 `orca.cmd`。遇 `ENOENT_CWD` 检查服务临时目录是否存在且可写。超时或拒连时核实 Orca 可用性。遇 `INVALID_TARGET` 或 `CONFIG_ERROR` 先核对目标、命令参数和客户端版本，确认记录中的目标有效再重放。
+5. 修复后用已鉴权的 `POST /api/outbox/42/replay` 重放示例 ID。不存在返回 404，非死信返回 409。批量使用 `POST /api/outbox/replay-dead`，可附 JSON `{"ids":[42,43],"limit":2}`，省略请求体会重放全部死信。核对响应的 `replayed` 和 `ids`，再确认状态及最后成功时间。重放保留事件 ID 和去重键，收件端按事件 ID 去重。
+
 ## SQLite 备份、恢复和补采
 
 生产账本默认位于 `%LOCALAPPDATA%\agent-kernel\ledger.sqlite`。变更 schema 前先用 SQLite 一致性快照备份。运行中的账本使用 WAL，直接复制主文件可能漏掉已提交事务。构建后从仓库根目录执行，先为备份和恢复目标准备独立目录。

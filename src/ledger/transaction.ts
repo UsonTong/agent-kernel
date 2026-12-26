@@ -1,25 +1,36 @@
 import type { DatabaseSync } from 'node:sqlite';
 
-const transactions = new WeakSet<DatabaseSync>();
+const transactions = new WeakMap<DatabaseSync, Array<() => void>>();
+
+export function afterCommit(database: DatabaseSync, notify: () => void): void {
+  const callbacks = transactions.get(database);
+  if (!callbacks) throw new Error('Expected a ledger write transaction');
+  callbacks.push(notify);
+}
 
 export function writeTransaction<T>(database: DatabaseSync, write: () => T): T {
-  if (transactions.has(database)) {
+  const parent = transactions.get(database);
+  if (parent) {
+    const checkpoint = parent.length;
     database.exec('SAVEPOINT nested_write');
     try {
       const result = write();
       database.exec('RELEASE nested_write');
       return result;
     } catch (error) {
+      parent.length = checkpoint;
       database.exec('ROLLBACK TO nested_write');
       database.exec('RELEASE nested_write');
       throw error;
     }
   }
   database.exec('BEGIN IMMEDIATE');
-  transactions.add(database);
+  const callbacks: Array<() => void> = [];
+  transactions.set(database, callbacks);
   try {
     const result = write();
     database.exec('COMMIT');
+    for (const notify of new Set(callbacks)) queueMicrotask(notify);
     return result;
   } catch (error) {
     try {

@@ -1,0 +1,304 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { setImmediate as tick } from 'node:timers/promises';
+import { KernelApiService } from '../src/api/service.js';
+import { Ledger, TaskStateMachine } from '../src/index.js';
+import { writeTransaction } from '../src/ledger/transaction.js';
+import { OutboxRelay } from '../src/outbox/relay.js';
+import { DeliveryError, sendNotification } from '../src/outbox/send.js';
+import { iso } from '../src/outbox/store.js';
+import { resolveOrcaBin } from '../src/runtime/windows-native.js';
+
+const env = { KERNEL_NOTIFY_TARGET: 'bot:demo' };
+const start = Date.now();
+const card = (id: string, kind = 'worker_question') => ({
+  id, kind, title: '待定', contextMd: '', question: '要继续吗？', options: ['继续', '暂停'],
+});
+
+function fixture(t: TestContext, config: NodeJS.ProcessEnv = env) {
+  const root = mkdtempSync(join(process.cwd(), '.test-tmp-outbox-'));
+  const ledger = new Ledger(join(root, 'test.sqlite'), undefined, config);
+  const { db, outbox } = ledger;
+  const state = new TaskStateMachine(ledger);
+  db.exec(`INSERT INTO projects (id,name,repo_path,default_branch,verify_command,created_at,updated_at)
+    VALUES ('demo','示例项目','.','main','test',1,1)`);
+  function add(id: string, spec = {}, parent?: string) {
+    state.enqueue({ id, projectId: 'demo', title: '任务-' + id, priority: 0, maxRework: 1,
+      spec: JSON.stringify(spec), ...(parent ? { fanoutParentId: parent } : {}) }, start);
+    return id;
+  }
+  function claim(id: string) {
+    const task = state.claimTask(id, 'owner', 60_000, start);
+    return { ownerId: 'owner', fencingToken: task.fencingToken, nowMs: start };
+  }
+  const rows = () => db.prepare('SELECT * FROM notification_outbox ORDER BY id').all();
+  const logs: Record<string, unknown>[] = [];
+  let relay: OutboxRelay | undefined;
+  function run(send: (message: { body: string }) => Promise<void>, clock = () => start + 60_000) {
+    relay = new OutboxRelay(outbox, config, { send, clock, log: entry => logs.push(entry) });
+    relay.start();
+    return relay;
+  }
+  t.after(async () => {
+    await relay?.stop();
+    ledger.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 4 });
+  });
+  return { ledger, db, outbox, state, add, claim, rows, run, logs, root };
+}
+
+test('v8 adds an empty queue to an existing ledger and disabled configurations stay silent', async t => {
+  for (const config of [{ KERNEL_NOTIFY_TARGET: '   ' }, { ...env, KERNEL_OUTBOX_ENABLED: 'false' }]) {
+    const { state, ledger, add, rows, root, run, outbox, claim } = fixture(t, config);
+    const sent: string[] = [];
+    run(async m => { sent.push(m.body); });
+    state.completeDirectTask(add('old'));
+    state.openTaskQuestion('open', card('old-card'), claim(add('open')));
+    assert.equal(outbox.summary().enabled, false);
+    await tick();
+    assert.deepEqual(sent, []);
+    assert.deepEqual(rows(), []);
+    assert.deepEqual(ledger.backupTo(join(root, 'before.sqlite')).integrityCheck, ['ok']);
+    ledger.db.exec('DROP TABLE notification_outbox; DELETE FROM schema_migrations WHERE version=8');
+    const copy = join(root, 'legacy.sqlite');
+    assert.deepEqual(ledger.backupTo(copy).integrityCheck, ['ok']);
+    const upgraded = new Ledger(copy, undefined, env);
+    try {
+      assert.equal(upgraded.db.prepare('SELECT count(*) AS n FROM decision_cards').get()?.n, 1);
+      assert.equal(upgraded.outbox.summary().pendingCount, 0);
+      assert.equal(upgraded.db.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok');
+    } finally { upgraded.close(); }
+  }
+});
+
+test('outbox follows outer rollback, nested savepoints, atomic insert failures and commit wakeups', async t => {
+  const { state, add, db, rows, claim, outbox } = fixture(t);
+  const lease = claim(add('task'));
+  let wakes = 0;
+  outbox.notify = () => { wakes++; };
+  const abort = () => writeTransaction(db, () => {
+    state.openTaskQuestion('task', card('q'), lease);
+    state.completeDirectTask('task', lease);
+    assert.equal(rows().length, 2);
+    throw new Error('abort');
+  });
+  assert.throws(abort, /abort/);
+  writeTransaction(db, () => assert.throws(abort, /abort/));
+  await tick();
+  assert.equal(wakes, 0);
+  assert.deepEqual(rows(), []);
+  assert.equal(state.getTask('task').status, 'claimed');
+  assert.equal(db.prepare('SELECT count(*) AS n FROM decision_cards').get()?.n, 0);
+  db.exec(`CREATE TEMP TRIGGER reject_insert BEFORE INSERT ON notification_outbox
+    BEGIN SELECT RAISE(ABORT,'cannot enqueue'); END`);
+  assert.throws(() => state.transitionTask('task', 'failed', lease), /cannot enqueue/);
+  assert.equal(state.getTask('task').status, 'claimed');
+  db.exec('DROP TRIGGER reject_insert');
+  writeTransaction(db, () => {
+    state.openTaskQuestion('task', card('q'), lease);
+    state.transitionTask('task', 'failed', lease);
+    assert.equal(wakes, 0);
+  });
+  await tick();
+  assert.equal(wakes, 1);
+  assert.deepEqual(rows().map(r => r.event_type), ['decision.opened', 'task.failed']);
+});
+
+test('terminal events, circuits and human cards use stable IDs, exclude intermediate waves and allow joins and express', t => {
+  const { ledger, state, add, rows, claim } = fixture(t);
+  state.completeDirectTask(add('root'), { summary: { report: 'a'.repeat(5000) } });
+  state.closeTask(add('bad'), 'failed', 'failed');
+  state.completeDirectTask(add('child', {}, 'root'));
+  state.completeDirectTask(add('wave-zero', { waveRole: 'intermediate' }));
+  state.completeDirectTask(add('join', { waveRole: 'join' }, 'root'));
+  state.completeDirectTask(add('urgent', { lane: 'express' }, 'root'));
+  state.escalateTask('mid', card('ignore'), claim(add('mid', { waveRole: 'intermediate' }, 'root')));
+  const lease = claim(add('circuit'));
+  writeTransaction(ledger.db, () => {
+    ledger.appendEvent({ entityType: 'provider', entityId: 'demo', taskId: 'circuit', eventType: 'circuit.tripped' });
+    state.escalateTask('circuit', card('c1', 'circuit_tripped'), lease);
+  });
+  for (const kind of ['verification_failed', 'verification_external_pending', 'worker_ask']) {
+    state.escalateTask(kind, card(kind, kind), claim(add(kind)));
+  }
+  assert.deepEqual(rows().map(r => r.dedupe_key), [
+    'task.completed:root:home', 'task.failed:bad:home', 'task.completed:join:home', 'task.completed:urgent:home',
+    'task.circuit_broken:circuit:home', 'decision.opened:c1:home', 'decision.opened:verification_failed:home',
+    'decision.opened:verification_external_pending:home', 'decision.opened:worker_ask:home',
+  ]);
+  const events = ledger.queryEvents();
+  for (const row of rows()) {
+    assert.ok(events.some(event => event.eventId === row.event_id && event.taskId === row.entity_key));
+    assert.equal(row.target, env.KERNEL_NOTIFY_TARGET);
+    assert.ok(String(row.payload_json).length < 100);
+  }
+});
+
+test('claims serialize each task across sending and backoff while other tasks are delivered in parallel', async t => {
+  const { state, add, claim, rows, run } = fixture(t);
+  let now = start;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const bodies: string[] = [];
+  const relay = run(async ({ body }) => {
+    bodies.push(body);
+    if (bodies.length === 1) { await gate; throw new DeliveryError('TIMEOUT'); }
+  }, () => now);
+  await tick();
+  const lease = claim(add('first'));
+  state.openTaskQuestion('first', card('one'), lease);
+  state.openTaskQuestion('first', card('two'), lease);
+  await tick();
+  state.completeDirectTask(add('other'), { nowMs: now, summary: { commit: 'abc123', verdict: 'verified', reportPath: 'demo.md' } });
+  relay.notify(); relay.notify();
+  await tick();
+  const during = rows().map(r => r.status);
+  release();
+  await tick();
+  assert.deepEqual(during, ['sending', 'pending', 'sent']);
+  assert.deepEqual(rows().map(r => r.status), ['pending', 'pending', 'sent']);
+  assert.match(bodies[0]!, /要继续吗？\n1. 继续\n2. 暂停/);
+  assert.ok(bodies[0]!.includes('事件ID: ' + rows()[0]!.event_id));
+  assert.match(bodies[1]!, /示例项目[\s\S]+任务-other[\s\S]+abc123[\s\S]+verified[\s\S]+demo.md/);
+  now += 7000;
+  relay.notify();
+  await tick();
+  assert.equal(bodies.length, 2);
+  now += 6000;
+  relay.notify();
+  await tick();
+  assert.deepEqual(rows().map(r => r.status), ['sent', 'sent', 'sent']);
+  assert.equal(bodies[2], bodies[0]);
+  assert.match(bodies[3]!, /决策：two/);
+  assert.equal(rows()[0]!.attempts, 2);
+});
+
+test('a replay cannot claim an older ID during a later send for the same task', t => {
+  const { state, add, claim, outbox } = fixture(t);
+  const lease = claim(add('same'));
+  state.openTaskQuestion('same', card('first'), lease);
+  state.openTaskQuestion('same', card('next'), lease);
+  const [first] = outbox.claim(start, 4);
+  outbox.fail(first!, 'CONFIG_ERROR', '配置无效', start, null);
+  const [next] = outbox.claim(start, 4);
+  assert.equal(next!.decisionId, 'next');
+  outbox.replay([first!.id]);
+  const now = Date.now();
+  assert.deepEqual(outbox.claim(now, 4), []);
+  outbox.finish(next!, 'sent', now);
+  assert.equal(outbox.claim(now, 4)[0]?.eventId, first!.eventId);
+});
+
+test('preflight skips answered cards, completed tasks and cancelled circuit notifications', async t => {
+  const { state, ledger, add, claim, rows, run } = fixture(t);
+  state.openTaskQuestion('answer', card('answered'), claim(add('answer')));
+  new KernelApiService(ledger).answerDecision('answered', { answer: '继续' });
+  state.escalateTask('done', card('obsolete', 'verification_failed'), claim(add('done')));
+  state.completeDirectTask('done', { nowMs: start });
+  const lease = claim(add('cancel'));
+  ledger.appendEvent({ entityType: 'provider', entityId: 'demo', taskId: 'cancel', eventType: 'circuit.tripped' });
+  state.transitionTask('cancel', 'cancelled', lease);
+  const sent: string[] = [];
+  run(async m => { sent.push(m.body); });
+  await tick();
+  assert.deepEqual(rows().map(r => r.status), ['superseded', 'superseded', 'sent', 'superseded']);
+  assert.ok(rows().every(row => row.sent_at));
+  assert.equal(sent.length, 1);
+  assert.match(sent[0]!, /任务-done/);
+});
+
+test('90s sweeper requeues or dead-letters expired claims and fences late receipts', async t => {
+  const { state, add, rows, run, db, outbox, logs } = fixture(t);
+  for (const id of ['retry', 'exhausted']) state.completeDirectTask(add(id), { nowMs: start });
+  db.exec("UPDATE notification_outbox SET attempts=5 WHERE task_id='exhausted'");
+  const [old] = outbox.claim(start, 2);
+  assert.equal(outbox.sweep(start + 90_000, 90_000).length, 0);
+  let sent = 0;
+  run(async () => { sent++; }, () => start + 90_001);
+  await tick();
+  assert.equal(sent, 1);
+  assert.deepEqual(rows().map(r => [r.status, r.attempts, r.last_error_code]), [['sent', 2, null], ['dead', 6, 'LEASE_TIMEOUT']]);
+  assert.equal(outbox.finish(old!, 'superseded', start + 100_000).changes, 0);
+  assert.equal(logs.length, 2);
+  assert.ok(logs.every(entry => entry.level === 'error' && entry.code === 'LEASE_TIMEOUT'));
+});
+
+test('jittered retries stop at six, configuration errors go straight to dead and replay wakes delivery', async t => {
+  const { state, add, rows, run, outbox, logs } = fixture(t);
+  let now = start;
+  let repaired = false;
+  const relay = run(async ({ body }) => {
+    if (repaired) return;
+    if (body.includes('invalid')) throw new DeliveryError('INVALID_TARGET');
+    if (body.includes('config')) throw new DeliveryError('CONFIG_ERROR');
+    throw new DeliveryError('ENOENT_BINARY');
+  }, () => now);
+  for (const id of ['retry', 'invalid', 'config']) state.completeDirectTask(add(id), { nowMs: now });
+  for (const delay of [10_000, 30_000, 120_000, 300_000, 300_000]) {
+    await tick();
+    const row = rows()[0]!;
+    const next = Date.parse(String(row.next_attempt_at));
+    assert.equal(row.status, 'pending');
+    assert.ok(next - now >= 0.8 * delay && next - now <= 1.2 * delay);
+    now = next;
+    relay.notify();
+  }
+  await tick();
+  assert.deepEqual(rows().map(r => [r.status, r.attempts]), [['dead', 6], ['dead', 1], ['dead', 1]]);
+  assert.equal(logs.length, 8);
+  assert.ok(logs.every(entry => entry.level === 'error'));
+  assert.equal(logs.filter(entry => entry.status === 'dead').length, 3);
+  assert.equal(outbox.summary(now).deadCount, 3);
+  repaired = true;
+  now = Math.max(now, Date.now() + 100);
+  assert.equal(outbox.replay().replayed, 3);
+  await tick();
+  assert.equal(outbox.summary(now).lastSuccessAt, iso(now));
+  assert.equal(outbox.summary(now).lastErrorCode, null);
+});
+
+test('absolute Orca shim works in an empty PATH, cleans files and distinguishes path and command failures', async t => {
+  const { root } = fixture(t);
+  const binDir = join(root, 'Programs', 'orca', 'resources', 'bin');
+  mkdirSync(binDir, { recursive: true });
+  const script = join(root, 'inspect.cjs');
+  const shim = join(binDir, process.platform === 'win32' ? 'orca.cmd' : 'orca');
+  writeFileSync(script, [
+    "const fs = require('node:fs');",
+    "const file = process.argv.at(-1);",
+    "fs.writeFileSync('received.json', JSON.stringify({ path: process.env.PATH, args: process.argv.slice(2),",
+    "  body: fs.readFileSync(file, 'utf8'), file }));",
+    "if (process.env.FAIL) { console.error(process.env.FAIL); process.exitCode = 1; }",
+    "if (process.env.SLOW) setTimeout(() => {}, 500);",
+  ].join('\n'));
+  writeFileSync(shim, process.platform === 'win32'
+    ? '@echo off\r\n"' + process.execPath + '" "' + script + '" %*\r\n'
+    : '#!/bin/sh\nexec "' + process.execPath + '" "' + script + '" "$@"\n', { mode: 0o700 });
+  const child: NodeJS.ProcessEnv = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(path|orca_.*|kernel_.*)$/i.test(key))),
+    LOCALAPPDATA: root, PATH: '', ORCA_BIN: shim,
+  };
+  if (process.platform === 'win32') assert.equal(resolveOrcaBin({ LOCALAPPDATA: root }), shim);
+  const message = { target: env.KERNEL_NOTIFY_TARGET, subject: '任务已完成', body: '正文 & 事件ID: demo' };
+  const receipt = () => JSON.parse(readFileSync(join(root, 'received.json'), 'utf8'));
+  await sendNotification(message, child, root);
+  const result = receipt();
+  assert.equal(result.path ?? '', '');
+  assert.deepEqual(result.args, ['orchestration', 'send', '--to', message.target, '--type', 'handoff',
+    '--subject', message.subject, '--body-file', result.file]);
+  assert.equal(result.body, message.body);
+  assert.ok(!existsSync(result.file));
+  const missing = join(root, 'missing');
+  await assert.rejects(sendNotification(message, { ...child, KERNEL_ORCA_BIN: missing }, root), { code: 'ENOENT_BINARY' });
+  await assert.rejects(sendNotification(message, child, missing), { code: 'ENOENT_CWD' });
+  await assert.rejects(sendNotification({ ...message, target: 'bad target' }, child, root), { code: 'INVALID_TARGET' });
+  for (const [FAIL, code] of Object.entries({
+    'error: invalid_argument': 'CONFIG_ERROR', 'connection refused': 'ECONNREFUSED', 'failed': 'EXIT_NONZERO',
+  })) {
+    await assert.rejects(sendNotification(message, { ...child, FAIL }, root), { code });
+    assert.ok(!existsSync(receipt().file));
+  }
+  await assert.rejects(sendNotification(message, { ...child, SLOW: '1' }, root, 100), { code: 'TIMEOUT' });
+});

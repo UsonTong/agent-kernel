@@ -329,6 +329,36 @@ const migrations: readonly Migration[] = [
       `);
     },
   },
+  {
+    version: 8,
+    sql: `
+      CREATE TABLE notification_outbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_id TEXT NOT NULL UNIQUE,
+        entity_key TEXT NOT NULL,
+        event_type TEXT NOT NULL CHECK (event_type IN ('task.completed','task.failed','task.circuit_broken','decision.opened')),
+        target TEXT NOT NULL,
+        channel TEXT NOT NULL DEFAULT 'home',
+        dedupe_key TEXT NOT NULL UNIQUE,
+        task_id TEXT,
+        project_id TEXT,
+        decision_id TEXT,
+        title TEXT,
+        payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sending','sent','superseded','dead')),
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 6,
+        next_attempt_at TEXT NOT NULL,
+        claimed_at TEXT,
+        last_error TEXT,
+        last_error_code TEXT,
+        created_at TEXT NOT NULL,
+        sent_at TEXT
+      ) STRICT;
+      CREATE INDEX idx_notification_outbox_status_next ON notification_outbox(status, next_attempt_at);
+      CREATE INDEX idx_notification_outbox_entity_id ON notification_outbox(entity_key, id);
+    `,
+  },
 ] as const;
 
 export function migrate(database: DatabaseSync): void {

@@ -12,6 +12,7 @@ import { KernelGit } from '../handoff/git.js';
 import type { JsonValue } from '../ledger/events.js';
 import type { Ledger } from '../ledger/ledger.js';
 import { writeTransaction } from '../ledger/transaction.js';
+import { outboxStatuses } from '../outbox/store.js';
 import { flushMemory, readMemory } from '../planner/memory.js';
 import { requestEvent, requestFields, requestRow, resumeRequest, statuses } from '../planner/requests.js';
 import { migratePlanner } from '../planner/schema.js';
@@ -484,8 +485,34 @@ export class KernelApiService {
     }
     return { status: 'ok', runtimeMode: this.runtimeMode, platform: process.platform, planRequests, now: new Date().toISOString(),
       ...counts, autopilotProjects, projects: activeProjects, schedulerLimits, verifyLimits: verifyLimits(),
+      outbox: this.ledger.outbox.summary(),
       expressLimits: { ...this.scheduler.express, reserved: express.length,
         active: express.filter(task => task.active).length, activeByProject } };
+  }
+
+  listOutbox(query: Record<string, string>) {
+    const filter = query.status?.split(',').map(value => value.trim()) ?? outboxStatuses;
+    if (filter.some(status => !outboxStatuses.includes(status))) throw new ApiError(400, 'Invalid status');
+    const limit = Math.min(200, integer(query.limit ?? 50, 'limit', 1));
+    return { summary: this.ledger.outbox.summary(), items: this.ledger.outbox.list(filter, limit) };
+  }
+
+  replayOutbox(id: number) {
+    return writeTransaction(this.ledger.db, () => {
+      if (!this.ledger.db.prepare('SELECT 1 FROM notification_outbox WHERE id=?').get(id)) {
+        throw new ApiError(404, 'Notification not found');
+      }
+      const result = this.ledger.outbox.replay([id]);
+      if (!result.replayed) throw new ApiError(409, 'Only dead notifications can be replayed');
+      return result;
+    });
+  }
+
+  replayDead(data: Record<string, unknown>) {
+    if (data.ids !== undefined && (!Array.isArray(data.ids)
+      || data.ids.some(id => !Number.isSafeInteger(id) || id < 1))) throw new ApiError(400, 'Invalid ids');
+    const limit = data.limit === undefined ? undefined : integer(data.limit, 'limit', 1);
+    return this.ledger.outbox.replay(data.ids, limit);
   }
 
   triggerAutopilot(data: Record<string, unknown> = {}) {

@@ -104,7 +104,6 @@ function Resolve-OrcaBinPath([string]$ExplicitPath) {
     return $ExplicitPath.Trim()
   }
   $candidates = New-Object System.Collections.Generic.List[string]
-  $candidates.Add('C:\Users\SC990785\AppData\Local\Programs\orca\resources\bin\orca.exe')
   if ($env:LOCALAPPDATA) {
     $candidates.Add((Join-Path $env:LOCALAPPDATA 'Programs\orca\resources\bin\orca.exe'))
   }
@@ -206,6 +205,8 @@ function Build-LauncherContent(
     "`$env:KERNEL_HOST = '127.0.0.1'",
     "`$env:KERNEL_TOKEN = '$(Escape-PsSingleQuote $Token)'",
     "`$env:KERNEL_ORCA_BIN = '$(Escape-PsSingleQuote $ResolvedOrca)'",
+    "# Optional: set KERNEL_NOTIFY_TARGET in the service environment (example: bot:demo). Empty disables delivery.",
+    "# Set KERNEL_OUTBOX_ENABLED=false to suspend both enqueue and delivery.",
     "`$env:KERNEL_ORCA_MAILBOX_WORKTREE = '$(Escape-PsSingleQuote $MailboxWorktreeSelector)'",
     "`$env:KERNEL_AUTOPILOT_PROJECTS = '$(Escape-PsSingleQuote $AutopilotProjectsCsv)'",
     "`$env:KERNEL_MODEL_SETTINGS_PATH = '$(Escape-PsSingleQuote $ModelConfigPath)'",

@@ -207,7 +207,9 @@ export function createKernelApiServer(options: KernelApiOptions) {
         case '/api/collisions': json(response, 200, await service.listFileCollisions(query)); return;
         case '/api/policy': json(response, 200, service.getPolicy()); return;
         case '/api/requests': json(response, 200, service.listRequests(query)); return;
+        case '/api/health':
         case '/health': json(response, 200, service.health()); return;
+        case '/api/outbox': json(response, 200, service.listOutbox(query)); return;
         case '/api/projects': json(response, 200, service.listProjects()); return;
         case '/api/tasks': json(response, 200, service.listTasks(query)); return;
         case '/api/decisions': json(response, 200, service.listDecisions(query)); return;
@@ -234,6 +236,17 @@ export function createKernelApiServer(options: KernelApiOptions) {
       return;
     }
     if (method === 'POST') {
+      if (path === '/api/outbox/replay-dead') {
+        const body = await readBody(request);
+        json(response, 200, service.replayDead(body === undefined ? {} : object(body)));
+        return;
+      }
+      const replay = /^\/api\/outbox\/(\d+)\/replay$/.exec(path);
+      if (replay) {
+        request.resume();
+        json(response, 200, service.replayOutbox(integer(replay[1], 'id', 1)));
+        return;
+      }
       if (path === '/api/autopilot/trigger') {
         const body = await readBody(request);
         json(response, 200, service.triggerAutopilot(body === undefined ? {} : object(body)));

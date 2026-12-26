@@ -5,6 +5,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { vacuumInto, type BackupVerification } from './backup.js';
 import { appendEvent, queryEvents, type EventInput, type EventQuery, type LedgerEvent } from './events.js';
 import { migrate } from './migrations.js';
+import { writeTransaction } from './transaction.js';
+import { OutboxStore, notificationType } from '../outbox/store.js';
 
 const busyTimeoutMs = 5000;
 const walRetrySignal = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
@@ -56,8 +58,9 @@ export class Ledger {
   readonly path: string;
   readonly db: DatabaseSync;
   readonly docsDir: string;
+  readonly outbox: OutboxStore;
 
-  constructor(path: string, docsDir?: string) {
+  constructor(path: string, docsDir?: string, env: NodeJS.ProcessEnv = process.env) {
     const isMemory = isMemoryDatabasePath(path);
     this.path = isMemory ? path.trim() : resolve(path);
     this.docsDir = resolveDocsDir(this.path, docsDir);
@@ -76,6 +79,7 @@ export class Ledger {
       if (!isMemory) enableWal(this.db, this.path);
       this.db.exec('PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;');
       migrate(this.db);
+      this.outbox = new OutboxStore(this.db, env);
     } catch (error) {
       this.db.close();
       throw error;
@@ -87,7 +91,13 @@ export class Ledger {
   }
 
   appendEvent(input: EventInput): LedgerEvent {
-    return appendEvent(this.db, input);
+    const type = this.outbox.enabled && input.taskId && notificationType(input);
+    if (!type) return appendEvent(this.db, input);
+    return writeTransaction(this.db, () => {
+      const event = appendEvent(this.db, input);
+      this.outbox.enqueue(event, type);
+      return event;
+    });
   }
 
   queryEvents(query?: EventQuery): LedgerEvent[] {

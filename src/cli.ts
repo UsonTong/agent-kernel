@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { ObservableLedger } from './api/event-hub.js';
+import { OutboxRelay } from './outbox/relay.js';
 import { Autopilot } from './autopilot/autopilot.js';
 import { readAutopilotConfig } from './autopilot/config.js';
 import { readProjectOrigins, syncProjectBaseline } from './autopilot/origin.js';
@@ -78,7 +79,8 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   const projectOrigins = readProjectOrigins(env.KERNEL_PROJECT_ORIGINS);
   const targets = hostTargets(env);
   const docsDir = resolveDocsDir(dbPath, env.KERNEL_PROJECT_DOCS_DIR, env);
-  const ledger = new ObservableLedger(dbPath, docsDir);
+  const ledger = new ObservableLedger(dbPath, docsDir, env);
+  const outboxRelay = new OutboxRelay(ledger.outbox, env);
   const policyStore = new PolicyStore(explicitNative ? nativeConfig.policyPath : env.KERNEL_POLICY_PATH);
   const processRegistry = new ProcessRegistry();
   const limits = {
@@ -144,7 +146,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
     closed ??= (async () => {
       try {
         // The autopilot mailbox terminal stays open so a restarted kernel can keep reading its workers' mail.
-        const results = await Promise.allSettled([api.close(), reconciler.stop(), autopilot?.stop()]);
+        const results = await Promise.allSettled([api.close(), reconciler.stop(), autopilot?.stop(), outboxRelay.stop()]);
         const errors = results.flatMap((result) => result.status === 'rejected' ? [result.reason] : []);
         if (errors.length) throw new AggregateError(errors, 'Agent kernel shutdown did not complete cleanly');
       } finally { ledger.close(); }
@@ -153,6 +155,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   };
   try {
     const address = await api.listen();
+    outboxRelay.start();
     void reconciler.start().catch(onError);
     autopilot?.start();
     return { address, stop, autopilotProjects: startupSummary };
