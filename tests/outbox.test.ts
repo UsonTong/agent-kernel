@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -260,7 +261,7 @@ test('jittered retries stop at six, configuration errors go straight to dead and
 });
 
 test('absolute Orca shim works in an empty PATH, cleans files and distinguishes path and command failures', async t => {
-  const { root } = fixture(t);
+  const { root, state, add, run, outbox, logs } = fixture(t);
   const binDir = join(root, 'Programs', 'orca', 'resources', 'bin');
   mkdirSync(binDir, { recursive: true });
   const script = join(root, 'inspect.cjs');
@@ -271,6 +272,7 @@ test('absolute Orca shim works in an empty PATH, cleans files and distinguishes 
     "fs.writeFileSync('received.json', JSON.stringify({ path: process.env.PATH, args: process.argv.slice(2),",
     "  body: fs.readFileSync(file, 'utf8'), file }));",
     "if (process.env.FAIL) { console.error(process.env.FAIL); process.exitCode = 1; }",
+    "if (process.env.FAIL_OUT) { console.log(process.env.FAIL_OUT); process.exitCode = 1; }",
     "if (process.env.SLOW) setTimeout(() => {}, 500);",
   ].join('\n'));
   writeFileSync(shim, process.platform === 'win32'
@@ -286,10 +288,13 @@ test('absolute Orca shim works in an empty PATH, cleans files and distinguishes 
   await sendNotification(message, child, root);
   const result = receipt();
   assert.equal(result.path ?? '', '');
-  assert.deepEqual(result.args, ['orchestration', 'send', '--to', message.target, '--type', 'handoff',
+  assert.deepEqual(result.args, ['orchestration', 'send', '--from', 'agent-kernel', '--to', message.target, '--type', 'handoff',
     '--subject', message.subject, '--body-file', result.file]);
   assert.equal(result.body, message.body);
   assert.ok(!existsSync(result.file));
+  await sendNotification(message, { ...child, KERNEL_NOTIFY_FROM: ' demo-sender ' }, root);
+  assert.deepEqual(receipt().args.slice(2, 4), ['--from', 'demo-sender']);
+  await assert.rejects(sendNotification(message, { ...child, KERNEL_NOTIFY_FROM: '--bad' }, root), { code: 'CONFIG_ERROR' });
   const missing = join(root, 'missing');
   await assert.rejects(sendNotification(message, { ...child, KERNEL_ORCA_BIN: missing }, root), { code: 'ENOENT_BINARY' });
   await assert.rejects(sendNotification(message, child, missing), { code: 'ENOENT_CWD' });
@@ -301,4 +306,21 @@ test('absolute Orca shim works in an empty PATH, cleans files and distinguishes 
     assert.ok(!existsSync(receipt().file));
   }
   await assert.rejects(sendNotification(message, { ...child, SLOW: '1' }, root, 100), { code: 'TIMEOUT' });
+  await assert.rejects(sendNotification(message, { ...child, FAIL_OUT: 'fallback\nignored' }, root),
+    { code: 'EXIT_NONZERO', message: /fallback$/ });
+
+  const marker = randomUUID();
+  const FAIL = `error: no_active_sender_terminal: missing sender ${marker} ${join(root, 'private file')}\nignored`;
+  state.completeDirectTask(add('diagnostic'), { nowMs: start });
+  const relay = run(() => sendNotification(message, { ...child, KERNEL_TOKEN: marker, FAIL, FAIL_OUT: 'ignored' }, root));
+  await tick();
+  await relay.stop();
+  const { lastError, lastErrorCode } = outbox.summary();
+  assert.equal(lastErrorCode, 'NO_ACTIVE_SENDER_TERMINAL');
+  assert.match(String(lastError), /no_active_sender_terminal: missing sender \[redacted\] \[redacted\]$/);
+  assert.equal(logs[0]?.lastError, lastError);
+  assert.equal(logs[0]?.level, 'error');
+  assert.ok(!JSON.stringify(logs).includes(marker));
+  await assert.rejects(sendNotification(message, { ...child, FAIL: 'failure ' + 'x '.repeat(200) }, root),
+    (error: DeliveryError) => error.code === 'EXIT_NONZERO' && error.message.length === 240);
 });

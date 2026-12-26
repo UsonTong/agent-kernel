@@ -16,6 +16,8 @@
 
 ## 通知积压与死信重放（ADR-19）
 
+计划任务通过 `--from` 显式指定发送端，默认 `agent-kernel`，可用 `KERNEL_NOTIFY_FROM` 覆盖。遇 `NO_ACTIVE_SENDER_TERMINAL` 时检查发送端配置，修复后重放死信。非零退出时，`lastError` 和错误日志保留脱敏后的首行摘要，优先读取标准错误，最多 240 字符。
+
 1. 升级前按下节备份并确认完整性为 `ok`。v8 不回填旧任务或旧决策。切换时停用旧轮询转发器，避免重复通知。服务环境中设置 `KERNEL_NOTIFY_TARGET`（示例 `bot:demo`）。目标为空或 `KERNEL_OUTBOX_ENABLED=false` 时暂停入队和发送，已有记录保留。重新启用后继续处理积压，既有记录沿用入队目标。
 2. 通过已鉴权客户端检查 `GET /api/health` 或 `GET /health` 的 `outbox`。核对 `enabled`、`pendingCount`、`sendingCount`、`deadCount`、`lastSuccessAt`。若 `oldestPendingAgeMs` 持续增长，查 `GET /api/outbox?status=pending,sending,dead&limit=50`（默认 50，最多 200），按 `entityKey` 找最早未完成的 ID。
 3. `pending` 等待首发或退避，`sending` 持有租约。默认超过 90 秒（`KERNEL_OUTBOX_LEASE_MS`）按 `LEASE_TIMEOUT` 回收，未耗尽尝试次数时立即重排。成功为 `sent`，发前判定过时为 `superseded`。可重试故障依次等待 10 秒、30 秒、2 分钟、5 分钟，此后保持 5 分钟，均有上下 20% 抖动。第 6 次失败或配置错误进入 `dead`。

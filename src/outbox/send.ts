@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import { resolveOrcaBin } from '../runtime/windows-native.js';
 
 export interface Notification {
@@ -12,6 +13,7 @@ export interface Notification {
 }
 
 const diagnostics = {
+  NO_ACTIVE_SENDER_TERMINAL: '无法识别 Orca 发送端',
   INVALID_TARGET: '通知目标无效',
   CONFIG_ERROR: '通知参数或配置无效',
   ENOENT_BINARY: '找不到 Orca 可执行文件',
@@ -23,9 +25,19 @@ const diagnostics = {
 };
 
 export class DeliveryError extends Error {
-  constructor(readonly code: keyof typeof diagnostics) {
-    super(diagnostics[code]);
+  constructor(readonly code: keyof typeof diagnostics, detail = '') {
+    super((diagnostics[code] + (detail ? '：' + detail : '')).slice(0, 240));
   }
+}
+
+function firstDiagnostic(output: string, secret?: string) {
+  const line = stripVTControlCharacters(output).trim().split(/[\r\n\u2028\u2029]/, 1)[0] ?? '';
+  // Mask before truncating. Paths and credentials can include spaces, so discard the remaining suffix.
+  return (secret ? line.replaceAll(secret, '[redacted]') : line)
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
+    .replace(/\b(?:bearer|[\w-]{0,64}(?:token|password|secret|api[_-]?key|authorization))\b["']?[:= ].*$/i, '[redacted]')
+    .replace(/(?:[a-z]:|~|\.\.?)?[\\/].*$/i, '[redacted]')
+    .replace(/\b[A-Za-z0-9_-]{32,}\b/g, '[redacted]');
 }
 
 function checkPaths(bin: string, cwd: string) {
@@ -40,7 +52,9 @@ export async function sendNotification(message: Notification, env = process.env,
   const bin = /[\\/]/.test(command) ? resolve(command) : command;
   checkPaths(bin, cwd);
   const file = join(cwd, 'kernel-notify-' + randomUUID() + '.txt');
-  const args = ['orchestration', 'send', '--to', target, '--type', 'handoff', '--subject', subject, '--body-file', file];
+  const from = env.KERNEL_NOTIFY_FROM?.trim() || 'agent-kernel';
+  if (!/^[\p{L}\p{N}_][\p{L}\p{M}\p{N}_.:-]*$/u.test(from)) throw new DeliveryError('CONFIG_ERROR');
+  const args = ['orchestration', 'send', '--from', from, '--to', target, '--type', 'handoff', '--subject', subject, '--body-file', file];
   const batch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin);
   if (batch && [bin, ...args].some(arg => /["%\r\n\0]/.test(arg))) throw new DeliveryError('CONFIG_ERROR');
   const executable = batch ? env.ComSpec || join(env.SystemRoot || process.env.SystemRoot!, 'System32', 'cmd.exe') : bin;
@@ -58,14 +72,14 @@ export async function sendNotification(message: Notification, env = process.env,
         if (expired) { reject(new DeliveryError('TIMEOUT')); return; }
         if (!error) { accept(); return; }
         const diagnostic = stderr + '\n' + stdout;
-        // Never persist child output, command lines, paths or environment values in the ledger or logs.
         const code = error.code === 'ENOENT' ? (existsSync(cwd) ? 'ENOENT_BINARY' : 'ENOENT_CWD')
           : error.killed ? 'TIMEOUT'
+          : /no_active_sender_terminal/i.test(diagnostic) ? 'NO_ACTIVE_SENDER_TERMINAL'
           : /invalid[ _-]target|unknown target/i.test(diagnostic) ? 'INVALID_TARGET'
           : /invalid[ _-]argument|config_error|unknown option/i.test(diagnostic) ? 'CONFIG_ERROR'
           : error.code === 'ECONNREFUSED' || /ECONNREFUSED|connection refused/i.test(diagnostic) ? 'ECONNREFUSED'
           : 'EXIT_NONZERO';
-        reject(new DeliveryError(code));
+        reject(new DeliveryError(code, typeof error.code === 'number' ? firstDiagnostic(diagnostic, secret) : ''));
       });
       // Killing cmd alone leaves the actual CLI running, potentially sending after a timeout.
       const timer = batch ? setTimeout(() => {

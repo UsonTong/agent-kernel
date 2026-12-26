@@ -1536,9 +1536,10 @@ export class Autopilot {
         pendingDecisionId } : {}),
     };
     const origin = this.options.projectOrigins?.get(task.projectId);
+    const nativeRepo = task.executionEnvironment === 'win-native' && this.isLocalEnvironment(task.executionEnvironment);
     let completed = false;
     try {
-      if (origin && evidence.fastPath !== 'read_only') {
+      if ((origin || nativeRepo) && evidence.fastPath !== 'read_only') {
         await deliverVerifiedBranch(origin, task.repoPath, task.taskId, headCommit, (publish) =>
           this.state.completeVerifiedTask(task.taskId, executionResult, summary, this.credentials(task), () => ({ ...publish() })),
         this.options.tempRoot);

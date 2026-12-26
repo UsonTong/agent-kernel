@@ -138,19 +138,23 @@ export async function readSyncedProjectBaseline(repo: string, integrationBranch:
   });
 }
 
-/** Imports verified objects, then lets the caller publish under the task's current lease. */
-export async function deliverVerifiedBranch<T>(origin: ProjectOrigin, mirror: string, taskId: string, commit: string,
+/** Native projects already hold the verified objects. Publish under the same lease in either case. */
+export async function deliverVerifiedBranch<T>(origin: ProjectOrigin | undefined, mirror: string, taskId: string, commit: string,
   settle: (publish: () => BranchDelivery) => T, tempRoot?: string): Promise<T> {
-  const delivery = { repoPath: origin.repoPath, branch: `kernel/${taskId}`, commit };
+  const delivery = { repoPath: origin?.repoPath ?? mirror, branch: `kernel/${taskId}`, commit };
+  const target = origin?.gitDir ?? mirror;
+  // Pin the native repository root so Git cannot discover an enclosing repository.
+  const options = origin ? bare : ['--git-dir=.git'];
   const ref = `refs/heads/${delivery.branch}`;
   let settling = false;
   try {
     return await withKernelGit(tempRoot, async (git) => {
-      await git.run(origin.gitDir, [...bare, 'check-ref-format', ref]);
-      await fetchCommit(git, origin.gitDir, bare, mirror, commit);
+      if (!isAbsolute(target) || !oidPattern.test(commit)) throw new Error('Invalid delivery path or commit');
+      await git.run(target, [...options, 'check-ref-format', ref]);
+      if (origin) await fetchCommit(git, target, options, mirror, commit);
       settling = true;
       return settle(() => {
-        try { createBranch(git, origin.gitDir, bare, ref, commit); }
+        try { createBranch(git, target, options, ref, commit); }
         catch (error) { throw new BranchDeliveryError(delivery, error); }
         return delivery;
       });

@@ -684,9 +684,17 @@ test('rejects sensitive configuration outright and redispatches on the owner rew
   assert.ok(retry.spec?.includes('sensitive_paths'));
 });
 
-test('delivers the reviewed commit only after the owner accepts its Windows test checklist', async (t) => {
-  const f = fixture(t);
-  const { repoPath, projectOrigins } = makeOrigin(f.root, f.repo);
+test('delivers the reviewed commit only after the owner accepts its Windows test checklist',
+  t => checkExternalDelivery(t, 'wsl-local'));
+
+test('win-native delivers the approved pending commit to a local branch with only repoPath configured',
+  t => checkExternalDelivery(t, 'win-native'));
+
+async function checkExternalDelivery(t: TestContext, localEnvironment: 'wsl-local' | 'win-native') {
+  const f = fixture(t, { localEnvironment });
+  f.ledger.db.prepare("UPDATE projects SET execution_environment=? WHERE id='p1'").run(localEnvironment);
+  const { repoPath, projectOrigins } = localEnvironment === 'win-native'
+    ? { repoPath: f.repo, projectOrigins: new Map() } : makeOrigin(f.root, f.repo);
   f.service.updateProjectContract('p1', { verifyCommand: 'node --test', contract: {
     commands: [{ file: process.execPath, args: ['--test', 'tests/app.test.mjs'] }],
     protectedPaths: ['tests'], externalVerification: ['Run Android JUnit on Windows.'],
@@ -722,8 +730,10 @@ test('delivers the reviewed commit only after the owner accepts its Windows test
   assert.equal(result.pendingDecisionId, card!.id);
   assert.equal(git(repoPath, 'rev-parse', 'refs/heads/kernel/windows-check'), commit);
   assert.equal(git(repoPath, 'rev-parse', 'HEAD'), f.baseCommit);
+  assert.equal(git(repoPath, 'rev-parse', 'refs/heads/main'), f.baseCommit);
+  assert.ok(!f.events('windows-check').includes('task.delivery_failed'));
   assert.equal(f.orca.authorStarts().length, 1);
-});
+}
 
 test('turns a worker question into a decision card and relays the answer to that worker', async (t) => {
   const f = fixture(t);

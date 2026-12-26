@@ -112,12 +112,13 @@ export class OutboxRelay {
       if (message) await this.send(message);
     } catch (error) {
       const failure = error instanceof DeliveryError ? error : new DeliveryError('SEND_ERROR');
-      const dead = row.attempts >= row.maxAttempts || ['INVALID_TARGET', 'CONFIG_ERROR'].includes(failure.code);
+      const dead = row.attempts >= row.maxAttempts
+        || ['INVALID_TARGET', 'CONFIG_ERROR', 'NO_ACTIVE_SENDER_TERMINAL'].includes(failure.code);
       const now = this.clock();
       const delay = [10_000, 30_000, 120_000][row.attempts - 1] ?? 300_000;
       const retryAt = dead ? null : now + Math.round(delay * (0.8 + 0.4 * Math.random()));
       const result = this.store.fail(row, failure.code, failure.message, now, retryAt);
-      this.error(failure.code, result ?? { id: row.id, stale: true });
+      this.error(failure.code, { ...(result ?? { id: row.id, stale: true }), lastError: failure.message });
       return;
     }
     this.store.finish(row, message ? 'sent' : 'superseded', this.clock());
