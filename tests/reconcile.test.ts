@@ -658,4 +658,51 @@ test('an old dispatch that cannot stop from stop_unknown is only attempted once 
   }
   assert.deepEqual(orca.stopped, ['ctx_old']);
   assert.deepEqual(orca.released, []);
+  assert.equal(f.state.getTask('old').leaseOwner, 'next');
+  assert.equal(f.ledger.db.prepare("SELECT status FROM executions WHERE id='old-attempt'").get()?.status, 'reconciled_lost');
+});
+
+test('orphan cleanup stops a refused ready worker once and retires unreleasable dispatches without touching live leases', async t => {
+  const f = fixture(t);
+  const orca = new FixtureOrca();
+  for (const id of ['ready', 'unknown', 'refused', 'gone', 'released', 'current']) {
+    f.task(id);
+    const lease = f.state.claimTask(id, 'owner', id === 'unknown' ? 5 : 1000, 1);
+    const credentials = { ownerId: 'owner', fencingToken: lease.fencingToken, nowMs: 2 };
+    f.state.transitionTask(id, 'running', credentials);
+    f.state.recordExecution(id, { id, provider: 'codex', dispatchId: id, startedAt: 2, summary: { keep: true },
+      status: ['unknown', 'current'].includes(id) ? 'running' : 'reconciled_lost' }, credentials);
+    if (!['unknown', 'current'].includes(id)) f.state.transitionTask(id, 'failed', credentials);
+    orca.workers.set(id, { dispatchId: id, state: id === 'current' ? 'live' : 'exited', terminalState: 'reclaimable' });
+  }
+  const calls: string[] = [];
+  orca.stopWorker = async id => { calls.push('stop ' + id); return true; };
+  orca.releaseWorker = async id => {
+    calls.push('release ' + id);
+    if (id === 'ready' && calls.includes('stop ready')) return true;
+    if (id === 'gone') throw new Error('Dispatch not found');
+    if (id === 'released') throw new Error('Worker already released');
+    const status = id === 'unknown' ? 'stop_unknown' : 'ready';
+    throw new Error(`Dispatch is ${status}; only a settled worker can release. Use worker-stop to cancel an active worker. private detail`);
+  };
+  const run = () => new Reconciler(f.ledger, orca, { clock: () => 20, tempRoot: f.scratch }).tick();
+  const first = await run();
+  assert.deepEqual(first.errors, []);
+  assert.deepEqual(first.cleanedWorkers, ['ready']);
+  assert.deepEqual(first.settledExecutions, ['unknown']);
+  assert.deepEqual((await run()).errors, []);
+  for (const id of ['ready', 'refused']) assert.deepEqual(calls.filter(call => call.endsWith(' ' + id)),
+    ['release ' + id, 'stop ' + id, 'release ' + id]);
+  for (const id of ['unknown', 'gone', 'released']) assert.deepEqual(calls.filter(call => call.endsWith(' ' + id)), ['release ' + id]);
+  assert.ok(!calls.some(call => call.includes('current')));
+  assert.equal(f.state.getTask('current').status, 'running');
+  assert.equal(f.state.getTask('unknown').status, 'queued');
+  const lost = f.ledger.db.prepare("SELECT status,summary_json FROM executions WHERE id='unknown'").get()!;
+  assert.equal(lost.status, 'reconciled_lost');
+  assert.deepEqual(JSON.parse(String(lost.summary_json)), { keep: true, workerCleanupAbandoned: true });
+  const events = f.ledger.queryEvents();
+  const abandoned = events.filter(event => event.eventType === 'reconcile.worker_abandoned');
+  assert.deepEqual(abandoned.map(event => event.entityId).sort(), ['gone', 'refused', 'released', 'unknown']);
+  assert.doesNotMatch(JSON.stringify(events), /private detail/);
+  assert.deepEqual(events.filter(e => e.eventType === 'reconcile.cycle_completed').map(e => (e.payload as { errors: number }).errors), [0, 0]);
 });

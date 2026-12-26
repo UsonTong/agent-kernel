@@ -39,6 +39,7 @@ import { buildReworkMessage, buildWorkerBrief } from './brief.js';
 import { projectModels, readModelSettings } from './model-settings.js';
 import { BranchDeliveryError, deliverVerifiedBranch, importHostBranch, prepareTaskBase, syncProjectBaseline, type ProjectOrigin } from './origin.js';
 import { DEFAULT_REVIEWER_EXCLUDE, DEFAULT_WORKER_START_TIMEOUT_MS } from './config.js';
+import { defaultNetworkRetryDelays, isTransientNetworkEscalation, networkRetry } from './network-retry.js';
 import { resolveProjectList, type AutopilotProjectList } from './projects.js';
 import { applySameProviderNotice, createOrcaReviewer, type ReviewContext, type ReviewSettlementInfo } from './reviewer.js';
 import { allowsReadOnlyDelivery, parseTaskSpec, type TaskSpec } from './spec.js';
@@ -96,6 +97,7 @@ export interface AutopilotOptions {
   reviewReader?: string;
   workerStartTimeoutMs?: number;
   workerStallMs?: number;
+  networkRetryDelaysMs?: readonly number[];
   maxConsecutiveReconcileLost?: number;
   plannerMaxStallRetries?: number;
   maxAutomaticRetries?: number;
@@ -252,6 +254,7 @@ export class Autopilot {
   private readonly intervalMs: number;
   private readonly modelSettingsWatchDebounceMs: number;
   private readonly workerStartTimeoutMs: number;
+  private readonly retryDelays: readonly number[];
   private readonly budget: ProviderBudget | undefined;
   private readonly inflight = new Map<string, Promise<void>>();
   private readonly repoIds = new Map<string, string>();
@@ -273,6 +276,7 @@ export class Autopilot {
     this.intervalMs = options.intervalMs ?? 20_000;
     this.modelSettingsWatchDebounceMs = options.modelSettingsWatchDebounceMs ?? DEFAULT_MODEL_SETTINGS_WATCH_DEBOUNCE_MS;
     this.workerStartTimeoutMs = options.workerStartTimeoutMs ?? DEFAULT_WORKER_START_TIMEOUT_MS;
+    this.retryDelays = options.networkRetryDelaysMs?.slice(0, 3) ?? defaultNetworkRetryDelays;
     if (!Number.isSafeInteger(this.intervalMs) || this.intervalMs < 10 || this.intervalMs > 3_600_000) {
       throw new RangeError('Invalid autopilot interval');
     }
@@ -793,6 +797,7 @@ export class Autopilot {
         const orca = this.client(row.executionEnvironment);
         target = orca.showWorker
           ? (await observeDispatch(orca, row.dispatchId, row.runId)).worker.dispatchId : row.dispatchId;
+        if (!this.state.isOrphanWorker(row, target, this.clock())) return;
         if (this.ledger.db.prepare(`SELECT 1 FROM events WHERE task_id=? AND entity_type='dispatch' AND entity_id=?
           AND event_type='reconcile.orphan_stop_unknown' LIMIT 1`).get(row.taskId, target)) return;
         await orca.stopWorker(target);
@@ -1673,7 +1678,9 @@ export class Autopilot {
             handled += 1;
           }
         }
-        if (worker && !this.inflight.has(taskId)) await this.checkProgress(execution, worker);
+        if (this.inflight.has(taskId)) return;
+        if (worker) await this.checkProgress(execution, worker);
+        if (worker || !this.client(execution.executionEnvironment).showWorker) await this.retryNetwork(execution, worker);
       } catch (error) {
         // One unreachable worker must not starve the other runs.
         this.options.onError?.(error);
@@ -1687,8 +1694,10 @@ export class Autopilot {
   }
 
   private lastWorkerProgressAt(execution: ExecutionRow): number {
-    const row = this.ledger.db.prepare(`SELECT ts FROM events WHERE task_id=? AND fencing_token=? AND (
-      (event_type='execution.progress' AND entity_id=?) OR event_type IN ('task.dispatched','task.rework_requested','execution.handed_on')
+    const row = this.ledger.db.prepare(`SELECT CASE WHEN event_type='execution.network_retry_scheduled'
+      THEN json_extract(payload_json,'$.nextRetryAt') ELSE ts END AS ts FROM events WHERE task_id=? AND fencing_token=? AND (
+      (entity_id=? AND event_type IN ('execution.progress','execution.network_retry_scheduled','execution.network_retry_sent'))
+      OR event_type IN ('task.dispatched','task.rework_requested','execution.handed_on')
       OR (event_type='decision.applied' AND json_extract(payload_json,'$.action')='relayed'))
       ORDER BY seq DESC LIMIT 1`).get(execution.taskId, execution.executionToken, execution.executionId);
     return Number(row?.ts ?? execution.startedAt);
@@ -1715,9 +1724,9 @@ export class Autopilot {
       || ['succeeded', 'failed', 'stopped', 'cancelled', 'missing', 'lost'].includes(String(worker.state))) return;
     const orca = this.client(execution.executionEnvironment);
     const sample = await this.sampleProgress(orca, dispatchId, worker);
-    const idle = this.state.observeWorker(taskId, executionId, dispatchId, sample.fingerprint, this.credentials(task), sample.evidence,
-      this.lastWorkerProgressAt(execution));
-    if (idle < this.workerStallMs() && !sample.rateLimited) return;
+    const since = this.lastWorkerProgressAt(execution);
+    const idle = this.state.observeWorker(taskId, executionId, dispatchId, sample.fingerprint, this.credentials(task), sample.evidence, since);
+    if (Math.min(idle, this.clock() - since) < this.workerStallMs() && !sample.rateLimited) return;
 
     // Recheck identity, output, mail and the lease immediately before stopping a live writer.
     const latest = await this.followAuthor(execution);
@@ -1763,10 +1772,79 @@ export class Autopilot {
         outcome: typeof event.payload.outcome === 'string' ? event.payload.outcome : null, stopReason: event.stopReason ?? null } }).ts;
   }
 
+  private ownsWorker(execution: ExecutionRow): boolean {
+    return Boolean(this.ledger.db.prepare(`SELECT 1 FROM executions e JOIN tasks t ON t.id=e.task_id
+      WHERE e.id=? AND e.task_id=? AND e.dispatch_id=? AND e.fencing_token=? AND e.status='running' AND e.finished_at IS NULL
+      AND t.fencing_token=e.fencing_token AND t.status='running' AND t.lease_owner=? AND t.lease_expires_at>?`)
+      .get(execution.executionId, execution.taskId, execution.dispatchId, execution.executionToken, this.ownerId, this.clock()));
+  }
+
+  private scheduleNetworkRetry(execution: ExecutionRow, messageId: string, attempt: number): void {
+    const ts = this.clock();
+    this.ledger.appendEvent({ ts, entityType: 'execution', entityId: execution.executionId, taskId: execution.taskId,
+      fencingToken: execution.executionToken, eventType: 'execution.network_retry_scheduled',
+      payload: { dispatchId: execution.dispatchId, messageId, attempt, maxAttempts: this.retryDelays.length,
+        nextRetryAt: ts + this.retryDelays[attempt - 1]! } });
+  }
+
+  private async retryNetwork(execution: ExecutionRow, worker?: OrcaRecord): Promise<void> {
+    const retry = networkRetry(this.ledger, execution);
+    if (!retry || retry.nextRetryAt === null || retry.nextRetryAt > this.clock()) return;
+    const { taskId, executionToken, executionId } = execution;
+    const dispatchId = execution.dispatchId!;
+    const { attempt, messageId } = retry;
+    if (!this.ownsWorker(execution) || this.pendingDecision(taskId, executionToken)) return;
+    if (this.workerClosed(worker)) return this.openNetworkDecision(execution, messageId, '网络瞬断后工位已关闭');
+    try {
+      await this.client(execution.executionEnvironment).sendToDispatch(dispatchId, '网络瞬断后继续任务',
+        '检测到刚才发生上游网络瞬断，请直接从当前断点继续完成剩余任务并汇报结果。', 'handoff');
+    } catch {
+      if (!this.ownsWorker(execution) || networkRetry(this.ledger, execution)?.messageId !== messageId) return;
+      if (attempt < this.retryDelays.length) return this.scheduleNetworkRetry(execution, messageId, attempt + 1);
+      return this.openNetworkDecision(execution, messageId, '网络瞬断后多次发送续跑消息失败');
+    }
+    this.ledger.appendEvent({ ts: this.clock(), entityType: 'execution', entityId: executionId, taskId,
+      fencingToken: executionToken, eventType: 'execution.network_retry_sent',
+      payload: { dispatchId, messageId, attempt, maxAttempts: this.retryDelays.length, nextRetryAt: null } });
+  }
+
+  private workerClosed(worker?: OrcaRecord): boolean {
+    return worker?.stage === 'settled' || worker?.terminalState === 'released'
+      || ['succeeded', 'failed', 'stopped', 'cancelled', 'missing', 'lost', 'stop_unknown', 'closed'].includes(String(worker?.state));
+  }
+
+  private openNetworkDecision(execution: ExecutionRow, messageId: string, reason: string): void {
+    const task = this.task(execution.taskId);
+    this.state.openTaskQuestion(task.taskId, { id: `ask-${messageId}`, kind: 'worker_escalation',
+      title: `[${task.projectName}] worker 请求处理：${task.title}`.slice(0, 300),
+      contextMd: `任务 ${task.taskId} 的工位 ${execution.dispatchId}：${reason}。`,
+      question: '请确认后续处理方式。', options: [], recommendedOption: null,
+      details: { messageId, dispatchId: execution.dispatchId } }, this.credentials(task));
+  }
+
   private async handleMessage(task: TaskRow, execution: ExecutionRow, event: OrcaWorkerEvent, workerRow?: OrcaRecord): Promise<void> {
     const credentials = this.credentials(task);
     const text = [event.subject, event.body].filter(Boolean).join('\n');
-    if (event.type === 'question' || (event.type === 'escalation' && !event.stopReason
+    if (event.dispatchId === execution.dispatchId && isTransientNetworkEscalation(event) && !this.workerClosed(workerRow)
+      && !this.pendingDecision(task.taskId, execution.executionToken)) {
+      const previous = networkRetry(this.ledger, execution);
+      const attempt = (previous?.attempt ?? 0) + 1;
+      if (previous?.nextRetryAt != null || attempt <= this.retryDelays.length) {
+        // Baseline the stopped worker before scheduling. Its first observation isn't recovery.
+        if (workerRow && previous?.nextRetryAt == null) {
+          const sample = await this.sampleProgress(this.client(execution.executionEnvironment), event.dispatchId, workerRow);
+          this.state.observeWorker(task.taskId, execution.executionId, event.dispatchId, sample.fingerprint, this.credentials(task), sample.evidence);
+        }
+        writeTransaction(this.ledger.db, () => {
+          if (!this.ownsWorker(execution)) return;
+          this.receive(task, event);
+          if (previous?.nextRetryAt == null) this.scheduleNetworkRetry(execution, event.id, attempt);
+        });
+        return;
+      }
+    }
+    if (event.type === 'question' || (event.type === 'escalation' && /worker stopped on an error without reporting|dispatch (?:is |remains )?(?:still )?open|closed as failed/i.test(text))
+      || (event.type === 'escalation' && !event.stopReason
       && classifyFailure({ provider: execution.provider, message: text, nowMs: credentials.nowMs! }).category === 'unknown')) {
       const options = Array.isArray(event.payload.options) ? event.payload.options.filter((item): item is string => typeof item === 'string') : [];
       const kind = event.type === 'question' ? 'worker_question' : 'worker_escalation';

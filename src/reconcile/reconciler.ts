@@ -9,7 +9,8 @@ import { TaskStateMachine } from '../state/state-machine.js';
 import type { TaskStatus } from '../state/status.js';
 import { followDispatch } from '../orca/observation.js';
 import type { ObservedWorker, ReconcileOrca } from './orca.js';
-import { isStopUnknown } from '../orca/runner.js';
+import { OrcaCommandError } from '../orca/runner.js';
+import { networkRetry } from '../autopilot/network-retry.js';
 import { pruneOrphanTempDirs } from '../runtime/temp-directories.js';
 import { pruneManagedWorktrees, type TerminateWorkspaceProcessesOptions } from './worktree-cleanup.js';
 
@@ -54,9 +55,18 @@ type TaskRow = { taskId: string; repoPath: string; defaultBranch: string; status
 type ExecutionRow = TaskRow & { executionEnvironment: string; executionId: string; dispatchId: string; executionToken: number; runId: string | null;
   worktreePath: string | null; baseCommit: string | null; wipCommit: string | null };
 
-const terminal = new Set<TaskStatus>(['done', 'failed', 'cancelled']);
 const oid = /^(?:[a-f\d]{40}|[a-f\d]{64})$/i;
 const finishedTerminals = new Set(['reclaimable', 'release_pending', 'retained', 'release_unknown']);
+
+function cleanupFailure(error: unknown) {
+  const text = error instanceof Error ? error.message : String(error);
+  const code = error instanceof OrcaCommandError ? error.code : '';
+  if (code === 'stop_unknown' || /\bstop_unknown\b/i.test(text)) return 'stop_unknown';
+  if (code === 'already_released' || /\balready[ _]released\b/i.test(text)) return 'already_released';
+  if (/^(?:(?:dispatch|worker)_)?not_found$/.test(code) || /^(?:not found)$|\b(?:worker|dispatch)\b.*\bnot found\b/i.test(text)) return 'not_found';
+  if (/only a settled worker can release/i.test(text) && /\b(?:ready|active|running|starting)\b/i.test(text.split(';')[0]!)) return 'active';
+  return undefined;
+}
 
 function verifiedHead(task: TaskRow): string | null {
   if (task.verdict !== 'verified' || !task.verdictEvidence) return null;
@@ -163,10 +173,11 @@ export class Reconciler {
       SELECT e.execution_environment AS executionEnvironment,e.id AS executionId,e.dispatch_id AS dispatchId,e.orca_run_id AS runId,e.fencing_token AS executionToken,e.worktree_path AS worktreePath,
         e.base_commit AS baseCommit,e.wip_commit AS wipCommit,t.id AS taskId,t.verdict,t.verdict_evidence_json AS verdictEvidence,
         t.status,t.fencing_token AS fencingToken,p.repo_path AS repoPath,p.default_branch AS defaultBranch,e.status AS executionStatus,
-        json_extract(t.spec_json,'$.kind') AS kind, json_extract(e.summary_json,'$.workspaceKind') AS workspaceKind
+        json_extract(t.spec_json,'$.kind') AS kind, json_extract(e.summary_json,'$.workspaceKind') AS workspaceKind,
+        json_extract(e.summary_json,'$.workerCleanupAbandoned') AS abandoned
       FROM executions e JOIN tasks t ON t.id=e.task_id JOIN projects p ON p.id=t.project_id
       WHERE e.dispatch_id IS NOT NULL ORDER BY e.started_at,e.id
-    `).all() as unknown as (ExecutionRow & { executionStatus: string; kind: string | null; workspaceKind: string | null })[];
+    `).all() as unknown as (ExecutionRow & { executionStatus: string; kind: string | null; workspaceKind: string | null; abandoned: number | null })[];
     // Historical records from a different runtime remain in the ledger after cutover.
     const configured = known.filter(row => row.executionEnvironment === this.localEnvironment
       || this.options.targets?.has(row.executionEnvironment));
@@ -193,6 +204,10 @@ export class Reconciler {
       try {
         const orca = this.client(execution.executionEnvironment);
         let worker = inventories.get(execution.executionEnvironment)?.get(dispatchId);
+        if (execution.abandoned) {
+          if (execution.worktreePath && worker?.state !== 'exited') liveWorktrees.add(execution.worktreePath);
+          continue;
+        }
         if (active) {
           const chain = await followDispatch(dispatchId, (id) => orca.inspectWorker(id), execution.runId);
           worker = chain.worker;
@@ -217,9 +232,18 @@ export class Reconciler {
         if (current.status === 'verifying' && current.fencingToken === executionToken && execution.runId) continue;
         const probe = execution.kind === 'read_only_probe';
         if (probe && current.fencingToken === executionToken && (current.leaseExpiresAt ?? 0) > now) continue;
-        const orphan = terminal.has(current.status) || current.fencingToken > executionToken;
-        if (!probe && orphan && (worker.state === 'live' || (worker.state === 'exited' && finishedTerminals.has(worker.terminalState ?? '')))) {
-          if (await this.cleanOrphan(execution, worker)) {
+        const orphan = this.state.isOrphanWorker(execution, worker.dispatchId, this.clock());
+        if (!orphan && active && current.status === 'running' && current.fencingToken === executionToken
+          && (worker.dispatchState === 'ready' || networkRetry(this.ledger, execution)?.nextRetryAt != null)) continue;
+        if (!probe && orphan && (worker.state === 'live' || worker.dispatchState === 'ready' || worker.terminalState === 'ready'
+          || worker.dispatchState === 'stop_unknown' || worker.terminalState === 'stop_unknown'
+          || (worker.state === 'exited' && finishedTerminals.has(worker.terminalState ?? '')))) {
+          const result = await this.cleanOrphan(execution, worker);
+          if (result === 'abandoned') {
+            if (active) report.settledExecutions.push(executionId);
+            continue;
+          }
+          if (result === 'cleaned') {
             report.cleanedWorkers.push(dispatchId);
             worker = { ...worker, state: 'exited' };
           }
@@ -271,29 +295,43 @@ export class Reconciler {
     return target.orca;
   }
 
-  private async cleanOrphan(execution: ExecutionRow, worker: ObservedWorker): Promise<boolean> {
-    const recorded = this.ledger.db.prepare(`SELECT 1 FROM events WHERE entity_type='dispatch' AND entity_id=?
-      AND task_id=? AND event_type='reconcile.orphan_worker_cleaned' LIMIT 1`).get(worker.dispatchId, execution.taskId);
-    if (recorded) return false;
-    if (worker.state === 'live') {
-      const stopUnknown = this.ledger.db.prepare(`SELECT 1 FROM events WHERE entity_type='dispatch' AND entity_id=?
-        AND task_id=? AND event_type='reconcile.orphan_stop_unknown' LIMIT 1`).get(worker.dispatchId, execution.taskId);
-      if (stopUnknown) return false;
-      try {
-        if (!(await this.client(execution.executionEnvironment).stopWorker(worker.dispatchId))) return false;
-      } catch (error) {
-        if (!isStopUnknown(error)) throw error;
-        this.ledger.appendEvent({ entityType: 'dispatch', entityId: worker.dispatchId, taskId: execution.taskId,
-          fencingToken: execution.executionToken, ts: this.clock(), eventType: 'reconcile.orphan_stop_unknown',
-          payload: { executionId: execution.executionId } });
-        return false;
+  private async cleanOrphan(execution: ExecutionRow, worker: ObservedWorker): Promise<'cleaned' | 'abandoned' | undefined> {
+    const { dispatchId } = worker;
+    const client = this.client(execution.executionEnvironment);
+    const previous = this.ledger.db.prepare(`SELECT event_type AS type FROM events WHERE entity_type='dispatch' AND entity_id=?
+      AND task_id=? AND event_type IN ('reconcile.orphan_worker_cleaned','reconcile.orphan_stop_unknown')
+      ORDER BY seq DESC LIMIT 1`).get(dispatchId, execution.taskId);
+    if (previous?.type === 'reconcile.orphan_worker_cleaned') return;
+    const abandon = (reason: 'stop_unknown' | 'not_found' | 'already_released' | 'release_after_stop') =>
+      this.state.abandonWorker(execution, dispatchId, reason, this.clock()) ? 'abandoned' : undefined;
+    if (previous || worker.dispatchState === 'stop_unknown' || worker.terminalState === 'stop_unknown') return abandon('stop_unknown');
+    const orphan = () => this.state.isOrphanWorker(execution, dispatchId, this.clock());
+    let needsStop = worker.state === 'live';
+    let stopped = false;
+    try {
+      if (!needsStop) {
+        try {
+          if (!await client.releaseWorker(dispatchId)) return;
+        } catch (error) {
+          if (cleanupFailure(error) !== 'active') throw error;
+          needsStop = true;
+        }
       }
+      if (needsStop) {
+        if (!orphan() || !await client.stopWorker(dispatchId) || !orphan()) return;
+        stopped = true;
+        if (!await client.releaseWorker(dispatchId)) return abandon('release_after_stop');
+      }
+    } catch (error) {
+      const reason = cleanupFailure(error);
+      if (reason && reason !== 'active') return abandon(reason);
+      if (stopped) return abandon('release_after_stop');
+      throw error;
     }
-    if (!(await this.client(execution.executionEnvironment).releaseWorker(worker.dispatchId))) return false;
-    this.ledger.appendEvent({ entityType: 'dispatch', entityId: worker.dispatchId, taskId: execution.taskId,
+    this.ledger.appendEvent({ entityType: 'dispatch', entityId: dispatchId, taskId: execution.taskId,
       fencingToken: execution.executionToken, ts: this.clock(), eventType: 'reconcile.orphan_worker_cleaned',
-      payload: { executionId: execution.executionId, dispatchId: worker.dispatchId } });
-    return true;
+      payload: { executionId: execution.executionId, dispatchId } });
+    return 'cleaned';
   }
 
   private async inspectLost(execution: ExecutionRow): Promise<{ completed: boolean; git: JsonValue }> {

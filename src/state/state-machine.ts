@@ -412,6 +412,36 @@ export class TaskStateMachine {
     });
   }
 
+  /** Recheck after Orca I/O. Never stop an adopted dispatch or a writer under a current lease. */
+  isOrphanWorker(row: { executionId: string; taskId: string; executionToken: number; dispatchId: string },
+    target: string, nowMs: number): boolean {
+    return Boolean(this.ledger.db.prepare(`SELECT 1 FROM executions e JOIN tasks t ON t.id=e.task_id
+      WHERE e.id=? AND e.task_id=? AND e.fencing_token=? AND e.dispatch_id=?
+        AND json_extract(e.summary_json,'$.workerCleanupAbandoned') IS NOT 1
+        AND (e.fencing_token<t.fencing_token OR (e.fencing_token=t.fencing_token AND
+          (t.lease_expires_at IS NULL OR t.lease_expires_at<=?)))
+        AND NOT EXISTS (SELECT 1 FROM executions other WHERE other.execution_environment=e.execution_environment
+          AND other.dispatch_id=? AND other.id<>e.id)`)
+      .get(row.executionId, row.taskId, row.executionToken, row.dispatchId, nowMs, target));
+  }
+
+  abandonWorker(row: { executionId: string; taskId: string; executionToken: number; dispatchId: string },
+    target: string, reason: 'stop_unknown' | 'not_found' | 'already_released' | 'release_after_stop', nowMs: number): boolean {
+    return writeTransaction(this.ledger.db, () => {
+      if (!this.isOrphanWorker(row, target, timestamp(nowMs))) return false;
+      this.ledger.db.prepare(`UPDATE executions SET
+        status=CASE WHEN status IN ('starting','running') THEN 'reconciled_lost' ELSE status END,
+        finished_at=CASE WHEN status IN ('starting','running') THEN COALESCE(finished_at,?) ELSE finished_at END,
+        failure_class=CASE WHEN status IN ('starting','running') THEN 'unknown' ELSE failure_class END,
+        summary_json=json_set(CASE WHEN json_type(summary_json)='object' THEN summary_json ELSE '{}' END,
+          '$.workerCleanupAbandoned', json('true')) WHERE id=?`).run(nowMs, row.executionId);
+      this.ledger.appendEvent({ ts: nowMs, entityType: 'dispatch', entityId: target, taskId: row.taskId,
+        fencingToken: row.executionToken, eventType: 'reconcile.worker_abandoned',
+        payload: { executionId: row.executionId, dispatchId: target, reason } });
+      return true;
+    });
+  }
+
   /** Kernel-only settlement after the exact dispatch was confirmed missing or exited. */
   reconcileLostExecution(observed: { taskId: string; executionId: string; fencingToken: number; dispatchId: string },
     outcome: 'reconciled_lost' | 'completed', evidence: JsonValue, nowMs: number): boolean {

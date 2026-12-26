@@ -6,6 +6,7 @@ export interface ObservedWorker {
   dispatchId: string;
   state: 'live' | 'exited' | 'missing' | 'unknown';
   terminalState?: string;
+  dispatchState?: string;
   handedOnTo?: string;
   runId?: string;
   followUpOf?: string;
@@ -23,11 +24,13 @@ function worker(row: OrcaRecord, expected?: string): ObservedWorker | undefined 
   const dispatchId = string(row.dispatchId);
   if (!dispatchId || (expected && dispatchId !== expected)) return undefined;
   const terminalState = string(row.terminalState);
+  const dispatchState = string(row.state);
   const state = row.liveness === 'live' ? 'live' : row.liveness === 'exited' || terminalState === 'released' ? 'exited' : 'unknown';
   const handedOnTo = successor(row);
   const runId = string(row.runId);
   const followUpOf = string(row.followUpOf);
   return { dispatchId, state, ...(terminalState ? { terminalState } : {}), ...(handedOnTo ? { handedOnTo } : {}),
+    ...(dispatchState ? { dispatchState } : {}),
     ...(runId ? { runId } : {}), ...(followUpOf ? { followUpOf } : {}) };
 }
 
@@ -72,15 +75,20 @@ export class OrcaReconcileClient implements ReconcileOrca {
   async stopWorker(dispatchId: string): Promise<boolean> {
     const reply = await this.adapter.stopWorker(dispatchId);
     if (reply.dispatchId !== dispatchId) return false;
+    if (reply.state === 'stop_unknown') throw new OrcaCommandError('stop_unknown', 'Worker stop_unknown');
     if (reply.state === 'stopped' || reply.processAction === 'closed_agent_terminal') return true;
     const status = await this.inspectWorker(dispatchId);
+    if (status.dispatchState === 'stop_unknown') throw new OrcaCommandError('stop_unknown', 'Worker stop_unknown');
     return status.state === 'exited' || status.state === 'missing';
   }
 
   async releaseWorker(dispatchId: string): Promise<boolean> {
     const reply = await this.adapter.releaseWorker(dispatchId);
-    return (reply.dispatchId === undefined || reply.dispatchId === dispatchId)
-      && (reply.state === 'released' || reply.state === 'already_released');
+    if (reply.dispatchId !== undefined && reply.dispatchId !== dispatchId) return false;
+    if (reply.state === 'already_released' || reply.state === 'stop_unknown' || reply.state === 'not_found') {
+      throw new OrcaCommandError(reply.state, reply.state);
+    }
+    return reply.state === 'released';
   }
 
   removeWorktree(selector: string, options: { force: boolean; deleteBranch: boolean }): Promise<unknown> {

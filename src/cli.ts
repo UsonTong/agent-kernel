@@ -114,6 +114,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
         ...(process.platform === 'linux' && userInfo().username === 'kernel' ? { reviewReader: env.KERNEL_REVIEW_READER ?? 'agent' } : {}),
         ...(nativeConfig.modelSettingsPath ? { modelSettingsPath: nativeConfig.modelSettingsPath } : {}),
         workerStartTimeoutMs: config.workerStartTimeoutMs, workerStallMs: config.workerStallMs, reviewTimeoutMs: config.reviewTimeoutMs, reviewerProviders: config.reviewerProviders,
+        networkRetryDelaysMs: config.networkRetryDelaysMs,
         maxConsecutiveReconcileLost: config.maxConsecutiveReconcileLost, plannerMaxStallRetries: config.plannerMaxStallRetries,
         reviewerExclude: config.reviewerExclude, allowSameProviderReviewFallback: config.allowSameProviderReviewFallback,
         ...limits,

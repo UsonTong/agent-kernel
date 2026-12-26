@@ -45,6 +45,8 @@ Orca 邮箱重建后，适配器按邮箱缓存 Run 绑定拒绝，直接从目�
 - 实时模型设置可选 `xhigh`。Orca 明确拒收该 effort 时，`OrcaAdapter` 降为 `high` 重试一次。
 - 任务连续失联回收默认 3 次挂卡，继续重试须明确清零；Planner 同轮连续失败或卡顿默认 3 次结案。
 - 代码和 Scratch worker 默认 20 分钟无进度即停止续租，核对 Orca 身份、回执和进度后执行 stall 止损。
+- ADR-18 仅对明确仍开放的上游网络瞬断按 2、5、15 分钟轻推。Autopilot 从事件恢复计划，等待时续租，到期复核执行、租约和 dispatch。非空进度指纹变化取消待发消息并清零次数，耗尽后再断网或连续发送失败转 `worker_escalation`。
+- 对账器只清理失去有效租约的旧工位。释放遇 `ready` 时先停止再释放一次。`stop_unknown` 或停止后仍无法释放时，状态机标记 `workerCleanupAbandoned`，将残留运行记录修正为 `reconciled_lost`，保留新执行和任务状态。
 
 ## ADR-14 双车道验货与急诊派发
 

@@ -9,6 +9,11 @@
 5. 若排查受管 `ak-*` 工作树清理失败或周期调和报错，直接查看 `reconcile.cycle_completed` 事件中的 `terminatedOrphanProcesses` 与截断脱敏后的 `errorSamples`（最多前 5 条），核对是否有残留预览/构建进程占用目录句柄。
 6. 若 Planner 提示项目文档目录或 `PROFILE.md` / `STATE.md` / `DECISIONS.md` 不可用：未显式配置 `KERNEL_PROJECT_DOCS_DIR` 时，项目文档根目录默认跟随 `KERNEL_DATA_DIR/projects`（否则跟随 `dirname(dbPath)/projects`，在 Windows 原生默认落到 `%LOCALAPPDATA%\agent-kernel\projects`），首次读写会自动创建缺失目录与极简三件套模板；若仍报错，优先排查目标路径是否存在符号链接、同名目录或异常权限。
 
+### 瞬断与孤儿工位（ADR-18）
+
+- 按 dispatch 核对 `execution.network_retry_scheduled` 的 `attempt`、`nextRetryAt` 和 `execution.network_retry_sent`。默认依次等待 2、5、15 分钟，`KERNEL_NETWORK_RETRY_DELAYS_MS` 可指定 1 至 3 个逗号分隔的正整数毫秒值。等待期间避免手动重复轻推。认证、地区、额度、审批、业务提问和编译测试失败均不自动轻推。
+- 核对 `reconcile.orphan_worker_cleaned` 与 `reconcile.worker_abandoned` 的执行编号，再查下轮 `reconcile.cycle_completed.errors`。放弃清理仅表示停止自动重试，`stop_unknown` 仍需人工确认进程是否退出。若错误数仍非零，按 `errorSamples` 排查其他故障。
+
 ## SQLite 备份、恢复和补采
 
 生产账本默认位于 `%LOCALAPPDATA%\agent-kernel\ledger.sqlite`。变更 schema 前先用 SQLite 一致性快照备份。运行中的账本使用 WAL，直接复制主文件可能漏掉已提交事务。构建后从仓库根目录执行，先为备份和恢复目标准备独立目录。

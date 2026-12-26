@@ -6,6 +6,7 @@ import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { KernelApiService } from '../src/api/service.js';
 import { sampleWorker } from '../src/orca/observation.js';
+import { isTransientNetworkEscalation } from '../src/autopilot/network-retry.js';
 import { readExecutionHealth } from '../src/state/execution-health.js';
 import { readProjectOrigins, syncProjectBaseline } from '../src/autopilot/origin.js';
 import {
@@ -1141,6 +1142,121 @@ function observed(f: ReturnType<typeof fixture>) {
 }
 
 const balanceWarning = '⚠ Insufficient account balance';
+
+const networkStop = 'Worker stopped on an error without reporting. There was a network issue connecting to the server, please try again. The Dispatch is still open.';
+
+test('only explicit, recoverable upstream network escalations qualify for retries', () => {
+  const matches = (body: string, patch: Partial<OrcaWorkerEvent> = {}) => isTransientNetworkEscalation({
+    id: 'mail', type: 'escalation', dispatchId: 'ctx', subject: 'Worker stopped on an error without reporting',
+    body, stopReason: undefined, payload: {}, ...patch,
+  });
+  for (const fault of ['network issue connecting to the server', 'fetch failed', 'ECONNRESET', 'ETIMEDOUT',
+    'ECONNREFUSED', 'socket hang up', 'EAI_AGAIN', 'network error', 'service temporarily unavailable',
+    'HTTP 502', '503 Service Unavailable', '504 Gateway Timeout']) {
+    assert.ok(matches(`${fault}. The Dispatch is still open.`), fault);
+  }
+  for (const refusal of ['User location is not supported', '401', '403', 'invalid_api_key', 'quota', 'billing', 'HTTP 429',
+    '审批被拒', '红线拦截', 'permission denied', 'Build failed', 'tests failed', '编译失败', '是否继续？',
+    'Which account should I use?', 'The Dispatch was closed as failed']) {
+    assert.ok(!matches(networkStop + ' ' + refusal), refusal);
+  }
+  assert.ok(!matches('fetch failed'));
+  assert.ok(!matches('Task 502. The Dispatch is still open.'));
+  assert.ok(!matches(networkStop, { type: 'question' }));
+  assert.ok(!matches(networkStop, { stopReason: 'lost' }));
+  assert.ok(!matches(networkStop, { payload: { statusCode: 401 } }));
+  assert.deepEqual(readAutopilotConfig({ KERNEL_NETWORK_RETRY_DELAYS_MS: '1000, 2000,3000' }).networkRetryDelaysMs,
+    [1000, 2000, 3000]);
+  for (const raw of ['0', '1,,3', '1,2,3,4']) assert.throws(() => readAutopilotConfig({ KERNEL_NETWORK_RETRY_DELAYS_MS: raw }));
+});
+
+test('network retries persist through restarts, renew leases during backoff and escalate the fourth failure', async t => {
+  let now = Date.now() + 60_000;
+  const f = fixture(t, { clock: () => now, workerStallMs: 30_000, leaseDurationMs: 120_000 });
+  const { orca } = observed(f);
+  f.enqueue('network');
+  const loop = f.make(orca);
+  await pass(loop);
+  const delays = [120_000, 300_000, 900_000];
+  for (const [index, delayMs] of delays.entries()) {
+    const messageId = orca.post('ctx_1', 'escalation', networkStop, { stopReason: 'error' });
+    await pass(loop);
+    const scheduled = f.ledger.queryEvents({ taskId: 'network' }).filter(e => e.eventType === 'execution.network_retry_scheduled');
+    assert.equal(scheduled.length, index + 1);
+    assert.deepEqual(scheduled.at(-1)?.payload, {
+      dispatchId: 'ctx_1', messageId, attempt: index + 1, maxAttempts: 3, nextRetryAt: now + delayMs,
+    });
+    for (let elapsed = 60_000; elapsed < delayMs; elapsed += 60_000) {
+      now += 60_000;
+      await pass(loop);
+      assert.equal(orca.sent.length, index);
+      assert.equal(f.status('network').status, 'running');
+    }
+    now += 60_000;
+    await pass(f.make(orca));
+    assert.equal(orca.sent.length, index + 1);
+    assert.match(orca.sent[index]!.body, /断点继续/);
+    assert.equal(orca.sent[index]!.dispatchId, 'ctx_1');
+    assert.equal(f.events('network').filter(e => e === 'execution.network_retry_sent').length, index + 1);
+    assert.ok(!f.events('network').includes('decision.opened'));
+  }
+  orca.post('ctx_1', 'escalation', networkStop);
+  await pass(loop);
+  await pass(loop);
+  assert.deepEqual(orca.stopped, []);
+  assert.deepEqual((f.service.listDecisions({}) as unknown as { kind: string }[]).map(card => card.kind), ['worker_escalation']);
+  assert.equal(orca.sent.length, 3);
+});
+
+test('new worker progress cancels pending network mail and resets the attempt budget', async t => {
+  let now = Date.now() + 60_000;
+  const f = fixture(t, { clock: () => now, networkRetryDelaysMs: [1000, 2000, 3000] });
+  const { orca, setOutput } = observed(f);
+  const loop = f.make(orca);
+  f.enqueue('resume');
+  await pass(loop);
+  orca.post('ctx_1', 'escalation', networkStop);
+  await pass(loop);
+  now += 1000;
+  await pass(loop);
+  orca.post('ctx_1', 'escalation', networkStop);
+  await pass(loop);
+  setOutput('Compiled next module');
+  now += 2000;
+  await pass(loop);
+  assert.equal(orca.sent.length, 1);
+  orca.post('ctx_1', 'escalation', networkStop);
+  await pass(loop);
+  const scheduled = f.ledger.queryEvents({ taskId: 'resume' }).filter(e => e.eventType === 'execution.network_retry_scheduled');
+  assert.deepEqual(scheduled.map(e => (e.payload as { attempt: number }).attempt), [1, 2, 1]);
+  now += 1000;
+  orca.post('ctx_1', 'escalation', networkStop + ' User location is not supported. HTTP 401');
+  await pass(loop);
+  assert.equal(orca.sent.length, 1);
+  assert.deepEqual((f.service.listDecisions({}) as unknown as { kind: string }[]).map(card => card.kind), ['worker_escalation']);
+});
+
+test('unsuccessful network sends consume the retry budget and open one decision on the original mail', async t => {
+  let now = Date.now() + 60_000;
+  const f = fixture(t, { clock: () => now, networkRetryDelaysMs: [1000, 2000, 3000] });
+  let attempts = 0;
+  f.orca.sendToDispatch = async () => { attempts++; throw new Error('transport unavailable'); };
+  const loop = f.make();
+  f.enqueue('send-failure');
+  await pass(loop);
+  const messageId = f.orca.post('ctx_1', 'escalation', networkStop);
+  await pass(loop);
+  for (const ms of [1000, 2000, 3000, 4000]) {
+    now += ms;
+    await pass(loop);
+  }
+  assert.equal(attempts, 3);
+  assert.equal(f.events('send-failure').filter(e => e === 'decision.opened').length, 1);
+  assert.ok(!f.events('send-failure').includes('execution.network_retry_sent'));
+  f.service.answerDecision('ask-' + messageId, { answer: 'continue' });
+  await pass(loop);
+  assert.equal(f.orca.replies[0]?.messageId, messageId);
+});
 
 test('diagnostic collection excludes prompt and tool echoes even if the terminal contains a warning', async () => {
   const sample = (role: string, type: string) => sampleWorker({
