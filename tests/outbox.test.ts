@@ -107,7 +107,7 @@ test('outbox follows outer rollback, nested savepoints, atomic insert failures a
   assert.deepEqual(rows().map(r => r.event_type), ['decision.opened', 'task.failed']);
 });
 
-test('terminal events, circuits and human cards use stable IDs, exclude intermediate waves and allow joins and express', t => {
+test('only completion filters intermediate waves and children, with exceptions for joins and express', t => {
   const { ledger, state, add, rows, claim } = fixture(t);
   state.completeDirectTask(add('root'), { summary: { report: 'a'.repeat(5000) } });
   state.closeTask(add('bad'), 'failed', 'failed');
@@ -115,7 +115,7 @@ test('terminal events, circuits and human cards use stable IDs, exclude intermed
   state.completeDirectTask(add('wave-zero', { waveRole: 'intermediate' }));
   state.completeDirectTask(add('join', { waveRole: 'join' }, 'root'));
   state.completeDirectTask(add('urgent', { lane: 'express' }, 'root'));
-  state.escalateTask('mid', card('ignore'), claim(add('mid', { waveRole: 'intermediate' }, 'root')));
+  state.escalateTask('mid', card('mid-card'), claim(add('mid', { waveRole: 'intermediate' }, 'root')));
   const lease = claim(add('circuit'));
   writeTransaction(ledger.db, () => {
     ledger.appendEvent({ entityType: 'provider', entityId: 'demo', taskId: 'circuit', eventType: 'circuit.tripped' });
@@ -126,6 +126,7 @@ test('terminal events, circuits and human cards use stable IDs, exclude intermed
   }
   assert.deepEqual(rows().map(r => r.dedupe_key), [
     'task.completed:root:home', 'task.failed:bad:home', 'task.completed:join:home', 'task.completed:urgent:home',
+    'decision.opened:mid-card:home',
     'task.circuit_broken:circuit:home', 'decision.opened:c1:home', 'decision.opened:verification_failed:home',
     'decision.opened:verification_external_pending:home', 'decision.opened:worker_ask:home',
   ]);
@@ -136,6 +137,54 @@ test('terminal events, circuits and human cards use stable IDs, exclude intermed
     assert.ok(String(row.payload_json).length < 100);
   }
 });
+
+for (const scope of ['intermediate root', 'fanout child']) {
+  test(`${scope} wakes the relay for blocking events, deduplicates and rechecks open cards`, async t => {
+    const { state, ledger, add, claim, rows, run } = fixture(t);
+    const parent = scope === 'fanout child' ? add('parent') : undefined;
+    const create = (id: string) => add(id, parent ? {} : { waveRole: 'intermediate' }, parent);
+    const sent: string[] = [];
+    run(async m => { sent.push(m.body); });
+    await tick(); // Drain the startup scan so delivery requires a post-commit wakeup.
+
+    writeTransaction(ledger.db, () => {
+      for (const kind of ['worker_question', 'worker_escalation', 'verification_failed']) {
+        const lease = claim(create(kind));
+        const decision = card('card-' + kind, kind);
+        if (kind === 'worker_question') state.openTaskQuestion(kind, decision, lease);
+        else state.escalateTask(kind, decision, lease);
+        ledger.appendEvent({ entityType: 'decision', entityId: decision.id, taskId: kind, eventType: 'decision.opened' });
+      }
+      state.transitionTask('failed', 'failed', claim(create('failed')));
+      ledger.appendEvent({ entityType: 'task', entityId: 'failed', taskId: 'failed', eventType: 'task.failed' });
+      const lease = claim(create('circuit'));
+      ledger.appendEvent({ entityType: 'provider', entityId: 'demo', taskId: 'circuit', eventType: 'circuit.tripped',
+        payload: { category: 'test-fault' } });
+      state.escalateTask('circuit', card('trip', 'circuit_tripped'), lease);
+      state.openTaskQuestion('stale', card('answered'), claim(create('stale')));
+      ledger.appendEvent({ entityType: 'decision', entityId: 'missing', taskId: 'stale', eventType: 'decision.opened' });
+    });
+    assert.deepEqual(rows().map(r => r.dedupe_key), [
+      'decision.opened:card-worker_question:home', 'decision.opened:card-worker_escalation:home',
+      'decision.opened:card-verification_failed:home', 'task.failed:failed:home', 'task.circuit_broken:circuit:home',
+      'decision.opened:trip:home', 'decision.opened:answered:home',
+    ]);
+    new KernelApiService(ledger).answerDecision('answered', { answer: '继续' });
+    await tick();
+    const delivered = rows();
+    assert.deepEqual(delivered.map(r => r.status), ['sent', 'sent', 'sent', 'sent', 'sent', 'sent', 'superseded']);
+    assert.equal(sent.length, 6);
+    for (const row of delivered.slice(0, 6)) {
+      const body = sent.find(text => text.includes('事件ID: ' + row.event_id));
+      assert.ok(body && body.includes(`任务：${row.task_id} · 任务-${row.task_id}`));
+      if (row.decision_id) assert.ok(body.includes(`决策：${row.decision_id}\n问题：要继续吗？\n1. 继续\n2. 暂停`));
+      else assert.match(body, /提交：无\n验收：暂无结论\n报告：无/);
+    }
+    const circuit = sent.filter(body => body.includes('任务：circuit'));
+    assert.match(circuit[0]!, /任务触发熔断[\s\S]+原因：test-fault/);
+    assert.match(circuit[1]!, /决策：trip/);
+  });
+}
 
 test('claims serialize each task across sending and backoff while other tasks are delivered in parallel', async t => {
   const { state, add, claim, rows, run } = fixture(t);

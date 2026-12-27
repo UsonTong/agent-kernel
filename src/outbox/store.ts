@@ -53,12 +53,12 @@ export class OutboxStore {
         (event_id, entity_key, event_type, target, dedupe_key, task_id, project_id, decision_id,
          title, payload_json, next_attempt_at, created_at)
       SELECT ?, id, ?, ?, ?, id, project_id, ?, title, json_object('seq', ?), ?, ?
-      FROM tasks WHERE id=? AND (
+      FROM tasks WHERE id=? AND (? != 'task.completed' OR
         json_extract(spec_json,'$.lane')='express' OR json_extract(spec_json,'$.waveRole')='join'
         OR (fanout_parent_id IS NULL AND coalesce(json_extract(spec_json,'$.waveRole'),'')!='intermediate'))
         AND (? IS NULL OR EXISTS (SELECT 1 FROM decision_cards WHERE id=? AND task_id=tasks.id AND status='open'))`)
       .run(event.eventId, type, this.target, `${type}:${decision ?? event.taskId}:home`, decision,
-        event.seq, now, now, event.taskId, decision, decision);
+        event.seq, now, now, event.taskId, type, decision, decision);
     if (result.changes) afterCommit(this.db, this.notify);
   }
 
