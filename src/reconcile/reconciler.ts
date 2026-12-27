@@ -1,5 +1,6 @@
 import type { HostRunner } from '../orca/windows.js';
 import { realpathSync } from 'node:fs';
+import { join } from 'node:path';
 import type { JsonValue } from '../ledger/events.js';
 import type { Ledger } from '../ledger/ledger.js';
 import { withKernelGit, type KernelGit } from '../handoff/git.js';
@@ -12,6 +13,8 @@ import type { ObservedWorker, ReconcileOrca } from './orca.js';
 import { OrcaCommandError } from '../orca/runner.js';
 import { networkRetry } from '../autopilot/network-retry.js';
 import { pruneOrphanTempDirs } from '../runtime/temp-directories.js';
+import { DEFAULT_SCRATCH_RETENTION_MS } from '../runtime/windows-native.js';
+import { pruneScratchDirs } from './scratch-cleanup.js';
 import { pruneManagedWorktrees, type TerminateWorkspaceProcessesOptions } from './worktree-cleanup.js';
 
 export type ReconcileReason = 'periodic' | 'wake_from_sleep' | 'startup';
@@ -31,6 +34,9 @@ export interface ReconcilerOptions {
   maxConsecutiveReconcileLost?: number;
   clock?: () => number;
   tempRoot?: string;
+  scratchRoot?: string;
+  dataDir?: string;
+  scratchRetentionMs?: number;
   kernelStartedAtMs?: number;
   tempDirGraceMs?: number;
   processCleanup?: TerminateWorkspaceProcessesOptions;
@@ -47,6 +53,9 @@ export interface ReconcileReport {
   prunedWorktrees: string[];
   terminatedOrphanProcesses: number;
   prunedTempDirs: number;
+  prunedScratchDirs: number;
+  scratchPruneErrors: number;
+  scratchHideErrors: number;
   errors: { subject: string; message: string }[];
 }
 
@@ -83,6 +92,7 @@ export class Reconciler {
   private readonly wakeThresholdMs: number;
   private readonly kernelStartedAtMs: number;
   private readonly tempDirGraceMs: number;
+  private readonly scratchRetentionMs: number;
   private previousTick: number | undefined;
   private timer: NodeJS.Timeout | undefined;
   private active: Promise<ReconcileReport> | undefined;
@@ -95,6 +105,8 @@ export class Reconciler {
     this.clock = options.clock ?? Date.now;
     this.kernelStartedAtMs = options.kernelStartedAtMs ?? this.clock();
     this.tempDirGraceMs = options.tempDirGraceMs ?? 60 * 60_000;
+    this.scratchRetentionMs = options.scratchRetentionMs ?? DEFAULT_SCRATCH_RETENTION_MS;
+    if (!Number.isSafeInteger(this.scratchRetentionMs) || this.scratchRetentionMs < 0) throw new RangeError('Invalid scratch retention');
     if (!Number.isSafeInteger(this.intervalMs) || this.intervalMs < 1 || this.intervalMs > 2_147_483_647
       || !Number.isSafeInteger(this.wakeThresholdMs) || this.wakeThresholdMs < 1) throw new RangeError('Invalid reconciliation interval');
     if (!Number.isSafeInteger(this.tempDirGraceMs) || this.tempDirGraceMs < 0) throw new RangeError('Invalid temp directory grace period');
@@ -139,7 +151,8 @@ export class Reconciler {
 
   private async run(reason: ReconcileReason, now: number, tempCutoff: number): Promise<ReconcileReport> {
     const report: ReconcileReport = { reason, reclaimed: this.state.reclaimExpiredLeases(now).map(({ id }) => id),
-      recoveredMerges: [], settledExecutions: [], cleanedWorkers: [], prunedWorktrees: [], terminatedOrphanProcesses: 0, prunedTempDirs: 0, errors: [] };
+      recoveredMerges: [], settledExecutions: [], cleanedWorkers: [], prunedWorktrees: [], terminatedOrphanProcesses: 0,
+      prunedTempDirs: 0, prunedScratchDirs: 0, scratchPruneErrors: 0, scratchHideErrors: 0, errors: [] };
     const token = process.env.KERNEL_TOKEN;
     const reportError = (subject: string, error: unknown): void => {
       const message = error instanceof Error ? error.message : String(error);
@@ -148,7 +161,9 @@ export class Reconciler {
         message: (token ? message.replaceAll(token, '[redacted]') : message).slice(0, 1200),
       });
     };
-    report.prunedTempDirs = await pruneOrphanTempDirs(this.options.tempRoot, tempCutoff, error => reportError('temp_prune', error));
+    const scratchRoots = [this.options.scratchRoot, this.options.dataDir && join(this.options.dataDir, 'scratch')]
+      .filter((root): root is string => Boolean(root));
+    report.prunedTempDirs = await pruneOrphanTempDirs(this.options.tempRoot, tempCutoff, error => reportError('temp_prune', error), scratchRoots);
     if (report.prunedTempDirs > 0) {
       this.ledger.appendEvent({ ts: this.clock(), entityType: 'kernel', entityId: 'reconciler',
         eventType: 'reconcile.temp_pruned', payload: { reason, count: report.prunedTempDirs } });
@@ -199,7 +214,10 @@ export class Reconciler {
     const liveWorktrees = new Set<string>();
     for (const execution of configured) {
       const { dispatchId, executionId, taskId, executionToken } = execution;
-      if (duplicates.has(execution.executionEnvironment + '/' + dispatchId)) continue;
+      if (duplicates.has(execution.executionEnvironment + '/' + dispatchId)) {
+        if (execution.worktreePath) liveWorktrees.add(execution.worktreePath);
+        continue;
+      }
       const active = execution.executionStatus === 'starting' || execution.executionStatus === 'running';
       try {
         const orca = this.client(execution.executionEnvironment);
@@ -278,11 +296,21 @@ export class Reconciler {
     } catch (error) {
       reportError('worktree_prune', error);
     }
+    if (scratchRoots.length) {
+      const pruneError = (error: unknown) => { report.scratchPruneErrors++; reportError('scratch_prune', error); };
+      const hideError = (error: unknown) => { report.scratchHideErrors++; reportError('scratch_hide', error); };
+      try {
+        const removed = await pruneScratchDirs(this.ledger, scratchRoots, now - this.scratchRetentionMs, liveWorktrees, pruneError);
+        report.prunedScratchDirs = removed.length;
+        if (removed.length) await this.orca.hideScratchFolders?.(removed, hideError).catch(hideError);
+      } catch (error) { pruneError(error); }
+    }
     this.ledger.appendEvent({ ts: this.clock(), entityType: 'kernel', entityId: 'reconciler', eventType: 'reconcile.cycle_completed',
       payload: { reason, reclaimed: report.reclaimed.length, recoveredMerges: report.recoveredMerges.length,
         settledExecutions: report.settledExecutions.length, cleanedWorkers: report.cleanedWorkers.length,
         prunedWorktrees: report.prunedWorktrees.length, terminatedOrphanProcesses: report.terminatedOrphanProcesses,
-        prunedTempDirs: report.prunedTempDirs, errors: report.errors.length,
+        prunedTempDirs: report.prunedTempDirs, prunedScratchDirs: report.prunedScratchDirs,
+        scratchPruneErrors: report.scratchPruneErrors, scratchHideErrors: report.scratchHideErrors, errors: report.errors.length,
         ...(report.errors.length ? { errorSamples: report.errors.slice(0, 5).map(({ subject, message }) =>
           ({ subject, message: message.slice(0, 200) })) } : {}) } });
     return report;

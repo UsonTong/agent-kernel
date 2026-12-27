@@ -1,5 +1,4 @@
-import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { defaultScratchBaseDir } from '../runtime/windows-native.js';
 import type { Ledger } from '../ledger/ledger.js';
 import { writeTransaction } from '../ledger/transaction.js';
 import type { TrustMode } from '../policy/policy.js';
@@ -117,14 +116,7 @@ export function evaluateWorkflowEscalation(input: WorkflowEscalationInput): Work
   };
 }
 
-export function defaultScratchBaseDir(env: NodeJS.ProcessEnv = process.env): string {
-  if (env.KERNEL_SCRATCH_DIR?.trim()) return env.KERNEL_SCRATCH_DIR.trim();
-  if (process.platform === 'win32') {
-    const localAppData = env.LOCALAPPDATA?.trim() || join(homedir(), 'AppData', 'Local');
-    return join(localAppData, 'agent-kernel', 'scratch');
-  }
-  return join(homedir(), '.local', 'share', 'agent-kernel', 'scratch');
-}
+export { defaultScratchBaseDir };
 
 /**
  * Idempotently provisions the built-in zero-config `adhoc` project for non-Git tasks

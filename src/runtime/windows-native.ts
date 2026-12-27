@@ -12,6 +12,7 @@ export interface WindowsNativeRuntimeConfig {
   policyPath: string;
   worktreesDir: string;
   scratchDir: string;
+  scratchRetentionMs: number;
   tempRoot: string;
   modelSettingsPath: string | undefined;
   orcaBin: string;
@@ -49,6 +50,17 @@ export function defaultWindowsDataDir(env: NodeJS.ProcessEnv = process.env): str
   return join(homedir(), '.local', 'share', 'agent-kernel');
 }
 
+export function defaultScratchBaseDir(env: NodeJS.ProcessEnv = process.env): string {
+  const root = env.KERNEL_SCRATCH_ROOT?.trim();
+  if (root) return resolve(root);
+  const temp = env.KERNEL_TEMP_ROOT?.trim();
+  if (temp) return resolve(temp, 'scratch');
+  const legacy = env.KERNEL_SCRATCH_DIR?.trim();
+  return legacy ? resolve(legacy) : join(defaultWindowsDataDir(env), 'scratch');
+}
+
+export const DEFAULT_SCRATCH_RETENTION_MS = 60 * 60_000;
+
 export function defaultWindowsModelConfigPath(env: NodeJS.ProcessEnv = process.env): string | undefined {
   if (env.KERNEL_MODEL_SETTINGS_PATH?.trim()) return resolve(env.KERNEL_MODEL_SETTINGS_PATH.trim());
   const home = env.USERPROFILE?.trim() || homedir();
@@ -75,9 +87,10 @@ export function resolveWindowsNativeConfig(env: NodeJS.ProcessEnv = process.env)
   const worktreesDir = env.KERNEL_WORKTREES_DIR?.trim()
     ? resolve(env.KERNEL_WORKTREES_DIR.trim())
     : join(dataDir, 'worktrees');
-  const scratchDir = env.KERNEL_SCRATCH_DIR?.trim()
-    ? resolve(env.KERNEL_SCRATCH_DIR.trim())
-    : join(dataDir, 'scratch');
+  const retention = env.KERNEL_SCRATCH_RETENTION_MS?.trim() || String(DEFAULT_SCRATCH_RETENTION_MS);
+  if (!/^\d+$/.test(retention) || !Number.isSafeInteger(Number(retention))) {
+    throw new Error('Invalid KERNEL_SCRATCH_RETENTION_MS');
+  }
 
   const explicitNative = env.KERNEL_RUNTIME_MODE?.trim().toLowerCase() === 'windows-native';
   const defaultPort = explicitNative ? '7420' : '8787';
@@ -99,7 +112,8 @@ export function resolveWindowsNativeConfig(env: NodeJS.ProcessEnv = process.env)
     dbPath,
     policyPath,
     worktreesDir,
-    scratchDir,
+    scratchDir: defaultScratchBaseDir(env),
+    scratchRetentionMs: Number(retention),
     tempRoot: env.KERNEL_TEMP_ROOT?.trim() ? resolve(env.KERNEL_TEMP_ROOT.trim()) : tmpdir(),
     modelSettingsPath,
     orcaBin,

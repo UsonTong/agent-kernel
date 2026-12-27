@@ -9,6 +9,12 @@
 5. 若排查受管 `ak-*` 工作树清理失败或周期调和报错，直接查看 `reconcile.cycle_completed` 事件中的 `terminatedOrphanProcesses` 与截断脱敏后的 `errorSamples`（最多前 5 条），核对是否有残留预览/构建进程占用目录句柄。
 6. 若 Planner 提示项目文档目录或 `PROFILE.md` / `STATE.md` / `DECISIONS.md` 不可用：未显式配置 `KERNEL_PROJECT_DOCS_DIR` 时，项目文档根目录默认跟随 `KERNEL_DATA_DIR/projects`（否则跟随 `dirname(dbPath)/projects`，在 Windows 原生默认落到 `%LOCALAPPDATA%\agent-kernel\projects`），首次读写会自动创建缺失目录与极简三件套模板；若仍报错，优先排查目标路径是否存在符号链接、同名目录或异常权限。
 
+### adhoc 临时目录与 Orca 注册（ADR-20）
+
+1. 上线前将需长期保留的产物另存到沙箱外。已有 `KERNEL_TEMP_ROOT` 的部署无需改启动脚本，确认临时卷可写且有余量。可用 `KERNEL_SCRATCH_ROOT` 指定专用目录，避免与其他项目或验货根共用。保留期 `KERNEL_SCRATCH_RETENTION_MS` 默认 3600000，设为 0 会在下一轮对账回收符合条件的目录，启动也遵守该设置。
+2. 授权维护窗口部署已验收构建，受控重启 `AgentKernelWinV2`，核对健康状态和新派发路径。按 `reconcile.cycle_completed` 查看 `prunedScratchDirs`、`scratchPruneErrors`、`scratchHideErrors` 与 `errorSamples`。目录被占用时排查文件句柄，后续对账会重试。
+3. 先等新旧目录自动收口。对已无目录或隐藏失败的历史注册，用 `orca repo list --json` 核对完整路径、`kind=folder`、`hiddenAt` 和 ID，再确认账本已结案且没有活跃执行或工位。逐项执行 `orca repo hide --repo id:<repoId> --json`。隐藏仅改变侧栏可见性，清单仍带 `hiddenAt`。不要批量强删工作区或处理邮箱。
+
 ### 瞬断与孤儿工位（ADR-18）
 
 - 按 dispatch 核对 `execution.network_retry_scheduled` 的 `attempt`、`nextRetryAt` 和 `execution.network_retry_sent`。默认依次等待 2、5、15 分钟，`KERNEL_NETWORK_RETRY_DELAYS_MS` 可指定 1 至 3 个逗号分隔的正整数毫秒值。等待期间避免手动重复轻推。认证、地区、额度、审批、业务提问和编译测试失败均不自动轻推。

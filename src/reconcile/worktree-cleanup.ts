@@ -7,7 +7,7 @@ import { withKernelGit } from '../handoff/git.js';
 import type { TaskStatus } from '../state/status.js';
 
 export const MANAGED_WORKTREE_NAME_RE = /^ak-[0-9a-f-]{36}-\d+$/;
-const MANAGED_SCRATCH_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,31}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const MANAGED_SCRATCH_NAME_RE = /^(?:[a-z0-9][a-z0-9._-]{0,31}-)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 const TERMINAL_STATUSES = new Set<TaskStatus>(['done', 'failed', 'cancelled']);
 const FORBIDDEN_ROOTS = [
@@ -159,7 +159,7 @@ function isManagedScratchDirectory(normalized: string, isWin: boolean): boolean 
   if (parentBase !== 'scratch') return false;
   const grandParent = pathLib.dirname(parent);
   const grandParentBase = pathLib.basename(grandParent).toLowerCase();
-  return grandParentBase === 'agent-kernel' || MANAGED_SCRATCH_NAME_RE.test(base);
+  return grandParentBase === 'agent-kernel' || (base.length > 36 && MANAGED_SCRATCH_NAME_RE.test(base));
 }
 
 /**

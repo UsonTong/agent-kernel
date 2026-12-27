@@ -337,6 +337,21 @@ export class OrcaAdapter {
     await this.command(['repo', 'add', '--kind', 'folder', '--path', path]);
   }
 
+  async hideScratchFolders(paths: readonly string[], onError: (error: unknown) => void): Promise<void> {
+    if (!paths.length) return;
+    const targets = new Set(paths.map(comparableRepoPath));
+    const { repos } = await this.command(['repo', 'list']);
+    if (!Array.isArray(repos)) throw new Error('Orca repo list did not return a repo inventory');
+    for (const row of repos) {
+      const repo = record(row);
+      if (repo?.kind !== 'folder' || repo.hiddenAt != null) continue;
+      const path = string(repo.path);
+      const id = string(repo.id);
+      if (!path || !id || !targets.has(comparableRepoPath(path))) continue;
+      await this.command(['repo', 'hide', '--repo', 'id:' + id]).catch(onError);
+    }
+  }
+
   /** Reuses a mailbox terminal from an earlier kernel process when Orca still knows it. */
   async adoptMailboxTerminal(worktreeSelector: string, handle: string): Promise<boolean> {
     if (this.mailbox || this.closingMailbox) return false;

@@ -21,7 +21,13 @@ flowchart LR
     Usage --> Ledger
 ```
 
-`TaskStateMachine` 在事务内核验租约与 fencing token，并写入状态、执行、判决和事件。代码任务从独立 worktree 交付验收过的分支。跨模型审查独立于作者执行。Scratch 直出保留工作目录。账本用真实计数计算 `tokenShare` 和 `cacheHitRate`，缺失用量记为 `unavailable`。
+`TaskStateMachine` 在事务内核验租约与 fencing token，并写入状态、执行、判决和事件。代码任务从独立 worktree 交付验收过的分支。跨模型审查独立于作者执行。adhoc 直出工作目录按保留期回收。账本用真实计数计算 `tokenShare` 和 `cacheHitRate`，缺失用量记为 `unavailable`。
+
+## ADR-20 adhoc 临时工作区
+
+磁盘检查和新派发共用 `KERNEL_SCRATCH_ROOT`，未设置时用显式 `KERNEL_TEMP_ROOT` 下的 `scratch`，两者均未设置时兼容旧 `KERNEL_SCRATCH_DIR`，默认用数据目录下的 `scratch`。既有项目路径和历史执行记录不改写。先登记 `starting` 路径，再创建独立目录并注册 Orca folder。
+
+启动、周期和唤醒对账扫描当前根和数据目录下的旧根。仅当同一路径所有执行均关联已结案的 adhoc 任务、没有活跃执行或受保护工位，且任务更新时间、执行结束时间和目录修改时间均超过 `KERNEL_SCRATCH_RETENTION_MS`（默认 3600000 毫秒）才可回收。无记录时只处理 UUID 或任务短名加 UUID 的过期直属目录。跳过邮箱和根层链接，Windows 使用扩展路径，嵌套重解析点只解链。目录删除成功后按完整路径匹配 Orca folder 并按 ID 隐藏，失败单独计数。
 
 Orca 邮箱重建后，适配器按邮箱缓存 Run 绑定拒绝，直接从目标 Run 的协调者邮箱读取未读工作者消息。写信遇到明确的 Run 绑定拒绝时，临时终端接回目标 Run，完成发送或回复后关闭。
 

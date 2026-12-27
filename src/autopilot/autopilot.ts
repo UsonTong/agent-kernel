@@ -117,6 +117,7 @@ export interface AutopilotOptions {
   processRegistry?: ProcessRegistry;
   clock?: () => number;
   tempRoot?: string;
+  scratchRoot?: string;
   /** Local filesystem probe override for isolated tests. */
   diskStat?: (path: string) => { bsize: number; bavail: number };
   onError?: (error: unknown) => void;
@@ -663,7 +664,7 @@ export class Autopilot {
     const task = this.task(taskId);
     if (this.isLocalEnvironment(task.executionEnvironment)) {
       const destination = this.isDirectScratch(projectId, spec)
-        ? (projectId === ADHOC_PROJECT_ID ? task.repoPath : defaultScratchBaseDir())
+        ? this.scratchBase(task)
         : process.env.KERNEL_WORKTREES_DIR?.trim() || String(this.ledger.db.prepare(`
           SELECT e.worktree_path AS path FROM executions e JOIN tasks t ON t.id=e.task_id
           WHERE t.project_id=? AND e.execution_environment=? AND e.worktree_path IS NOT NULL
@@ -1313,6 +1314,11 @@ export class Autopilot {
     return inputs.map((input) => `Upstream task ${input.id} (${input.title})${input.branch ? `, branch ${input.branch}` : ''}${input.path ? `, workspace ${input.path}` : ''}.`);
   }
 
+  private scratchBase(task: TaskRow): string {
+    // An existing built-in project's repo_path may still point to the pre-cutover volume.
+    return this.options.scratchRoot ?? (task.projectId === ADHOC_PROJECT_ID ? task.repoPath : defaultScratchBaseDir());
+  }
+
   private async launchScratch(task: TaskRow, plan: DispatchPlan, spec: TaskSpec): Promise<void> {
     const orca = this.client(task.executionEnvironment);
     const execution: ExecutionInput = {
@@ -1323,16 +1329,20 @@ export class Autopilot {
     try {
       if (!this.isLocalEnvironment(task.executionEnvironment)) throw new Error('Scratch workspaces require a local execution environment');
       if (!orca.registerFolder) throw new Error('Orca folder registration is unavailable');
-      const { path } = await new ScratchWorkspaceProvider(task.projectId === ADHOC_PROJECT_ID ? task.repoPath : undefined).prepare({
+      const provider = new ScratchWorkspaceProvider(this.scratchBase(task));
+      const request = {
         taskId: `${slug(task.taskId).slice(0, 28)}-${randomUUID()}`, projectId: task.projectId, workspaceKind: 'scratch',
-      });
+      } as const;
+      const path = provider.pathFor(request);
       const folder = process.platform === 'win32' ? path.replaceAll('\\', '/') : path;
       const worktreeSelector = `path:${folder}`;
       const summary = { worktreeSelector, workspaceKind: 'scratch', workflowMode: 'v0_direct', effort: plan.effort ?? null };
       execution.worktreePath = path;
       execution.summary = summary;
+      // Publish the starting reference before mkdir, even with zero retention and slow Orca registration.
+      this.state.recordExecution(task.taskId, execution, credentials());
+      await provider.prepare(request);
       await orca.registerFolder(folder);
-      this.state.recordExecution(task.taskId, { ...execution, worktreePath: path, summary }, credentials());
       const worker = await orca.startWorker({
         taskId: task.taskId, fencingToken: plan.task.fencingToken, agent: plan.provider,
         ...(plan.model ? { model: plan.model } : {}), ...(plan.effort ? { effort: plan.effort } : {}),

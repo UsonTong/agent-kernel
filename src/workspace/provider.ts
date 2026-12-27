@@ -135,17 +135,21 @@ export class GitWorktreeWorkspaceProvider implements WorkspaceProvider {
 
 /**
  * First-class scratch workspace for non-coding / zero-Git tasks.
- * Preserves its directory on completion or cancellation so generated artifacts stay inspectable.
+ * The reconciler owns retention after completion or cancellation.
  */
 export class ScratchWorkspaceProvider implements WorkspaceProvider {
   readonly kind = 'scratch' as const;
 
   constructor(private readonly defaultBaseDir?: string) {}
 
-  async prepare(request: WorkspacePrepareRequest): Promise<PreparedWorkspace> {
+  pathFor(request: WorkspacePrepareRequest): string {
     const safeTask = sanitizeSegment(request.taskId);
     const baseDir = resolve(request.baseDir ?? this.defaultBaseDir ?? defaultScratchBaseDir());
-    const scratchPath = join(baseDir, safeTask);
+    return join(baseDir, safeTask);
+  }
+
+  async prepare(request: WorkspacePrepareRequest): Promise<PreparedWorkspace> {
+    const scratchPath = this.pathFor(request);
     await mkdir(scratchPath, { recursive: true });
     return {
       kind: 'scratch',

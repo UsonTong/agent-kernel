@@ -17,6 +17,7 @@ export interface ReconcileOrca {
   inspectWorker(dispatchId: string): Promise<ObservedWorker>;
   stopWorker(dispatchId: string): Promise<boolean>;
   releaseWorker(dispatchId: string): Promise<boolean>;
+  hideScratchFolders?(paths: readonly string[], onError: (error: unknown) => void): Promise<void>;
   removeWorktree?(selector: string, options: { force: boolean; deleteBranch: boolean }): Promise<unknown>;
 }
 
@@ -89,6 +90,10 @@ export class OrcaReconcileClient implements ReconcileOrca {
       throw new OrcaCommandError(reply.state, reply.state);
     }
     return reply.state === 'released';
+  }
+
+  hideScratchFolders(paths: readonly string[], onError: (error: unknown) => void): Promise<void> {
+    return this.adapter.hideScratchFolders(paths, onError);
   }
 
   removeWorktree(selector: string, options: { force: boolean; deleteBranch: boolean }): Promise<unknown> {

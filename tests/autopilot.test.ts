@@ -201,6 +201,29 @@ test('autopilot runs adhoc scratch without a Git repository or verify commands',
   assert.equal(f.ledger.db.prepare("SELECT count(*) AS n FROM step_token_usage WHERE task_id='scratch'").get()?.n, 1);
 });
 
+test('adhoc disk check and starting execution use the new scratch root before Orca registration', async t => {
+  const f = fixture(t);
+  const scratchRoot = join(f.root, 'new-root');
+  mkdirSync(scratchRoot);
+  f.service.enqueueTask({ id: 'migrated', title: 'Prepare a report' });
+  f.ledger.db.prepare("UPDATE projects SET repo_path=? WHERE id='adhoc'").run(join(f.root, 'legacy'));
+  const checked: string[] = [];
+  let starting: unknown;
+  const register = f.orca.registerFolder.bind(f.orca);
+  f.orca.registerFolder = async path => {
+    starting = f.ledger.db.prepare("SELECT status FROM executions WHERE task_id='migrated'").get()?.status;
+    await register(path);
+  };
+  const autopilot = f.make(f.orca, { projectIds: ['adhoc'], scratchRoot,
+    localEnvironment: process.platform === 'win32' ? 'win-native' : 'wsl-local',
+    diskStat: path => { checked.push(path); return { bsize: 1024 ** 3, bavail: 100 }; } });
+  assert.deepEqual((await pass(autopilot)).dispatched, ['migrated']);
+  assert.equal(starting, 'starting');
+  assert.deepEqual(checked, [scratchRoot]);
+  assert.equal(dirname(f.orca.folders[0]!).replaceAll('\\', '/'), scratchRoot.replaceAll('\\', '/'));
+  assert.equal(existsSync(join(f.root, 'legacy')), false);
+});
+
 test('an idle adhoc scratch worker in Orca ready state is stopped and loses its lease', async (t) => {
   const f = fixture(t, { workerStallMs: 60_000, leaseDurationMs: 90_000, maxAutomaticRetries: 0 });
   f.service.enqueueTask({ id: 'zombie', title: 'Prepare a report', workspaceKind: 'scratch', workflowMode: 'v0_direct' });

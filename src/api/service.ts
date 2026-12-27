@@ -422,6 +422,7 @@ export interface CancelDispatchRequest {
 }
 
 export interface KernelApiHooks {
+  scratchRoot?: string;
   /** Called after a task is enqueued, for example to wake the autopilot immediately. */
   taskEnqueued?: () => void;
   decisionAnswered?: () => void;
@@ -1272,7 +1273,8 @@ export class KernelApiService {
   }
 
   private ensureAdhoc(nowMs: number): void {
-    ensureAdhocProject(this.ledger, { nowMs, maxConcurrency: this.policyStore.get().defaultProjectConcurrency });
+    ensureAdhocProject(this.ledger, { nowMs, maxConcurrency: this.policyStore.get().defaultProjectConcurrency,
+      ...(this.hooks.scratchRoot ? { scratchDir: this.hooks.scratchRoot } : {}) });
   }
 
   private createFanout(data: Record<string, unknown>, fanoutParentId?: string) {

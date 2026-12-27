@@ -35,7 +35,7 @@ import { clearProviderCooldown } from './routing/budget.js';
 import { Scheduler } from './scheduler/scheduler.js';
 import { expressLimits } from './scheduler/express.js';
 import { checkProjectBaseline } from './verify/runner.js';
-import { ADHOC_PROJECT_ID, defaultScratchBaseDir } from './v2/workflow-modes.js';
+import { ADHOC_PROJECT_ID } from './v2/workflow-modes.js';
 
 export function buildLocalOrcaOptions(config: Pick<WindowsNativeRuntimeConfig, 'runtimeMode' | 'orcaBin'>): {
   executable: string;
@@ -93,6 +93,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   const orca = new OrcaReconcileClient(orcaOptions);
   const reconciler = new Reconciler(ledger, orca, { onError, localEnvironment, maxConsecutiveReconcileLost: config.maxConsecutiveReconcileLost,
     tempRoot: nativeConfig.tempRoot, kernelStartedAtMs,
+    scratchRoot: nativeConfig.scratchDir, dataDir: nativeConfig.dataDir, scratchRetentionMs: nativeConfig.scratchRetentionMs,
     targets: new Map([...targets].map(([environment, { host }]) =>
       [environment, { host, orca: new OrcaReconcileClient({ ...orcaOptions, environment }) }])) });
   let autopilot: Autopilot | undefined;
@@ -103,7 +104,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
     const first = ledger.db.prepare(`SELECT id, repo_path AS repoPath FROM projects WHERE id != 'adhoc' AND id IN (${startupProjectIds.map(() => '?').join(',')})
       ORDER BY execution_environment=? DESC, created_at, id LIMIT 1`).get(...startupProjectIds, localEnvironment) as { repoPath: string } | undefined;
     const scratchMailbox = !first && !config.mailboxWorktree && startupProjectIds.includes(ADHOC_PROJECT_ID)
-      ? resolve(defaultScratchBaseDir(env), 'kernel-mailbox') : undefined;
+      ? resolve(nativeConfig.scratchDir, 'kernel-mailbox') : undefined;
     const mailboxFolder = process.platform === 'win32' ? scratchMailbox?.replaceAll('\\', '/') : scratchMailbox;
     const mailboxPath = first?.repoPath ?? mailboxFolder;
     const mailboxWorktree = config.mailboxWorktree ?? (mailboxPath ? `path:${mailboxPath}` : undefined);
@@ -112,7 +113,7 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
       autopilot = new Autopilot(ledger, new OrcaAdapter({ ...orcaOptions, mailboxWorktree,
         ...(mailboxFolder ? { mailboxFolder } : {}), mailboxTitle: 'kernel-autopilot-mailbox' }), {
         projectIds: effectiveProjectIds, projectOrigins, targets, localEnvironment, intervalMs: config.intervalMs, leaseDurationMs: config.leaseDurationMs,
-        tempRoot: nativeConfig.tempRoot,
+        tempRoot: nativeConfig.tempRoot, scratchRoot: nativeConfig.scratchDir,
         ...(process.platform === 'linux' && userInfo().username === 'kernel' ? { reviewReader: env.KERNEL_REVIEW_READER ?? 'agent' } : {}),
         ...(nativeConfig.modelSettingsPath ? { modelSettingsPath: nativeConfig.modelSettingsPath } : {}),
         workerStartTimeoutMs: config.workerStartTimeoutMs, workerStallMs: config.workerStallMs, reviewTimeoutMs: config.reviewTimeoutMs, reviewerProviders: config.reviewerProviders,
@@ -130,7 +131,8 @@ export async function startKernel(env: NodeJS.ProcessEnv = process.env) {
   const startupSummary = autopilot ? startupProjectIds : [];
   const api = createKernelApiServer({ ledger, scheduler, token, port, host: nativeConfig.host, onError, autopilotProjects,
     policyStore, processRegistry, runtimeMode: nativeConfig.runtimeMode,
-    hooks: { projectOrigins, taskEnqueued: () => autopilot?.trigger(), decisionAnswered: () => autopilot?.trigger(),
+    hooks: { projectOrigins, scratchRoot: nativeConfig.scratchDir,
+      taskEnqueued: () => autopilot?.trigger(), decisionAnswered: () => autopilot?.trigger(),
       concurrencyUpdated: () => autopilot?.trigger(), autopilotUpdated: () => autopilot?.trigger(),
       policyUpdated: () => autopilot?.trigger(),
       ...(autopilot ? { triggerAutopilot: () => autopilot.trigger() } : {}),

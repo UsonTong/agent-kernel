@@ -69,6 +69,25 @@ test('registers scratch folders without Git and reuses an existing Windows folde
   runner.assertFinished();
 });
 
+test('scratch cleanup hides only exact visible folder IDs and continues after an Orca failure', async () => {
+  const { adapter, runner } = adapterFor([
+    { command: 'repo list', reply: { repos: [
+      { id: 'git', kind: 'git', path: 'D:/scratch/a' },
+      { id: 'hidden', kind: 'folder', path: 'D:/scratch/a', hiddenAt: 42 },
+      { id: 'sibling', kind: 'folder', path: 'D:/scratch/abc' },
+      { id: 'first', kind: 'folder', path: 'D:/scratch/a' },
+      { id: 'second', kind: 'folder', path: 'D:/scratch/b' },
+    ] } },
+    { command: 'repo hide', reply: new Error('unavailable') },
+    { command: 'repo hide', reply: {} },
+  ]);
+  const errors: unknown[] = [];
+  await adapter.hideScratchFolders(['d:\\SCRATCH\\a', 'D:/scratch/b'], error => errors.push(error));
+  runner.assertFinished();
+  assert.deepEqual(runner.calls.slice(1), ['first', 'second'].map(id => ['repo', 'hide', '--repo', 'id:' + id, '--json']));
+  assert.equal(errors.length, 1);
+});
+
 test('probes ready runtime capabilities, enforces exact version and rejects unavailable runtime', async () => {
   const { adapter, runner } = adapterFor([{
     command: 'status',

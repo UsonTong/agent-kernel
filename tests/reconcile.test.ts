@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, win32 } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -8,7 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { KernelApiService } from '../src/api/service.js';
 import { createKernelTempDir, pruneOrphanTempDirs, removeKernelTempDir } from '../src/runtime/temp-directories.js';
 import { isEligibleWorkspaceForProcessCleanup, isSafeManagedWorktreePath, Ledger, Reconciler, runWithWatchdog, StaleFencingTokenError, TaskStateMachine, terminateWorkspaceProcesses, WorktreeWriterLock,
-  type ObservedWorker, type ReconcileOrca, type WorkspaceProcessInfo } from '../src/index.js';
+  type ObservedWorker, type ReconcileOrca, type WorkspaceProcessInfo, type TaskStatus } from '../src/index.js';
 import { isolateSystemTemp } from './isolated-temp.js';
 
 function fixture(t: TestContext) {
@@ -59,6 +61,169 @@ class FixtureOrca implements ReconcileOrca {
     return true;
   }
 }
+
+function scratchFixture(t: TestContext) {
+  const f = fixture(t);
+  const now = Date.now();
+  const old = now - 7_200_000;
+  const dataDir = join(f.scratch, 'data');
+  const legacy = join(dataDir, 'scratch');
+  const scratchRoot = join(f.scratch, 'custom root');
+  const service = new KernelApiService(f.ledger, undefined, undefined, { scratchRoot: legacy });
+  const settings = { scratchRoot, dataDir, tempRoot: f.scratch, clock: () => now,
+    localEnvironment: process.platform === 'win32' ? 'win-native' : 'wsl-local' };
+  const age = (path: string, time = old) => utimesSync(path, time / 1000, time / 1000);
+  const dir = (root = scratchRoot, name = 'job-' + randomUUID()) => {
+    const path = join(root, name);
+    mkdirSync(path, { recursive: true });
+    age(path);
+    return path;
+  };
+  function record(path: string, status: TaskStatus, execution = 'completed', updated = old, finished = old,
+    dispatchId: string | null = null) {
+    const id = randomUUID();
+    service.enqueueTask({ id, title: 'Scratch fixture' });
+    const lease = f.state.claimTask(id, 'owner', 10_000_000, old - 10);
+    const opts = { ownerId: 'owner', fencingToken: lease.fencingToken, nowMs: updated };
+    f.state.recordExecution(id, { id, provider: 'codex', worktreePath: path, status: execution, dispatchId,
+      startedAt: old - 10, finishedAt: finished, summary: { workspaceKind: 'scratch' } }, opts);
+    if (status === 'done') f.state.completeDirectTask(id, opts);
+    else if (status === 'queued') {
+      f.state.transitionTask(id, 'paused', opts);
+      f.state.transitionTask(id, 'queued', { nowMs: updated });
+    } else if (status !== 'claimed') {
+      if (status === 'needs_decision') f.state.transitionTask(id, 'running', opts);
+      f.state.transitionTask(id, status, opts);
+    }
+    assert.equal(f.state.getTask(id).status, status);
+  }
+  return { ...f, settings, now, old, legacy, scratchRoot, age, dir, record };
+}
+
+test('scratch startup and periodic GC use the newest timestamp across roots and hide only removed folders', async t => {
+  const f = scratchFixture(t);
+  const removed = [f.dir(), f.dir(f.legacy), f.dir()];
+  f.record(removed[0]!, 'done');
+  f.record(removed[1]!, 'failed');
+  f.record(removed[2]!, 'cancelled');
+  const recent = [f.dir(), f.dir(f.legacy), f.dir(), f.dir()];
+  f.record(recent[0]!, 'done', 'completed', f.now - 100);
+  f.record(recent[1]!, 'failed', 'failed', f.old, f.now - 100);
+  f.record(recent[2]!, 'cancelled');
+  f.age(recent[2]!, f.now - 100);
+  f.age(recent[3]!, f.now - 100);
+  const hidden: string[] = [];
+  const orca = Object.assign(new FixtureOrca(), {
+    async hideScratchFolders(paths: string[]) { hidden.push(...paths); throw new Error('offline'); },
+  });
+  const report = await new Reconciler(f.ledger, orca, f.settings).tick('startup');
+  assert.equal(report.prunedScratchDirs, 3, JSON.stringify(report.errors));
+  assert.equal(report.scratchHideErrors, 1);
+  assert.deepEqual(hidden.sort(), removed.sort());
+  assert.ok(removed.every(path => !existsSync(path)));
+  assert.ok(recent.every(path => existsSync(path)));
+  const event = f.ledger.queryEvents().find(e => e.eventType === 'reconcile.cycle_completed')!;
+  assert.equal((event.payload as { prunedScratchDirs: number }).prunedScratchDirs, 3);
+  assert.equal((event.payload as { scratchHideErrors: number }).scratchHideErrors, 1);
+  const periodic = new Reconciler(f.ledger, new FixtureOrca(), { ...f.settings, scratchRetentionMs: 0 });
+  assert.equal((await periodic.tick()).prunedScratchDirs, 4);
+  assert.equal((await periodic.tick()).prunedScratchDirs, 0);
+});
+
+test('scratch GC protects every nonterminal, active normalized alias and live or uncertain worker', async t => {
+  const f = scratchFixture(t);
+  const orca = new FixtureOrca();
+  const kept: string[] = [];
+  for (const status of ['queued', 'claimed', 'running', 'paused', 'needs_decision'] as const) {
+    const path = f.dir();
+    f.record(path, status);
+    f.record(path, 'done');
+    kept.push(path);
+  }
+  for (const status of ['running', 'starting', 'reverifying']) {
+    const path = f.dir(f.legacy);
+    f.record(path, 'done');
+    f.record(path.toUpperCase().replaceAll('\\', '/') + '/', 'failed', status);
+    kept.push(path);
+  }
+  for (const state of ['unknown', 'live'] as const) {
+    const path = f.dir();
+    f.record(path, 'done', 'completed', f.old, f.old, state);
+    orca.workers.set(state, { dispatchId: state, state });
+    kept.push(path);
+  }
+  const report = await new Reconciler(f.ledger, orca, { ...f.settings, scratchRetentionMs: 0 }).tick();
+  assert.equal(report.prunedScratchDirs, 0);
+  assert.equal(report.scratchPruneErrors, 0);
+  assert.ok(kept.every(path => existsSync(path)));
+});
+
+test('scratch GC unlinks nested junctions, removes long read-only files and preserves external targets and mailbox', async t => {
+  const f = scratchFixture(t);
+  const orphan = f.dir();
+  const nested = join(orphan, 'node_modules', '.pnpm');
+  mkdirSync(nested, { recursive: true });
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  symlinkSync(f.repo, join(nested, 'linked'), linkType);
+  const long = join(nested, 'a'.repeat(110), 'b'.repeat(110));
+  const native = (path: string) => process.platform === 'win32' ? win32.toNamespacedPath(path) : path;
+  mkdirSync(native(long), { recursive: true });
+  const file = native(join(long, 'readonly.txt'));
+  writeFileSync(file, 'test');
+  chmodSync(file, 0o444);
+  f.age(orphan);
+  const rootLink = join(f.scratchRoot, randomUUID());
+  symlinkSync(f.repo, rootLink, linkType);
+  const mailbox = f.dir(f.scratchRoot, 'kernel-mailbox');
+  const unrelated = f.dir(f.scratchRoot, 'personal');
+  const report = await new Reconciler(f.ledger, new FixtureOrca(), f.settings).tick();
+  assert.deepEqual(report.errors, []);
+  assert.equal(report.prunedScratchDirs, 1);
+  assert.equal(existsSync(orphan), false);
+  assert.equal(readFileSync(join(f.repo, 'app.txt'), 'utf8'), 'baseline\n');
+  assert.ok([mailbox, unrelated, rootLink].every(path => existsSync(path)));
+});
+
+test('a locked scratch file fails closed without blocking other directories and retries on the next cycle',
+  { skip: process.platform !== 'win32', timeout: 30_000 }, async t => {
+    const f = scratchFixture(t);
+    const busy = f.dir();
+    const other = f.dir(f.legacy);
+    const path = join(busy, 'busy.txt');
+    writeFileSync(path, 'keep');
+    f.age(busy);
+    const holder = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      "$ErrorActionPreference='Stop'; $file=[IO.File]::OpenRead($env:AK_LOCK_FILE); try { [Console]::WriteLine('ready'); [Console]::ReadLine() } finally { $file.Dispose() }"],
+    { windowsHide: true, env: { ...process.env, AK_LOCK_FILE: path } });
+    const closed = once(holder, 'close');
+    t.after(() => { if (holder.exitCode === null) holder.kill(); });
+    const loop = new Reconciler(f.ledger, new FixtureOrca(), f.settings);
+    try {
+      await Promise.race([once(holder.stdout, 'data'), closed.then(() => { throw new Error('Lock holder exited'); })]);
+      const report = await loop.tick();
+      assert.equal(report.scratchPruneErrors, 1);
+      assert.equal(report.prunedScratchDirs, 1);
+      assert.ok(existsSync(path));
+      assert.equal(existsSync(other), false);
+    } finally {
+      holder.stdin.end('\n');
+      await closed;
+    }
+    assert.equal((await loop.tick()).prunedScratchDirs, 1);
+    assert.equal(existsSync(busy), false);
+  });
+
+test('scratch scan errors are counted without interrupting legacy cleanup or cycle completion', async t => {
+  const f = scratchFixture(t);
+  writeFileSync(f.scratchRoot, 'not a directory');
+  const old = f.dir(f.legacy, randomUUID());
+  const report = await new Reconciler(f.ledger, new FixtureOrca(), f.settings).tick();
+  assert.equal(report.scratchPruneErrors, 1);
+  assert.equal(report.errors[0]?.subject, 'scratch_prune');
+  assert.equal(report.prunedScratchDirs, 1);
+  assert.equal(existsSync(old), false);
+  assert.equal(f.ledger.queryEvents().at(-1)?.eventType, 'reconcile.cycle_completed');
+});
 
 test('startup and later reconciliation prune only expired, inactive managed temp directories in both roots', async (t) => {
   const f = fixture(t);

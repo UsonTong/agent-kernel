@@ -431,6 +431,19 @@ test('kernel temp root resolves an explicit path and defaults to system temp', (
   assert.equal(resolveWindowsNativeConfig({ KERNEL_TEMP_ROOT: '  kernel temp  ' }).tempRoot, resolve('kernel temp'));
 });
 
+test('scratch root prefers an explicit root, then configured temp, then data, and validates retention', () => {
+  const data = { KERNEL_DATA_DIR: 'kernel data' };
+  const temp = { ...data, KERNEL_TEMP_ROOT: ' temp root ' };
+  assert.equal(resolveWindowsNativeConfig(data).scratchDir, resolve('kernel data', 'scratch'));
+  assert.equal(resolveWindowsNativeConfig({ ...temp, KERNEL_SCRATCH_ROOT: ' ' }).scratchDir, resolve('temp root', 'scratch'));
+  assert.equal(resolveWindowsNativeConfig({ ...temp, KERNEL_SCRATCH_ROOT: ' custom ' }).scratchDir, resolve('custom'));
+  assert.equal(resolveWindowsNativeConfig(data).scratchRetentionMs, 3_600_000);
+  assert.equal(resolveWindowsNativeConfig({ KERNEL_SCRATCH_RETENTION_MS: '0' }).scratchRetentionMs, 0);
+  for (const value of ['-1', '0.5', 'NaN', '9007199254740992']) {
+    assert.throws(() => resolveWindowsNativeConfig({ KERNEL_SCRATCH_RETENTION_MS: value }), /SCRATCH_RETENTION/);
+  }
+});
+
 test('independent temp Windows-native daemon starts cleanly and serves /health, /api/policy, /api/workflows/fanout, and /api/tasks/:id/artifacts', async (t) => {
   const dir = mkdtempSync(join(process.cwd(), '.test-tmp-v2-daemon-'));
   const tempRoot = join(dir, 'temp', 'kernel');
