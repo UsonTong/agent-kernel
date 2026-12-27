@@ -468,3 +468,24 @@ test('mixed batch rolls back with the final branch, then sends one summary and o
   assert.match(sent.find(body => body.includes('批次收官'))!, /通过 1，失败 1，取消 1[\s\S]*任务-stop/);
   assert.match(sent.find(body => body.includes('流水线中断'))!, /受影响下游 1 项[\s\S]*任务-dependent \[paused\]/);
 });
+
+test('only actionable dispatch reasons notify once per task and reason', async t => {
+  const { add, ledger, run, rows } = fixture(t);
+  const taskId = add('blocked');
+  const block = (reason: string) => ledger.appendEvent({
+    entityType: 'task', entityId: taskId, taskId, eventType: 'autopilot.dispatch_blocked', payload: { reason },
+  });
+  for (const reason of ['global_concurrency', 'project_concurrency', 'provider_concurrency', 'resource_conflict',
+    'express_freeze', 'express_capacity', 'dependency_blocked', 'no_provider', 'task_no_longer_claimable', 'unknown']) {
+    block(reason);
+  }
+  assert.equal(rows().length, 0);
+  const reasons = ['project_contract_missing', 'model_settings_provider_unmapped', 'model_settings_unavailable', 'no_available_provider'];
+  for (const reason of reasons) { block(reason); block(reason); }
+  assert.equal(rows().length, reasons.length);
+  const sent: string[] = [];
+  run(async m => { sent.push(m.body); });
+  await tick();
+  assert.equal(sent.length, reasons.length);
+  for (const reason of reasons) assert.equal(sent.filter(body => body.includes(reason)).length, 1);
+});

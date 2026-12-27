@@ -45,9 +45,13 @@ function checkPaths(bin: string, cwd: string) {
   if ((isAbsolute(bin) || /[\\/]/.test(bin)) && !existsSync(bin)) throw new DeliveryError('ENOENT_BINARY');
 }
 
+export function isNotificationTarget(target: string): boolean {
+  return /^bot:[\p{L}\p{M}\p{N}_.-]+$/u.test(target);
+}
+
 export async function sendNotification(message: Notification, env = process.env, cwd = tmpdir(), timeout = 30_000) {
   const { target, subject } = message;
-  if (!/^bot:[\p{L}\p{M}\p{N}_.-]+$/u.test(target)) throw new DeliveryError('INVALID_TARGET');
+  if (!isNotificationTarget(target)) throw new DeliveryError('INVALID_TARGET');
   const command = resolveOrcaBin(env);
   const bin = /[\\/]/.test(command) ? resolve(command) : command;
   checkPaths(bin, cwd);

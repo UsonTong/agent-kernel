@@ -243,8 +243,8 @@ export function createKernelApiServer(options: KernelApiOptions) {
       }
       const replay = /^\/api\/outbox\/(\d+)\/replay$/.exec(path);
       if (replay) {
-        request.resume();
-        json(response, 200, service.replayOutbox(integer(replay[1], 'id', 1)));
+        const body = await readBody(request);
+        json(response, 200, service.replayOutbox(integer(replay[1], 'id', 1), body === undefined ? {} : object(body)));
         return;
       }
       if (path === '/api/autopilot/trigger') {

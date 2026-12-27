@@ -2651,3 +2651,18 @@ test('persistent dispatch configuration failures notify once per task and reason
   assert.equal(sent.length, 1);
   assert.match(sent[0]!, /contract[\s\S]*project_contract_missing/);
 });
+
+test('parallel dispatch waits retain audit events without notifying the outbox', async t => {
+  const f = fixture(t, { maxGlobalCoding: 4, maxPerProvider: 1 });
+  const pilot = f.make();
+  const locks = { resourceLocks: ['db:shared'] };
+  f.enqueue('active', 'p1', locks);
+  f.enqueue('waiting-lock', 'p2', locks);
+  f.enqueue('waiting-slot', 'p2');
+  assert.deepEqual((await pass(pilot)).dispatched, ['active']);
+  assert.deepEqual((await pass(pilot)).dispatched, []);
+  const waits = f.ledger.queryEvents().filter(e => e.eventType === 'autopilot.dispatch_blocked');
+  assert.deepEqual(waits.map(e => (e.payload as { reason: string }).reason).sort(),
+    ['provider_concurrency', 'resource_conflict']);
+  assert.equal(f.ledger.outbox.summary().pendingCount, 0);
+});

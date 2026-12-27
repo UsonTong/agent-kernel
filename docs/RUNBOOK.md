@@ -35,9 +35,9 @@
 2. 通过已鉴权客户端检查 `GET /api/health` 或 `GET /health` 的 `outbox`。核对 `enabled`、`pendingCount`、`sendingCount`、`deadCount`、`lastSuccessAt`。若 `oldestPendingAgeMs` 持续增长，查 `GET /api/outbox?status=pending,sending,dead&limit=50`（默认 50，最多 200），按 `entityKey` 找最早未完成的 ID。
 3. `pending` 等待首发或退避，`sending` 持有租约。默认超过 90 秒（`KERNEL_OUTBOX_LEASE_MS`）按 `LEASE_TIMEOUT` 回收，未耗尽尝试次数时立即重排。成功为 `sent`，发前判定过时为 `superseded`，通过 `GET /api/outbox?status=superseded` 查看 `supersededReason`。可重试故障依次等待 10 秒、30 秒、2 分钟、5 分钟，此后保持 5 分钟，均有上下 20% 抖动。第 6 次失败或配置错误进入 `dead`。
 4. 对照 `lastErrorCode`、`lastError` 和 `notification_outbox` 的 `error` 日志。遇 `ENOENT_BINARY` 核实服务环境中的 `KERNEL_ORCA_BIN`、`ORCA_BIN`、`ORCA_CLI_COMMAND` 和本地安装目录下的 `orca.exe` 或 `orca.cmd`。遇 `ENOENT_CWD` 检查服务临时目录是否存在且可写。超时或拒连时核实 Orca 可用性。遇 `INVALID_TARGET` 或 `CONFIG_ERROR` 先核对目标、命令参数和客户端版本，确认当前生效的通知目标有效再重放。
-5. 修复后用已鉴权的 `POST /api/outbox/42/replay` 重放示例 ID。不存在返回 404，非死信返回 409。批量使用 `POST /api/outbox/replay`（兼容 `POST /api/outbox/replay-dead`），可附 JSON `{"ids":[42,43],"limit":2}`，省略请求体会重放全部死信。核对响应的 `replayed` 和 `ids`，再确认状态及最后成功时间。单条及批量重放默认使用当前启用的通知目标，未启用时保留原目标。重放保留事件 ID 和去重键，收件端按事件 ID 去重。
+5. 修复后用已鉴权的 `POST /api/outbox/42/replay` 重放示例 ID。不存在返回 404，非死信返回 409。批量使用 `POST /api/outbox/replay`（兼容 `POST /api/outbox/replay-dead`），可附 JSON `{"ids":[42,43],"limit":2}`，省略请求体会重放全部死信。核对响应的 `replayed` 和 `ids`，再确认状态及最后成功时间。单条及批量重放默认使用当前启用的通知目标，未启用时保留原目标。可传 `{"useCurrentTarget":true}` 明确要求改投，传 `false` 则保留原目标。改投目标无效时返回 400 和 `INVALID_TARGET`，整批死信保持原状。重放保留事件 ID 和去重键，收件端按事件 ID 去重。
 
-派活受阻时按告警检查合约、模型映射和提供方，同一任务同一原因仅告警一次。流水线中断时按摘要检查失败源和暂停分支。若待合并任务转返工，查 `reconcile.merge_requeued`、`merge.conflict` 或 `merge.rolled_back`。回退 v9 时停写保留现场，按下节恢复升级前 v8 快照并逐项核对增量。
+派活受阻时按告警检查合约、模型映射和提供方，同一任务同一原因仅告警一次。并发和资源锁等待不推送。流水线中断时按摘要检查失败源和暂停分支。若待合并任务转返工，查 `reconcile.merge_requeued`、`merge.conflict` 或 `merge.rolled_back`。回退 v9 时停写保留现场，按下节恢复升级前 v8 快照并逐项核对增量。
 
 ## SQLite 备份、恢复和补采
 

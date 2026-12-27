@@ -86,6 +86,12 @@ export function apiError(error: unknown): ApiError {
   return new ApiError(500, 'Internal server error');
 }
 
+function replayTargetOption(data: Record<string, unknown>): boolean | undefined {
+  const { useCurrentTarget } = data;
+  if (useCurrentTarget !== undefined && typeof useCurrentTarget !== 'boolean') throw new ApiError(400, 'Invalid useCurrentTarget');
+  return useCurrentTarget;
+}
+
 function jsonColumn(value: unknown): JsonValue {
   return typeof value === 'string' ? JSON.parse(value) as JsonValue : null;
 }
@@ -500,14 +506,12 @@ export class KernelApiService {
     return { summary: this.ledger.outbox.summary(), items: this.ledger.outbox.list(filter, limit) };
   }
 
-  replayOutbox(id: number) {
+  replayOutbox(id: number, data: Record<string, unknown> = {}) {
     return writeTransaction(this.ledger.db, () => {
-      if (!this.ledger.db.prepare('SELECT 1 FROM notification_outbox WHERE id=?').get(id)) {
-        throw new ApiError(404, 'Notification not found');
-      }
-      const result = this.ledger.outbox.replay([id]);
-      if (!result.replayed) throw new ApiError(409, 'Only dead notifications can be replayed');
-      return result;
+      const row = this.ledger.db.prepare('SELECT status FROM notification_outbox WHERE id=?').get(id);
+      if (!row) throw new ApiError(404, 'Notification not found');
+      if (row.status !== 'dead') throw new ApiError(409, 'Only dead notifications can be replayed');
+      return this.ledger.outbox.replay([id], 1, replayTargetOption(data));
     });
   }
 
@@ -515,7 +519,7 @@ export class KernelApiService {
     if (data.ids !== undefined && (!Array.isArray(data.ids)
       || data.ids.some(id => !Number.isSafeInteger(id) || id < 1))) throw new ApiError(400, 'Invalid ids');
     const limit = data.limit === undefined ? undefined : integer(data.limit, 'limit', 1);
-    return this.ledger.outbox.replay(data.ids, limit);
+    return this.ledger.outbox.replay(data.ids, limit, replayTargetOption(data));
   }
 
   triggerAutopilot(data: Record<string, unknown> = {}) {

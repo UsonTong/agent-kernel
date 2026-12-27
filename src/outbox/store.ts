@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { isNotificationTarget } from './send.js';
 import { appendEvent, type EventInput, type LedgerEvent } from '../ledger/events.js';
 import { afterCommit, writeTransaction } from '../ledger/transaction.js';
 
@@ -6,6 +7,16 @@ export const outboxStatuses = ['pending', 'sending', 'sent', 'superseded', 'dead
 export type NotificationType = 'task.completed' | 'task.failed' | 'task.circuit_broken' | 'decision.opened'
   | 'request.failed' | 'request.answered' | 'autopilot.dispatch_blocked' | 'batch.settled' | 'dag.interrupted';
 type Trigger = Exclude<NotificationType, 'batch.settled'> | 'task.cancelled';
+
+// Only actionable dispatch failures warrant a notification. Scheduler waits remain in the event log.
+export function dispatchBlockHint(reason: unknown): string | undefined {
+  switch (reason) {
+    case 'project_contract_missing': return '请补齐项目验收合约和命令';
+    case 'model_settings_provider_unmapped': return '请检查模型配置中的提供方映射';
+    case 'model_settings_unavailable': return '请检查模型配置文件是否可读且格式正确';
+    case 'no_available_provider': return '请检查提供方路由、额度与冷却状态';
+  }
+}
 
 export function notificationType(input: EventInput): Trigger | undefined {
   switch (input.eventType) {
@@ -80,7 +91,7 @@ export class OutboxStore {
       this.insert(event, type, entity, key, String(card.project_id), String(card.title), id);
       return;
     }
-    if (!taskId) return;
+    if (!taskId || (type === 'autopilot.dispatch_blocked' && !dispatchBlockHint(payload?.reason))) return;
     const task = this.db.prepare(`SELECT project_id, title, fencing_token, fanout_parent_id,
       json_extract(spec_json,'$.lane') AS lane, json_extract(spec_json,'$.waveRole') AS role
       FROM tasks WHERE id=?`).get(taskId);
@@ -163,14 +174,18 @@ export class OutboxStore {
       WHERE status IN (SELECT value FROM json_each(?)) ORDER BY id DESC LIMIT ?`).all(JSON.stringify(statuses), limit);
   }
 
-  replay(ids?: number[], limit = -1) {
+  replay(ids?: number[], limit = -1, useCurrentTarget = this.enabled) {
+    const target = useCurrentTarget ? this.target : null;
+    if (target !== null && !isNotificationTarget(target)) {
+      throw new RangeError('INVALID_TARGET 请检查当前 KERNEL_NOTIFY_TARGET 配置');
+    }
     return writeTransaction(this.db, () => {
       const filter = ids ? JSON.stringify(ids) : null;
       const rows = this.db.prepare(`UPDATE notification_outbox SET status='pending', attempts=0, claimed_at=NULL,
-        target=coalesce(nullif(?,''),target), next_attempt_at=?, last_error=NULL, last_error_code=NULL, payload_json=json_remove(payload_json,'$.failedAt')
+        target=coalesce(?,target), next_attempt_at=?, last_error=NULL, last_error_code=NULL, payload_json=json_remove(payload_json,'$.failedAt')
         WHERE id IN (SELECT id FROM notification_outbox WHERE status='dead'
           AND (? IS NULL OR id IN (SELECT value FROM json_each(?))) ORDER BY id LIMIT ?) RETURNING id`)
-        .all(this.target, iso(Date.now()), filter, filter, limit);
+        .all(target, iso(Date.now()), filter, filter, limit);
       if (rows.length) afterCommit(this.db, this.notify);
       return { ok: true, replayed: rows.length, ids: rows.map(row => Number(row.id)).sort((a, b) => a - b) };
     });

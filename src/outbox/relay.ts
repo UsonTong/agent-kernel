@@ -1,5 +1,5 @@
 import { DeliveryError, sendNotification, type Notification } from './send.js';
-import type { Claim, OutboxStore } from './store.js';
+import { dispatchBlockHint, type Claim, type OutboxStore } from './store.js';
 
 const subjects = {
   'decision.opened': '待拍板',
@@ -11,15 +11,6 @@ const subjects = {
   'batch.settled': '批次收官',
   'dag.interrupted': '流水线中断',
   'autopilot.dispatch_blocked': '派活受阻',
-};
-
-const blockedReasons: Record<string, string> = {
-  project_contract_missing: '请补齐项目验收合约和命令',
-  model_settings_provider_unmapped: '请检查模型配置中的提供方映射',
-  model_settings_unavailable: '请检查模型配置文件是否可读且格式正确',
-  provider_concurrency: '提供方并发已满，请检查运行任务和并发限制',
-  resource_conflict: '任务资源冲突，请检查资源锁与占用任务',
-  no_available_provider: '请检查提供方路由、额度与冷却状态',
 };
 
 function currentMessage(store: OutboxStore, row: Claim): Notification | string {
@@ -68,7 +59,9 @@ function currentMessage(store: OutboxStore, row: Claim): Notification | string {
       ...branches.map(b => `${b.id} · ${b.title} [${b.status}]`));
   } else if (row.eventType === 'autopilot.dispatch_blocked') {
     if (task?.status !== 'queued' && task?.status !== 'rework_queued') return '任务已离开派活队列';
-    lines.push(`原因：${payload.reason} · ${blockedReasons[payload.reason] ?? '请检查派活配置'}`);
+    const hint = dispatchBlockHint(payload.reason);
+    if (!hint) return '派活等待无需人工处理';
+    lines.push(`原因：${payload.reason} · ${hint}`);
   } else {
     if (row.eventType === 'task.circuit_broken' && task?.status === 'done') return '任务已恢复并完成';
     const head = payload.commit ?? payload.headCommit ?? payload.delivery?.commit;

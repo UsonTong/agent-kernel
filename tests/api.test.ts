@@ -1156,3 +1156,35 @@ test('outbox health, authenticated listing and dead-only single and bulk replay 
   assert.equal((await get('/api/outbox')).body.items.length, 50);
   assert.equal((await get('/api/outbox?limit=300')).body.items.length, 200);
 });
+
+test('single and bulk replay reject invalid current destinations before mutating dead letters', async t => {
+  const { ledger, port } = await fixture(t, {}, { KERNEL_NOTIFY_TARGET: 'bad target' });
+  const post = (path: string, body?: unknown) => http(port, path, { method: 'POST', headers: auth, body });
+  const state = new TaskStateMachine(ledger);
+  for (const id of ['one', 'two']) {
+    assert.equal((await post('/api/tasks', { id, title: id })).status, 201);
+    state.completeDirectTask(id);
+  }
+  for (const row of ledger.outbox.claim(Date.now(), 2)) {
+    ledger.outbox.fail(row, 'TIMEOUT', '投递超时', Date.now(), null);
+  }
+  ledger.db.exec("UPDATE notification_outbox SET target='bot:demo' WHERE status='dead'");
+  const before = ledger.outbox.list(['dead'], 10);
+  assert.equal(before.length, 2);
+  let wakes = 0;
+  ledger.outbox.notify = () => { wakes++; };
+  const single = '/api/outbox/' + before[0]!.id + '/replay';
+  for (const path of [single, '/api/outbox/replay', '/api/outbox/replay-dead']) {
+    for (const body of [undefined, { useCurrentTarget: true }]) {
+      const response = await post(path, body);
+      assert.equal(response.status, 400);
+      assert.match(response.body.error, /INVALID_TARGET/);
+    }
+    assert.equal((await post(path, { useCurrentTarget: 'false' })).status, 400);
+  }
+  assert.equal(wakes, 0);
+  assert.deepEqual(ledger.outbox.list(['dead'], 10), before);
+  assert.equal((await post(single, { useCurrentTarget: false })).body.replayed, 1);
+  assert.equal((await post('/api/outbox/replay', { useCurrentTarget: false })).body.replayed, 1);
+  assert.deepEqual(ledger.outbox.list(['pending'], 10).map(row => row.target), ['bot:demo', 'bot:demo']);
+});
