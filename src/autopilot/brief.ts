@@ -68,6 +68,9 @@ export function buildWorkerBrief(input: WorkerBriefInput): string {
     `Protected paths: ${
       [...new Set([...(contract.protectedPaths ?? []), ...sensitive])].map((path) => `\`${path}\``).join(', ')}.`,
     'Baseline test files cannot be edited, deleted or renamed unless explicitly authorized. Never weaken assertions without explicit authorization. Shared fixtures, test helpers and verification configuration remain protected.',
+    ...(spec.allowedProtectedFiles?.length ? [
+      `Task-authorized content edits only (preserve assertions and coverage): ${JSON.stringify(spec.allowedProtectedFiles)}`,
+    ] : []),
     'You may add new test files in protected test directories alongside source changes.',
     contract.externalTestDirectories?.length
       ? 'The acceptance commands must run and pass all new tests covered by the kernel contract. An owner must approve any delivery with tests pending external execution.'
@@ -111,6 +114,7 @@ export function buildReworkMessage(input: ReworkFeedbackInput): string {
     complexBrief,
     ...(c ? [JSON.stringify({ task: c.taskId, base: c.baseCommit, head: c.headCommit,
       goal: c.spec.goal, acceptance: c.spec.acceptance, constraints: c.spec.constraints,
+      allowedProtectedFiles: c.spec.allowedProtectedFiles,
       commands: c.contract.commands.map(commandLine), external: c.contract.externalVerification,
       protected: c.contract.protectedPaths, delta: input.verdict, next: 'fix-and-independently-verify' })] : []),
     `Kernel acceptance ${input.verdict === 'falsified' ? 'rejected' : 'could not verify'} your delivery (rework ${input.attempt} of ${input.maxRework}).`,

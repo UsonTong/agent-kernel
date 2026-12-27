@@ -1102,12 +1102,20 @@ export class Autopilot {
     }
   }
 
+  private authorizedSpec(task: TaskRow): TaskSpec {
+    const spec = parseTaskSpec(JSON.parse(task.specJson) as JsonValue, task.title);
+    if (spec.allowedProtectedFiles && !this.state.hasProtectedFileGrant(task.taskId, spec.allowedProtectedFiles)) {
+      delete spec.allowedProtectedFiles;
+    }
+    return spec;
+  }
+
   private async launch(plan: DispatchPlan): Promise<void> {
     const task = this.task(plan.taskId);
     const credentials = { ownerId: this.ownerId, fencingToken: plan.task.fencingToken };
     const route = this.routeNotes.get(plan.taskId) ?? { provider: plan.provider, source: 'project' as const };
     this.routeNotes.delete(plan.taskId);
-    const spec = parseTaskSpec(JSON.parse(task.specJson) as JsonValue, task.title);
+    const spec = this.authorizedSpec(task);
     if (this.isDirectScratch(task.projectId, spec)) {
       await this.launchScratch(task, plan, spec);
       return;
@@ -2040,6 +2048,7 @@ export class Autopilot {
       const blocked: string[] = [];
       for (let index = 0; index < candidates.length; index += 1) {
         const { provider: candidate, model, effort, sameProviderFallback = false } = candidates[index]!;
+        if (sameProviderFallback && request.evidence.exemptedProtectedFiles?.length) continue;
         const reviewStartedAt = this.clock();
         let dispatchedWorker: OrcaWorkerHandle | undefined;
         let settledInfo: ReviewSettlementInfo | undefined;
@@ -2209,7 +2218,7 @@ export class Autopilot {
       }
     }
     const contract: AcceptanceContract = projectContract(this.ledger, task.projectId) ?? { commands: [] };
-    const spec = parseTaskSpec(JSON.parse(task.specJson) as JsonValue, task.title);
+    const spec = this.authorizedSpec(task);
     const readOnly = allowsReadOnlyDelivery(spec);
     const verifyProfile = spec.verifyProfile;
     const worktreePath = execution.worktreePath;
@@ -2256,6 +2265,7 @@ export class Autopilot {
       const unregister = this.processRegistry.register({ taskId, kind: 'verify', abortController });
       try {
         result = await verifyCommit({ signal: abortController.signal, repoPath: host ? task.repoPath : worktreePath, baseCommit, headCommit, contract,
+          ...(spec.allowedProtectedFiles?.length ? { allowedProtectedFiles: spec.allowedProtectedFiles } : {}),
           trustedDependencyRepo: task.repoPath,
           projectId: task.projectId, policy: activePolicy, processRegistry: this.processRegistry, taskId,
           express: latest.lane === 'express',
@@ -2373,7 +2383,7 @@ export class Autopilot {
         const reworkStartedAt = this.clock();
         await this.client(execution.executionEnvironment).sendToDispatch(execution.dispatchId!, `Rework ${attempt}/${current.maxRework}: acceptance ${result.verdict}`,
           buildReworkMessage({ attempt, maxRework: current.maxRework, verdict: result.verdict, reasons, branch,
-            context: { taskId, baseCommit: execution.baseCommit, headCommit, spec: parseTaskSpec(JSON.parse(current.specJson) as JsonValue, current.title),
+            context: { taskId, baseCommit: execution.baseCommit, headCommit, spec: this.authorizedSpec(current),
               contract: projectContract(this.ledger, current.projectId) ?? { commands: [] } } }));
         this.state.requestRework(taskId, { verdict: result.verdict, reasons, headCommit, attempt }, this.credentials(current));
         this.turnStartedAt.set(execution.executionId, reworkStartedAt);

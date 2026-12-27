@@ -20,6 +20,13 @@
 - 按 dispatch 核对 `execution.network_retry_scheduled` 的 `attempt`、`nextRetryAt` 和 `execution.network_retry_sent`。默认依次等待 2、5、15 分钟，`KERNEL_NETWORK_RETRY_DELAYS_MS` 可指定 1 至 3 个逗号分隔的正整数毫秒值。等待期间避免手动重复轻推。认证、地区、额度、审批、业务提问和编译测试失败均不自动轻推。
 - 核对 `reconcile.orphan_worker_cleaned` 与 `reconcile.worker_abandoned` 的执行编号，再查下轮 `reconcile.cycle_completed.errors`。放弃清理仅表示停止自动重试，`stop_unknown` 仍需人工确认进程是否退出。若错误数仍非零，按 `errorSamples` 排查其他故障。
 
+## 既有测试触发 protected_files（ADR-21）
+
+1. 核对判决中的基线和候选提交，逐文件确认断言与覆盖没有弱化。仅在 `queued`、`rework_queued`、`paused` 或 `needs_decision` 时授权。
+2. 通过已鉴权的 `POST /api/tasks/:id/allow-protected-files` 提交 `{"allowedProtectedFiles":["tests/example.test.ts"],"reason":"已复核新增枚举对应的穷举断言"}`，或调用 MCP `allow_protected_files` 并附加 `taskId`。每次整体替换，空数组撤销，理由必填。入队规格不接受直接授权。
+3. 最多 20 个基线已有的常规命名测试文件或夹具目录内的普通文件。使用仓库相对路径，去首尾空白并统一为 `/`，拒绝重复、穿越、通配、隐藏路径、敏感项、构建及校验配置、固定依赖、只追加路径与 `contract.protectedPaths`。删除、改名和模式变化仍会被拦截。
+4. 更新不会自动重启任务。对验收失败的待决卡调用 `answer_decision`，传入 `decisionId` 和 `answer` 为 `重跑审查`，复用原提交且不增加返工次数。核对 `task.protected_files_updated` 和新判决的 `verdictEvidence.exemptedProtectedFiles`。
+
 ## 通知积压与死信重放（ADR-19）
 
 计划任务通过 `--from` 显式指定发送端，默认 `agent-kernel`，可用 `KERNEL_NOTIFY_FROM` 覆盖。遇 `NO_ACTIVE_SENDER_TERMINAL` 时检查发送端配置，修复后重放死信。非零退出时，`lastError` 和错误日志保留脱敏后的首行摘要，优先读取标准错误，最多 240 字符。

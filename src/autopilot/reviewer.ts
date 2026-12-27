@@ -113,6 +113,9 @@ export function reviewBrief(context: ReviewContext, request: Parameters<CrossMod
     `## Goal of the task\n${context.spec.goal}`,
     `## Acceptance criteria\n${context.spec.acceptance.map((item) => `- ${item}`).join('\n') || '- The project acceptance commands pass.'}`,
     `## Kernel checks so far\n${evidence.checks.filter((check) => check.status !== 'not_run').map((check) => `- ${check.id}: ${check.status} (${check.detail})`).join('\n')}`,
+    ...(evidence.exemptedProtectedFiles?.length ? [
+      `## Authorized baseline edits\nCheck each diff for weakened assertions or skipped coverage. File authorization does not approve the changes.\n${JSON.stringify(evidence.exemptedProtectedFiles)}`,
+    ] : []),
     ...(evidence.externalVerification?.length ? [
       `## Checks assigned to the project manager\nThese checks are outside this kernel run. Report them as pending external verification and review the implementation and the remaining criteria.\n${evidence.externalVerification.map((item) => `- ${item}`).join('\n')}`,
     ] : []),

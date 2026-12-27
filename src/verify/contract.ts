@@ -113,6 +113,7 @@ export type VerificationEvidence = {
   headCommit: string;
   checks: VerificationCheck[];
   protectedFingerprints: Record<string, string>;
+  exemptedProtectedFiles?: string[];
   commands: CommandEvidence[];
   review: ReviewEvidence;
   externalVerification?: string[];
@@ -160,6 +161,7 @@ export type CrossModelReviewer = (request: CrossModelReviewRequest) => CrossMode
 
 export interface VerifyCommitRequest {
   repoPath: string;
+  allowedProtectedFiles?: readonly string[];
   /** Registered project checkout, supplied by the kernel independently of the worker checkout. */
   trustedDependencyRepo?: string;
   baseCommit: string;

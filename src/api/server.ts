@@ -281,6 +281,8 @@ export function createKernelApiServer(options: KernelApiOptions) {
       if (postArtifacts) { json(response, 201, service.createTaskArtifact(idFromPath(postArtifacts[1]!), object(await readBody(request)))); return; }
       const steer = /^\/api\/tasks\/([^/]+)\/steer$/.exec(path);
       if (steer) { json(response, 200, await service.steerTask(idFromPath(steer[1]!), object(await readBody(request)))); return; }
+      const allowFiles = /^\/api\/tasks\/([^/]+)\/allow-protected-files$/.exec(path);
+      if (allowFiles) { json(response, 200, service.allowProtectedFiles(idFromPath(allowFiles[1]!), object(await readBody(request)))); return; }
       const reprioritize = /^\/api\/tasks\/([^/]+)\/reprioritize$/.exec(path);
       if (reprioritize) { json(response, 200, service.reprioritizeTask(idFromPath(reprioritize[1]!), object(await readBody(request)))); return; }
       const action = /^\/api\/tasks\/([^/]+)\/(defer|pause|resume|cancel|fail)$/.exec(path);

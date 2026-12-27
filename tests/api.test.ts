@@ -4,7 +4,7 @@ import './token-tools.test.js';
 import { once } from 'node:events';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { connect, type Socket } from 'node:net';
 import { join } from 'node:path';
@@ -366,6 +366,51 @@ test('resume supersedes only open decisions belonging to the paused task', async
   assert.deepEqual(await open(), ['card-b']);
   const events = ledger.db.prepare("SELECT entity_id FROM events WHERE task_id='a' AND event_type='decision.superseded'").all();
   assert.deepEqual(events.map(e => e.entity_id).sort(), ['card-a', 'second']);
+});
+
+test('HTTP and MCP replace audited grants and reject illegal, sensitive or contract-reserved paths', async t => {
+  const { port, ledger } = await fixture(t);
+  const repo = mkdtempSync(join(process.cwd(), '.test-tmp-grant-'));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const git = (...args: string[]) => promisify(execFile)('git', ['-C', repo, ...args], { windowsHide: true });
+  await git('init', '--quiet', '--initial-branch=main');
+  const file = 'tests/plain.test.ts';
+  const forbidden = ['.github/check.test.ts', '.claude/check.test.ts', '.vscode/x.test.ts', '.mcp.json',
+    'CLAUDE.md', 'AGENTS.md', 'pnpm-lock.yaml', '.env', '.env.test.ts', 'fixtures/package.json',
+    'fixtures/vite.config.ts', 'tests/reserved.test.ts', 'private/a.test.ts', 'src/app.ts', 'tests/conftest.py'];
+  for (const path of [file, ...forbidden]) {
+    mkdirSync(join(repo, path, '..'), { recursive: true });
+    writeFileSync(join(repo, path), '{}');
+  }
+  await git('add', '-f', '.');
+  await git('-c', 'user.name=fixture', '-c', 'user.email=fixture@local', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base');
+  const post = (path: string, body: unknown) => http(port, path, { method: 'POST', headers: auth, body });
+  const project = await post('/api/projects', { id: 'p', repoPath: repo, verifyCommand: 'test',
+    contract: { commands: [{ file: 'node' }], protectedPaths: ['private', 'tests/reserved.test.ts'] } });
+  assert.equal(project.status, 201);
+  const task = { id: 't', projectId: 'p', title: 'File authorization' };
+  assert.equal((await post('/api/tasks', { ...task, spec: { allowedProtectedFiles: [file] } })).status, 400);
+  assert.equal((await post('/api/tasks', task)).status, 201);
+  const url = '/api/tasks/t/allow-protected-files';
+  const reason = 'Review additional cases';
+  for (const allowedProtectedFiles of [null, file, [null], [''], ['  '], ['../a.test.ts'], ['/a.test.ts'],
+    ['X:' + '/a.test.ts'], ['tests/../a.test.ts'], ['tests/*.test.ts'], ['tests/?.test.ts'], ['tests/missing.test.ts'],
+    [file, ' tests\\plain.test.ts '], [file, file.toUpperCase()], Array.from({ length: 21 }, (_, i) => i + '.test.ts'),
+    ...forbidden.map(path => [path])]) {
+    assert.equal((await post(url, { allowedProtectedFiles, reason })).status, 400, JSON.stringify(allowedProtectedFiles));
+  }
+  assert.equal((await post(url, { allowedProtectedFiles: [file], reason: ' ' })).status, 400);
+  const events = () => ledger.queryEvents({ taskId: 't' }).filter(e => e.eventType === 'task.protected_files_updated');
+  assert.equal(events().length, 0);
+  const response = await post(url, { allowedProtectedFiles: [' tests\\plain.test.ts '], reason });
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.body.allowedProtectedFiles, [file]);
+  assert.deepEqual(events()[0]?.payload, { allowedProtectedFiles: [file], reason });
+  const revoke = await post('/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call',
+    params: { name: 'allow_protected_files', arguments: { taskId: 't', allowedProtectedFiles: [], reason: 'Revoke' } } });
+  assert.deepEqual(JSON.parse(revoke.body.result.content[0].text).allowedProtectedFiles, []);
+  assert.equal(events().length, 2);
+  assert.deepEqual((await http(port, '/api/tasks/t', { headers: auth })).body.spec.allowedProtectedFiles, []);
 });
 
 test('MCP initializes, lists tools, enqueues tasks and answers decisions over authenticated JSON-RPC', async (t) => {

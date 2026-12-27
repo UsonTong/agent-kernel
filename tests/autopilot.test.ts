@@ -677,6 +677,36 @@ test('sends falsified deliveries back to the same worker and opens a card after 
   assert.equal(git(f.repo, 'rev-parse', 'refs/heads/main'), f.baseCommit);
 });
 
+test('an audited file grant lets a pending decision reverify the original commit without rework', async t => {
+  const f = fixture(t);
+  f.service.updateProjectContract('p1', { verifyCommand: 'node --test',
+    contract: { commands: [{ file: process.execPath, args: ['--test', 'tests/app.test.mjs'] }] } });
+  f.enqueue('grant', 'p1', { verifyProfile: 'fast', constraints: [] }, 0);
+  const autopilot = f.make();
+  await pass(autopilot);
+  const path = 'tests/app.test.mjs';
+  const grant = { allowedProtectedFiles: [path], reason: 'Reviewed the additional greeting case' };
+  assert.throws(() => f.service.allowProtectedFiles('grant', grant));
+  const head = f.orca.commit('ctx_1', { 'src/app.mjs': fixedSource,
+    [path]: testSource + "test('empty', () => assert.equal(greet(''), 'hello !'));\n" });
+  f.orca.post('ctx_1', 'worker_done', `COMMIT=${head}`);
+  await pass(autopilot);
+  assert.deepEqual(f.status('grant'), { status: 'needs_decision', reworkCount: 0, verdict: 'falsified' });
+  const before = f.service.getTask('grant').verdictEvidence as { checks: { id: string; status: string }[] };
+  assert.ok(before.checks.some(c => c.id === 'protected_files' && c.status === 'failed'));
+  f.service.allowProtectedFiles('grant', grant);
+  assert.equal(f.status('grant').status, 'needs_decision');
+  const [card] = f.service.listDecisions({}) as unknown as { id: string }[];
+  f.service.answerDecision(card!.id, { answer: '重跑审查' });
+  await pass(autopilot);
+  assert.deepEqual(f.status('grant'), { status: 'done', reworkCount: 0, verdict: 'verified' });
+  const after = f.service.getTask('grant').verdictEvidence as { headCommit: string; exemptedProtectedFiles: string[] };
+  assert.equal(after.headCommit, head);
+  assert.deepEqual(after.exemptedProtectedFiles, [path]);
+  assert.match([...f.orca.briefs.values()][0]!, /Authorized baseline edits[\s\S]*tests\/app\.test\.mjs/);
+  assert.equal(f.orca.starts.length, 2);
+});
+
 test('rejects sensitive configuration outright and redispatches on the owner rework answer', async (t) => {
   const f = fixture(t);
   f.enqueue('sneaky');

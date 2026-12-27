@@ -20,7 +20,7 @@ import { dependencyInputsUnchanged, isSnapshotInstall, matchingTrustedInstall, s
 import { isInside, isRepoPath, VerificationGit, type TreeEntry } from './git.js';
 import { prepareLegacyTestRunners, seedLegacyPrismaCache } from './legacy-adapters.js';
 import { buildNewTestRunnerCommands, creditNewTestRunners, withEntryCoverage } from './new-test-runners.js';
-import { checkProtectedFiles, isReferencePath, isTestPath, isVerificationConfig, sensitivePaths } from './protected-tests.js';
+import { checkProtectedFiles, exemptedProtectedFiles, isReferencePath, isTestPath, isVerificationConfig, sensitivePaths } from './protected-tests.js';
 import { acquireVerifySlot, effectiveVerifyLane, type VerifySlotOptions } from './slots.js';
 import { checkSourceTestRefs } from './tamper.js';
 import { passedCommand } from './vitest-baseline.js';
@@ -737,7 +737,16 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     // Structural guards (baseline tests, pinnedGitlinks, pinnedDependencyLinks) remain enforced.
     const protectedFiles = await checkProtectedFiles(git, baseTree, headTree, [], contract);
     evidence.protectedFingerprints = protectedFiles.fingerprints;
-    if (protectedFiles.changed.length) return finish('falsified', 'Protected tests, fixtures or verification configuration changed', protectedFiles.changed);
+    if (request.allowedProtectedFiles !== undefined) {
+      try {
+        const exempted = exemptedProtectedFiles(request.allowedProtectedFiles, contract, protectedFiles.changed, baseTree, headTree);
+        if (exempted.length) evidence.exemptedProtectedFiles = exempted;
+      } catch (error) {
+        return finish('falsified', errorMessage(error), protectedFiles.changed);
+      }
+    }
+    const blocked = protectedFiles.changed.filter(path => !evidence.exemptedProtectedFiles?.includes(path));
+    if (blocked.length) return finish('falsified', 'Protected tests, fixtures or verification configuration changed', blocked);
     const legacyProtectedPaths = contract.protectedPaths?.filter((entry) => {
       const normalized = entry.replaceAll('\\', '/').replace(/\/+$/, '');
       return Boolean(normalized) && !isLegacyProtectedTestPath(normalized) && !isTestPath(`${normalized}/sample.ts`);
@@ -751,13 +760,17 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     });
     const policy = request.policy ?? DEFAULT_POLICY;
     const expressRisk = request.express === true && escalatedByRiskPaths.length > 0;
-    const fastIntermediate = intermediate && !expressRisk;
+    const usedGrant = Boolean(evidence.exemptedProtectedFiles);
+    const fastIntermediate = intermediate && !expressRisk && !usedGrant;
     let diffCache: string | undefined;
     const readDiff = async (): Promise<string> => {
       diffCache ??= await git.diff(base, head);
       return diffCache;
     };
-    const workflowDecision = fastIntermediate
+    const workflowDecision = usedGrant
+      ? evaluateWorkflowEscalation({ requestedMode: 'v2_guarded', changedPaths: changed,
+          escalatedByRiskPaths, trustMode: policy.trustMode })
+      : fastIntermediate
       ? evaluateWorkflowEscalation({ requestedMode: 'v0_direct', changedPaths: changed,
           isCodeRepo: false, escalatedByRiskPaths: [], trustMode: policy.trustMode })
       : requestedWorkflowMode
@@ -777,7 +790,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
           escalatedByRiskPaths,
           trustMode: policy.trustMode,
         });
-    if (requestedWorkflowMode || expressRisk) {
+    if (requestedWorkflowMode || expressRisk || usedGrant) {
       evidence.effectiveWorkflowMode = workflowDecision.effectiveMode;
       if (workflowDecision.scaleThresholdExceeded) evidence.scaleThresholdExceeded = true;
       if (workflowDecision.reasons.length) evidence.escalationReasons = workflowDecision.reasons;
@@ -789,7 +802,8 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
       setCheck('passed', `Risk paths touched (${escalatedByRiskPaths.length}); escalated to strict V2 review without blocking edits`, escalatedByRiskPaths);
     } else {
       evidence.reviewMode = workflowDecision.reviewMode;
-      setCheck('passed', fastIntermediate && escalatedByRiskPaths.length
+      setCheck('passed', usedGrant ? 'Only task-authorized baseline files changed. Full verification required'
+        : fastIntermediate && escalatedByRiskPaths.length
         ? 'Protected baseline intact. Final join verifies risk paths at guarded rigor'
         : 'Protected file SHA-256 fingerprints match the baseline', fastIntermediate && escalatedByRiskPaths.length ? escalatedByRiskPaths : undefined);
     }
@@ -803,7 +817,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     }
 
     current = 'source_test_refs';
-    if (request.enableLegacyTamperCheck === true) {
+    if (usedGrant || request.enableLegacyTamperCheck === true) {
       const suspicious = await checkSourceTestRefs(git, baseTree, headTree, changed);
       if (suspicious.length) return finish('falsified', suspicious.map(({ path, label, line }) => `${path}:${line} (${label})`).join(', '),
         [...new Set(suspicious.map(({ path }) => path))]);
@@ -937,7 +951,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     }
     const author = providerIdentity(request.authorProvider);
     const reviewer = providerIdentity(request.reviewerProvider);
-    if (!author || !reviewer || (author === reviewer && !request.allowSameProviderReview)) {
+    if (!author || !reviewer || (author === reviewer && (usedGrant || !request.allowSameProviderReview))) {
       evidence.review.status = 'unavailable';
       return finish('unverified', 'Cross-model review requires a distinct author and reviewer provider');
     }

@@ -45,6 +45,48 @@ export function sensitivePaths(paths: Iterable<string>): string[] {
     ['.claude', '.vscode', '.mcp.json'].includes(part.replace(/[. ]+$/, '').toLowerCase()))))].sort();
 }
 
+const fixtureDirectory = /(?:^|\/)(?:__fixtures__|fixtures?|test[_-]?(?:data|fixtures?))\//i;
+const reservedFiles = [
+  /^(?:agents\.md|claude\.md|workflow\.md|.*\.lock|.*-lock\..+|pnpm-workspace\.yaml)$/i,
+  /^(?:makefile|dockerfile|cmakelists\.txt|(?:build|settings)\.gradle(?:\.kts)?|gradle\.properties|pom\.xml|cargo\.toml|go\.mod)$/i,
+  /\.(?:conf|config|setup|workspace)\..+$/i,
+];
+
+/** Only ordinary, automatically fingerprinted tests and fixtures can receive a task grant. */
+export function normalizeAllowedProtectedFiles(value: unknown, contract: AcceptanceContract): string[] {
+  if (!Array.isArray(value) || value.length > 20) throw new RangeError('Expected at most 20 allowedProtectedFiles');
+  const reserved = [...(contract.protectedPaths ?? []), ...(contract.appendOnlyPaths ?? []),
+    ...Object.keys(contract.pinnedGitlinks ?? {}), ...Object.keys(contract.pinnedDependencyLinks ?? {})]
+    .map(path => path.trim().replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase());
+  const seen = new Set<string>();
+  return value.map(raw => {
+    const path = typeof raw === 'string' ? raw.trim().replaceAll('\\', '/') : '';
+    const key = path.toLowerCase();
+    if (!isRepoPath(path) || /[\p{Cc}*?"<>|]/u.test(path) || seen.has(key)
+      || path.split('/').some(part => part.startsWith('.') || /[. ]$/.test(part) || reservedFiles.some(rule => rule.test(part)))
+      || sensitivePaths([path]).length || !isTestPath(path)
+      || !(hasTestFileName(path) || fixtureDirectory.test(path))
+      || checkConfigs.some(pattern => pattern.test(path)) || supportFiles.test(path)
+      || reserved.some(prefix => key === prefix || key.startsWith(prefix + '/') || posix.matchesGlob(key, prefix))) {
+      throw new RangeError('Invalid, duplicate or ineligible path in allowedProtectedFiles');
+    }
+    seen.add(key);
+    return path;
+  });
+}
+
+/** Never exempt additions, removals, renames, symlinks or mode changes. */
+export function exemptedProtectedFiles(value: unknown, contract: AcceptanceContract, changed: readonly string[],
+  base: ReadonlyMap<string, TreeEntry>, head: ReadonlyMap<string, TreeEntry>): string[] {
+  const allowed = normalizeAllowedProtectedFiles(value, contract);
+  return allowed.filter(path => {
+    const before = base.get(path);
+    const after = head.get(path);
+    return changed.includes(path) && before?.type === 'blob' && after?.type === 'blob'
+      && ['100644', '100755'].includes(before.mode) && after.mode === before.mode && before.id !== after.id;
+  });
+}
+
 export interface ProtectedFileResult {
   fingerprints: Record<string, string>;
   changed: string[];

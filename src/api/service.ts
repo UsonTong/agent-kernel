@@ -43,6 +43,8 @@ import { appendProjectRule, deleteProjectRule, listProjectRules, loadWorkflowMd 
 import type { AcceptanceContract, NewTestRunner, TestIdentity, VerifyProfile } from '../verify/contract.js';
 import { isPinnedDependencyLink, isRepoPath } from '../verify/git.js';
 import { validateNewTestRunner } from '../verify/new-test-runners.js';
+import { normalizeAllowedProtectedFiles } from '../verify/protected-tests.js';
+import { projectContract } from '../verify/project-contract.js';
 import { verifyLimits } from '../verify/slots.js';
 import { expressTasks, type TaskLane } from '../scheduler/express.js';
 import { testKey, vitestReporterArg } from '../verify/vitest-baseline.js';
@@ -964,6 +966,9 @@ export class KernelApiService {
     const rawSpec = data.spec !== null && typeof data.spec === 'object' && !Array.isArray(data.spec)
       ? { ...(data.spec as Record<string, unknown>) }
       : data.spec === undefined ? {} : data.spec;
+    if (data.allowedProtectedFiles !== undefined || (rawSpec && typeof rawSpec === 'object' && 'allowedProtectedFiles' in rawSpec)) {
+      throw new ApiError(400, 'Use allow_protected_files with a reason after enqueue');
+    }
     // Lane admission uses the top-level API fields and is never inherited by fanout.
     if (rawSpec && typeof rawSpec === 'object' && !Array.isArray(rawSpec)) {
       delete (rawSpec as Record<string, unknown>).lane;
@@ -1733,6 +1738,38 @@ export class KernelApiService {
       taskStatus: task.status,
       action: 'persisted_for_next_attempt',
     };
+  }
+
+  allowProtectedFiles(id: string, data: Record<string, unknown>) {
+    const reason = stringField(data, 'reason').trim();
+    const row = this.ledger.db.prepare(`SELECT t.project_id AS projectId, p.repo_path AS repo, p.default_branch AS branch,
+      json_extract(t.spec_json, '$.baseRef') AS baseRef, json_extract(t.spec_json, '$.workspaceKind') AS workspaceKind,
+      (SELECT base_commit FROM executions WHERE task_id=t.id AND base_commit IS NOT NULL
+        ORDER BY fencing_token DESC, started_at DESC LIMIT 1) AS baseCommit
+      FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?`).get(id);
+    if (!row) throw new ApiError(404, 'Task not found');
+    const projectId = String(row.projectId);
+    const allowedProtectedFiles = normalizeAllowedProtectedFiles(data.allowedProtectedFiles,
+      projectContract(this.ledger, projectId) ?? { commands: [] });
+    if (allowedProtectedFiles.length) {
+      const origin = !row.baseCommit && this.hooks.projectOrigins?.get(projectId);
+      const repo = origin ? origin.gitDir : String(row.repo);
+      const ref = row.baseCommit ?? row.baseRef ?? `refs/heads/${row.branch}`;
+      if (row.workspaceKind === 'scratch' || !isTaskBaseRef(ref)) throw new ApiError(400, 'Expected a Git baseline');
+      try {
+        const entries = new KernelGit(repo).runLocalSync(repo, [
+          ...(origin ? ['--git-dir=.', '-c', 'core.bare=true'] : []),
+          '--literal-pathspecs', 'ls-tree', '-z', ref, '--', ...allowedProtectedFiles,
+        ]).split('\0');
+        const regular = new Set(entries.filter(line => /^100(?:644|755) blob /.test(line)).map(line => line.split('\t')[1]));
+        if (allowedProtectedFiles.some(path => !regular.has(path))) throw new Error();
+      } catch {
+        throw new ApiError(400, 'Expected existing regular files in the task baseline');
+      }
+    }
+    this.state.setAllowedProtectedFiles(id, allowedProtectedFiles, reason, Date.now());
+    this.notify();
+    return { taskId: id, allowedProtectedFiles };
   }
 
   reprioritizeTask(id: string, data: Record<string, unknown> = {}) {

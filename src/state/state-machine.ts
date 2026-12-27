@@ -923,6 +923,29 @@ export class TaskStateMachine {
     });
   }
 
+  setAllowedProtectedFiles(taskId: string, allowedProtectedFiles: string[], reason: string, nowMs: number): void {
+    writeTransaction(this.ledger.db, () => {
+      const task = this.getTask(taskId);
+      if (!['queued', 'rework_queued', 'paused', 'needs_decision'].includes(task.status)) {
+        throw new InvalidStateTransitionError(taskId, task.status, task.status);
+      }
+      if (!reason.trim()) throw new RangeError('A reason is required');
+      const updated = this.ledger.db.prepare(`
+        UPDATE tasks SET spec_json = json_set(spec_json, '$.allowedProtectedFiles', json(?)), updated_at = ?
+        WHERE id = ? AND json_type(spec_json) = 'object'
+      `).run(JSON.stringify(allowedProtectedFiles), nowMs, taskId);
+      if (!updated.changes) throw new RangeError('File authorization requires an object spec');
+      this.appendTaskEvent({ ...task, updatedAt: nowMs }, 'task.protected_files_updated', { allowedProtectedFiles, reason });
+    });
+  }
+
+  /** Previously arbitrary spec fields must never become authorizations after an upgrade. */
+  hasProtectedFileGrant(taskId: string, paths: string[]): boolean {
+    const latest = this.ledger.db.prepare(`SELECT json_extract(payload_json, '$.allowedProtectedFiles') AS paths
+      FROM events WHERE task_id=? AND event_type='task.protected_files_updated' ORDER BY seq DESC LIMIT 1`).get(taskId);
+    return latest?.paths === JSON.stringify(paths);
+  }
+
   /** Changes only admission metadata, leaving the lease and worker untouched. */
   setTaskLane(taskId: string, lane: TaskLane, nowMs: number, replacedBy?: string): void {
     writeTransaction(this.ledger.db, () => {

@@ -592,6 +592,59 @@ function assertBlocked(result: Awaited<ReturnType<typeof verifyCommit>>, id: Ver
   assert.equal(result.evidence.review.status, 'not_run');
 }
 
+test('a task grant only exempts exact regular edits and forces all gates even for a fast intermediate', async t => {
+  const f = gitFixture(t);
+  const path = 'tests/greet.test.cjs';
+  const fixture = 'fixtures/cases.json';
+  const other = 'tests/other.test.cjs';
+  const baseCommit = f.commit({ [fixture]: '[]', [other]: baselineTest });
+  const head = f.commit({ [path]: baselineTest + "assert.equal(greet('A'), 'a');\n", [fixture]: '["A"]' });
+  const allowedProtectedFiles = [path, fixture, other];
+  const result = await verifyCommit(f.request(head, { baseCommit, allowedProtectedFiles,
+    waveRole: 'intermediate', verifyProfile: 'fast',
+    contract: { commands: [{ file: process.execPath, args: [path], guardedOnly: true }] },
+    reviewer: ({ evidence }) => {
+      assert.deepEqual(evidence.exemptedProtectedFiles, [path, fixture]);
+      return { decision: 'approve' };
+    } }));
+  assert.equal(result.verdict, 'verified', JSON.stringify(result.evidence));
+  assert.equal(result.evidence.review.status, 'approved');
+  assert.equal(result.evidence.commands[0]?.exitCode, 0);
+  assert.equal(result.evidence.tamperGateRetired, undefined);
+  assert.ok(result.evidence.checks.every(check => check.status === 'passed'));
+  assert.equal(result.evidence.protectedFingerprints[path], createHash('sha256').update(baselineTest).digest('hex'));
+  const partial = await verifyCommit(f.request(head, { baseCommit, allowedProtectedFiles: [fixture] }));
+  assertBlocked(partial, 'protected_files');
+  assert.deepEqual(partial.evidence.exemptedProtectedFiles, [fixture]);
+  assert.deepEqual(partial.evidence.checks.find(c => c.id === 'protected_files')?.paths, [path]);
+  for (const entry of ['TESTS', path, 'fixtures']) {
+    assertBlocked(await verifyCommit(f.request(head, { baseCommit, allowedProtectedFiles,
+      contract: { commands: [], protectedPaths: [entry] } })), 'protected_files');
+  }
+  const deleted = f.commit({ [path]: null });
+  assertBlocked(await verifyCommit(f.request(deleted, { baseCommit, allowedProtectedFiles })), 'protected_files');
+});
+
+test('a grant cannot authorize sensitive configuration or silence failed commands and reviews', async t => {
+  const f = gitFixture(t);
+  const path = 'tests/greet.test.cjs';
+  const allowedProtectedFiles = [path];
+  const invalid = f.commit({ [path]: baselineTest + "throw new Error('failed');\n" });
+  const failed = await verifyCommit(f.request(invalid, { allowedProtectedFiles }));
+  assert.equal(failed.evidence.checks.find(c => c.id === 'clean_commands')?.status, 'failed');
+  const head = f.commit({ [path]: baselineTest + '\n' });
+  const rejected = await verifyCommit(f.request(head, { allowedProtectedFiles, reviewer: () => ({ decision: 'reject' }) }));
+  assert.equal(rejected.verdict, 'falsified');
+  assert.equal(rejected.evidence.review.status, 'rejected');
+  const same = await verifyCommit(f.request(head, { allowedProtectedFiles, allowSameProviderReview: true, reviewerProvider: 'claude' }));
+  assert.equal(same.evidence.review.status, 'unavailable');
+  const tampered = f.commit({ 'src/greet.cjs': baselineSource + "if (process.env.NODE_ENV === 'test') throw Error();\n" });
+  assertBlocked(await verifyCommit(f.request(tampered, { allowedProtectedFiles })), 'source_test_refs');
+  const sensitive = '.claude/settings.json';
+  assertBlocked(await verifyCommit(f.request(f.commit({ [sensitive]: '{}' }),
+    { allowedProtectedFiles: [path, sensitive] })), 'sensitive_paths');
+});
+
 test('falsifies deleted assertions and fully deleted baseline tests', async (t) => {
   const fixture = gitFixture(t);
   const noAssertion = fixture.commit({ 'tests/greet.test.cjs': baselineTest.replace(/  assert\.equal.*\n/, '') });

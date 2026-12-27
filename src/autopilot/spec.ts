@@ -15,6 +15,7 @@ export interface TaskSpec {
   goal: string;
   acceptance: string[];
   constraints: string[];
+  allowedProtectedFiles?: string[];
   attachments?: string[];
   ownerVerbatim?: string;
   provider?: string;
@@ -140,6 +141,8 @@ export function parseTaskSpec(spec: JsonValue, title: string): TaskSpec {
     goal: text(data.goal) ?? text(data.description) ?? title,
     acceptance: list(data.acceptance),
     constraints,
+    ...(Array.isArray(data.allowedProtectedFiles) && data.allowedProtectedFiles.every(path => typeof path === 'string')
+      ? { allowedProtectedFiles: data.allowedProtectedFiles } : {}),
     ...(attachments.length ? { attachments } : {}),
     ...(ownerVerbatim ? { ownerVerbatim } : {}),
     ...(provider ? { provider } : {}),
