@@ -236,7 +236,7 @@ export function createKernelApiServer(options: KernelApiOptions) {
       return;
     }
     if (method === 'POST') {
-      if (path === '/api/outbox/replay-dead') {
+      if (path === '/api/outbox/replay-dead' || path === '/api/outbox/replay') {
         const body = await readBody(request);
         json(response, 200, service.replayDead(body === undefined ? {} : object(body)));
         return;

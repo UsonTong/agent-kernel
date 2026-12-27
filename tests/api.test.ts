@@ -1117,7 +1117,7 @@ test('outbox health, authenticated listing and dead-only single and bulk replay 
   assert.deepEqual(Object.keys(listing.body.items[0]).sort(), [
     'id', 'eventId', 'entityKey', 'eventType', 'target', 'channel', 'dedupeKey', 'status', 'attempts',
     'maxAttempts', 'nextAttemptAt', 'claimedAt', 'lastError', 'lastErrorCode', 'createdAt', 'sentAt',
-    'taskId', 'projectId', 'decisionId', 'title',
+    'taskId', 'projectId', 'decisionId', 'title', 'supersededReason',
   ].sort());
   assert.equal((await get('/api/outbox?status=dead&limit=1')).body.items.length, 1);
   assert.equal((await get('/api/outbox?status=bogus')).status, 400);
@@ -1126,11 +1126,13 @@ test('outbox health, authenticated listing and dead-only single and bulk replay 
   assert.equal((await post(`/api/outbox/${sending!.id}/replay`)).status, 409);
   const dead = (await get('/api/outbox?status=dead')).body.items;
   const { id, eventId, dedupeKey } = dead[0];
+  ledger.db.exec("UPDATE notification_outbox SET target='invalid' WHERE status='dead'");
   let wakes = 0;
   ledger.outbox.notify = () => { wakes++; };
   assert.deepEqual((await post(`/api/outbox/${id}/replay`)).body, { ok: true, replayed: 1, ids: [id] });
   assert.equal((await post(`/api/outbox/${id}/replay`)).status, 409);
   const reset = (await get('/api/outbox?status=pending')).body.items.find((item: { id: number }) => item.id === id);
+  assert.equal(reset.target, 'bot:demo');
   assert.equal(reset.eventId, eventId);
   assert.equal(reset.dedupeKey, dedupeKey);
   assert.equal(reset.attempts, 0);
@@ -1139,10 +1141,11 @@ test('outbox health, authenticated listing and dead-only single and bulk replay 
   const batch = '/api/outbox/replay-dead';
   assert.equal((await post(batch, { ids: ['x'] })).status, 400);
   assert.equal((await post(batch, { ids: [] })).body.replayed, 0);
-  assert.deepEqual((await post(batch, { ids: [id, dead[1].id], limit: 1 })).body,
+  assert.deepEqual((await post('/api/outbox/replay', { ids: [id, dead[1].id], limit: 1 })).body,
     { ok: true, replayed: 1, ids: [dead[1].id] });
   assert.deepEqual((await post(batch)).body, { ok: true, replayed: 1, ids: [dead[2].id] });
   assert.equal(wakes, 3);
+  assert.equal(ledger.db.prepare("SELECT count(*) AS n FROM notification_outbox WHERE target='invalid'").get()?.n, 0);
   assert.equal((await get('/api/health')).body.outbox.deadCount, 0);
   const projectId = String(ledger.db.prepare('SELECT project_id FROM tasks WHERE id=?').get('old')!.project_id);
   for (let i = 0; i < 201; i++) {

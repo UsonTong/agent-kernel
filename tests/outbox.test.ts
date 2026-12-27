@@ -6,6 +6,7 @@ import { test, type TestContext } from 'node:test';
 import { setImmediate as tick } from 'node:timers/promises';
 import { KernelApiService } from '../src/api/service.js';
 import { Ledger, TaskStateMachine } from '../src/index.js';
+import { migrations } from '../src/ledger/migrations.js';
 import { writeTransaction } from '../src/ledger/transaction.js';
 import { OutboxRelay } from '../src/outbox/relay.js';
 import { DeliveryError, sendNotification } from '../src/outbox/send.js';
@@ -62,7 +63,7 @@ test('v8 adds an empty queue to an existing ledger and disabled configurations s
     assert.deepEqual(sent, []);
     assert.deepEqual(rows(), []);
     assert.deepEqual(ledger.backupTo(join(root, 'before.sqlite')).integrityCheck, ['ok']);
-    ledger.db.exec('DROP TABLE notification_outbox; DELETE FROM schema_migrations WHERE version=8');
+    ledger.db.exec('DROP TABLE notification_outbox; DELETE FROM schema_migrations WHERE version>=8');
     const copy = join(root, 'legacy.sqlite');
     assert.deepEqual(ledger.backupTo(copy).integrityCheck, ['ok']);
     const upgraded = new Ledger(copy, undefined, env);
@@ -111,9 +112,10 @@ test('only completion filters intermediate waves and children, with exceptions f
   const { ledger, state, add, rows, claim } = fixture(t);
   state.completeDirectTask(add('root'), { summary: { report: 'a'.repeat(5000) } });
   state.closeTask(add('bad'), 'failed', 'failed');
+  add('join', { waveRole: 'join' }, 'root');
   state.completeDirectTask(add('child', {}, 'root'));
   state.completeDirectTask(add('wave-zero', { waveRole: 'intermediate' }));
-  state.completeDirectTask(add('join', { waveRole: 'join' }, 'root'));
+  state.completeDirectTask('join');
   state.completeDirectTask(add('urgent', { lane: 'express' }, 'root'));
   state.escalateTask('mid', card('mid-card'), claim(add('mid', { waveRole: 'intermediate' }, 'root')));
   const lease = claim(add('circuit'));
@@ -125,14 +127,14 @@ test('only completion filters intermediate waves and children, with exceptions f
     state.escalateTask(kind, card(kind, kind), claim(add(kind)));
   }
   assert.deepEqual(rows().map(r => r.dedupe_key), [
-    'task.completed:root:home', 'task.failed:bad:home', 'task.completed:join:home', 'task.completed:urgent:home',
+    'task.completed:root:home', 'task.failed:bad:home', 'batch.settled:wave-zero:home', 'task.completed:join:home', 'task.completed:urgent:home',
     'decision.opened:mid-card:home',
-    'task.circuit_broken:circuit:home', 'decision.opened:c1:home', 'decision.opened:verification_failed:home',
+    'task.circuit_broken:circuit:attempt:1:home', 'decision.opened:c1:home', 'decision.opened:verification_failed:home',
     'decision.opened:verification_external_pending:home', 'decision.opened:worker_ask:home',
   ]);
   const events = ledger.queryEvents();
   for (const row of rows()) {
-    assert.ok(events.some(event => event.eventId === row.event_id && event.taskId === row.entity_key));
+    assert.ok(events.some(event => event.eventId === row.event_id && event.taskId === row.task_id));
     assert.equal(row.target, env.KERNEL_NOTIFY_TARGET);
     assert.ok(String(row.payload_json).length < 100);
   }
@@ -166,14 +168,15 @@ for (const scope of ['intermediate root', 'fanout child']) {
     });
     assert.deepEqual(rows().map(r => r.dedupe_key), [
       'decision.opened:card-worker_question:home', 'decision.opened:card-worker_escalation:home',
-      'decision.opened:card-verification_failed:home', 'task.failed:failed:home', 'task.circuit_broken:circuit:home',
+      'decision.opened:card-verification_failed:home', ...(parent ? [] : ['batch.settled:failed:home']),
+      'task.failed:failed:home', 'task.circuit_broken:circuit:attempt:1:home',
       'decision.opened:trip:home', 'decision.opened:answered:home',
     ]);
     new KernelApiService(ledger).answerDecision('answered', { answer: '继续' });
     await tick();
-    const delivered = rows();
+    const delivered = rows().filter(r => r.event_type !== 'batch.settled');
     assert.deepEqual(delivered.map(r => r.status), ['sent', 'sent', 'sent', 'sent', 'sent', 'sent', 'superseded']);
-    assert.equal(sent.length, 6);
+    assert.equal(sent.length, parent ? 6 : 7);
     for (const row of delivered.slice(0, 6)) {
       const body = sent.find(text => text.includes('事件ID: ' + row.event_id));
       assert.ok(body && body.includes(`任务：${row.task_id} · 任务-${row.task_id}`));
@@ -254,7 +257,7 @@ test('preflight skips answered cards, completed tasks and cancelled circuit noti
   run(async m => { sent.push(m.body); });
   await tick();
   assert.deepEqual(rows().map(r => r.status), ['superseded', 'superseded', 'sent', 'superseded']);
-  assert.ok(rows().every(row => row.sent_at));
+  assert.ok(rows().every(row => row.sent_at && (row.status === 'sent' || row.superseded_reason)));
   assert.equal(sent.length, 1);
   assert.match(sent[0]!, /任务-done/);
 });
@@ -372,4 +375,96 @@ test('absolute Orca shim works in an empty PATH, cleans files and distinguishes 
   assert.ok(!JSON.stringify(logs).includes(marker));
   await assert.rejects(sendNotification(message, { ...child, FAIL: 'failure ' + 'x '.repeat(200) }, root),
     (error: DeliveryError) => error.code === 'EXIT_NONZERO' && error.message.length === 240);
+});
+
+test('v8 snapshot upgrades twice without losing pending, claimed, dead or delivered records', t => {
+  const { db, root, ledger, state, add, rows } = fixture(t);
+  assert.deepEqual(ledger.backupTo(join(root, 'before.sqlite')).integrityCheck, ['ok']);
+  db.exec('DROP TABLE notification_outbox; DELETE FROM schema_migrations WHERE version=9');
+  db.exec(migrations.find(m => m.version === 8)!.sql!);
+  for (const status of ['pending', 'sending', 'sent', 'dead', 'superseded']) {
+    state.completeDirectTask(add(status));
+    db.prepare(`UPDATE notification_outbox SET status=?, attempts=2, claimed_at=?, last_error_code=?
+      WHERE task_id=?`).run(status, status === 'sending' ? iso(start) : null, status === 'dead' ? 'CONFIG_ERROR' : null, status);
+  }
+  db.exec("UPDATE sqlite_sequence SET seq=99 WHERE name='notification_outbox'");
+  const original = rows();
+  const snapshot = join(root, 'v8.sqlite');
+  assert.deepEqual(ledger.backupTo(snapshot).integrityCheck, ['ok']);
+  for (let i = 0; i < 2; i++) {
+    const upgraded = new Ledger(snapshot, undefined, env);
+    try {
+      assert.equal(upgraded.db.prepare('SELECT max(version) AS v FROM schema_migrations').get()?.v, 9);
+      assert.deepEqual(upgraded.db.prepare('SELECT * FROM notification_outbox ORDER BY id').all().map(r => ({ ...r })),
+        original.map(r => ({ ...r, superseded_reason: null })));
+      assert.equal(upgraded.db.prepare("SELECT seq FROM sqlite_sequence WHERE name='notification_outbox'").get()?.seq, 99);
+      assert.equal(upgraded.db.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok');
+      assert.deepEqual(upgraded.db.prepare('PRAGMA foreign_key_check').all(), []);
+    } finally { upgraded.close(); }
+  }
+});
+
+test('circuit incidents survive provider retry and manual rework, and obsolete trips have a reason', async t => {
+  const { ledger, state, claim, add, rows, run } = fixture(t);
+  const id = add('retry');
+  const sent: string[] = [];
+  run(async m => { sent.push(m.body); });
+  const trip = () => ledger.appendEvent({ taskId: id, entityType: 'provider', entityId: 'demo', eventType: 'circuit.tripped' });
+  const first = claim(id);
+  trip();
+  state.releaseForRetry(id, { reason: 'auth_invalid', countRework: false }, first);
+  const second = claim(id);
+  trip();
+  state.escalateTask(id, card('second', 'circuit_tripped'), second);
+  await tick();
+  assert.equal(sent.filter(body => body.includes('任务触发熔断')).length, 2);
+  state.transitionTask(id, 'rework_queued');
+  const third = claim(id);
+  trip();
+  state.completeDirectTask(id, third);
+  await tick();
+  const trips = rows().filter(r => r.event_type === 'task.circuit_broken');
+  assert.equal(new Set(trips.map(r => r.dedupe_key)).size, 3);
+  assert.deepEqual(trips.map(r => r.status), ['sent', 'sent', 'superseded']);
+  assert.match(String(trips[2]!.superseded_reason), /完成/);
+});
+
+test('unparsed decisions remind at most three times with actionable errors', async t => {
+  const { ledger, state, claim, add, rows, run } = fixture(t);
+  state.escalateTask('choice', card('choice-card', 'verification_failed'), claim(add('choice')));
+  const api = new KernelApiService(ledger);
+  const sent: string[] = [];
+  run(async m => { sent.push(m.body); });
+  await tick();
+  for (let i = 0; i < 5; i++) {
+    api.answerDecision('choice-card', { answer: '99' });
+    await tick();
+  }
+  assert.equal(rows().length, 4);
+  assert.equal(sent.filter(body => body.includes('无法匹配唯一选项')).length, 3);
+  assert.equal(api.listDecisions({}).length, 1);
+});
+
+test('mixed batch rolls back with the final branch, then sends one summary and one cancelled-source DAG alert', async t => {
+  const { ledger, state, add, rows, run } = fixture(t);
+  const root = add('batch');
+  for (const id of ['ok', 'bad', 'stop']) add(id, {}, root);
+  const api = new KernelApiService(ledger);
+  api.addTaskEdge({ fromTaskId: 'stop', toTaskId: add('dependent', { onUpstreamFailure: 'block' }) });
+  state.completeDirectTask('ok');
+  state.closeTask('bad', 'failed', 'failed');
+  assert.throws(() => writeTransaction(ledger.db, () => {
+    state.closeTask('stop', 'cancelled', 'stop');
+    assert.equal(rows().length, 3);
+    throw new Error('abort batch');
+  }), /abort batch/);
+  assert.deepEqual(rows().map(r => r.event_type), ['task.failed']);
+  const sent: string[] = [];
+  run(async m => { sent.push(m.body); });
+  await tick();
+  state.closeTask('stop', 'cancelled', 'stop');
+  await tick();
+  assert.equal(sent.length, 3);
+  assert.match(sent.find(body => body.includes('批次收官'))!, /通过 1，失败 1，取消 1[\s\S]*任务-stop/);
+  assert.match(sent.find(body => body.includes('流水线中断'))!, /受影响下游 1 项[\s\S]*任务-dependent \[paused\]/);
 });

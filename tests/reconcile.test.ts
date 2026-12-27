@@ -20,7 +20,7 @@ function fixture(t: TestContext) {
   const hooks = join(root, 'hooks');
   const scratch = join(root, 'scratch');
   for (const directory of [repo, hooks, scratch]) mkdirSync(directory);
-  const ledger = new Ledger(join(root, 'ledger.sqlite'));
+  const ledger = new Ledger(join(root, 'ledger.sqlite'), undefined, { KERNEL_NOTIFY_TARGET: 'bot:demo' });
   t.after(() => { ledger.close(); rmSync(root, { recursive: true }); });
   const git = (...args: string[]) => execFileSync('git', ['-c', `core.hooksPath=${hooks}`, '-c', 'core.fsmonitor=false',
     '-c', 'user.name=fixture', '-c', 'user.email=fixture@local', '-c', 'commit.gpgsign=false', '-C', repo, ...args],
@@ -417,6 +417,11 @@ test('three consecutive lost workers open one card, and the selected action gove
       await lose(taskId);
       assert.equal(f.state.getTask(taskId).status, 'rework_queued');
       assert.deepEqual(api.listDecisions({}), []);
+      await lose(taskId);
+      assert.equal(f.state.getTask(taskId).status, 'needs_decision');
+      assert.equal(f.ledger.outbox.list(['pending'], 20).filter(r => r.taskId === taskId && r.eventType === 'task.circuit_broken').length, 2);
+      const [again] = api.listDecisions({}) as unknown as { id: string }[];
+      api.answerDecision(again!.id, { answer });
     }
   }
 });
@@ -496,9 +501,11 @@ test('settles lost executions, fences stale writers, cleans only owned orphans a
   assert.throws(() => f.state.recordExecution('lost', { id: 'execution-lost', provider: 'codex', status: 'running', startedAt: 1 },
     { ownerId: 'worker', fencingToken: 1, nowMs: 500 }), StaleFencingTokenError);
   const second = await reconciler.reconcile('periodic');
-  assert.deepEqual(second.recoveredMerges, []);
+  assert.deepEqual(second.recoveredMerges, ['verified']);
+  assert.equal(f.state.getTask('verified').status, 'done');
+  assert.equal(f.ledger.db.prepare("SELECT count(*) AS n FROM notification_outbox WHERE task_id='verified' AND event_type='task.completed'").get()?.n, 1);
   assert.deepEqual(second.cleanedWorkers, []);
-  assert.equal(f.ledger.queryEvents().filter(({ eventType }) => eventType === 'merge.completed').length, 1);
+  assert.equal(f.ledger.queryEvents().filter(({ eventType }) => eventType === 'merge.completed').length, 2);
 });
 
 test('does not disturb an in-flight merge or a newer task lease during historical execution settlement', async (t) => {
@@ -870,4 +877,32 @@ test('orphan cleanup stops a refused ready worker once and retires unreleasable 
   assert.deepEqual(abandoned.map(event => event.entityId).sort(), ['gone', 'refused', 'released', 'unknown']);
   assert.doesNotMatch(JSON.stringify(events), /private detail/);
   assert.deepEqual(events.filter(e => e.eventType === 'reconcile.cycle_completed').map(e => (e.payload as { errors: number }).errors), [0, 0]);
+});
+
+test('unpublished ready tasks are integrated with the project contract or returned for rework without evidence', async t => {
+  const f = fixture(t);
+  f.git('switch', '--quiet', '-c', 'candidate');
+  writeFileSync(join(f.repo, 'app.txt'), 'candidate\n');
+  f.git('commit', '--quiet', '-am', 'candidate');
+  const head = f.git('rev-parse', 'HEAD');
+  f.git('switch', '--quiet', 'main');
+  f.ledger.db.prepare('UPDATE projects SET contract_json=?').run(JSON.stringify({
+    commands: [{ file: process.execPath, args: ['-e', 'process.exit(0)'] }],
+  }));
+  for (const id of ['published', 'missing']) {
+    f.task(id);
+    const guard = { ownerId: 'worker', fencingToken: f.state.claimTask(id, 'worker', 100, 0).fencingToken, nowMs: 2 };
+    f.state.transitionTask(id, 'running', guard);
+    f.state.transitionTask(id, 'verifying', guard);
+    if (id === 'published') f.state.recordVerdict(id, 'verified', { baseCommit: f.base, headCommit: head }, guard);
+    f.state.transitionTask(id, 'ready_to_merge', guard);
+  }
+  const reconciler = new Reconciler(f.ledger, new FixtureOrca(), { clock: () => 500, tempRoot: f.scratch });
+  const report = await reconciler.reconcile('periodic');
+  assert.deepEqual(report.errors, []);
+  assert.deepEqual(report.recoveredMerges, ['published'], JSON.stringify(f.ledger.queryEvents().at(-1)));
+  assert.equal(f.state.getTask('published').status, 'done');
+  assert.equal(f.state.getTask('missing').status, 'rework_queued');
+  assert.equal(f.git('show', 'HEAD:app.txt'), 'candidate');
+  assert.deepEqual(f.ledger.outbox.list(['pending'], 10).map(r => r.eventType), ['task.completed']);
 });

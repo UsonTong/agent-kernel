@@ -91,7 +91,7 @@ export class Ledger {
   }
 
   appendEvent(input: EventInput): LedgerEvent {
-    const type = this.outbox.enabled && input.taskId && notificationType(input);
+    const type = this.outbox.enabled && notificationType(input);
     if (!type) return appendEvent(this.db, input);
     return writeTransaction(this.db, () => {
       const event = appendEvent(this.db, input);

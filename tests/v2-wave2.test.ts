@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
+import { KernelApiService } from '../src/api/service.js';
 import { buildLocalOrcaOptions, startKernel } from '../src/cli.js';
 import { resolveWindowsNativeConfig } from '../src/runtime/windows-native.js';
 import { isolateSystemTemp } from './isolated-temp.js';
@@ -58,7 +59,7 @@ function http(
 
 async function apiFixture(t: TestContext, settings: Partial<KernelApiOptions> = {}) {
   const root = mkdtempSync(join(process.cwd(), '.test-tmp-v2-wave2-'));
-  const ledger = new ObservableLedger(join(root, 'ledger.sqlite'));
+  const ledger = new ObservableLedger(join(root, 'ledger.sqlite'), undefined, { KERNEL_NOTIFY_TARGET: 'bot:demo' });
   const api = createKernelApiServer({
     ledger,
     token,
@@ -184,6 +185,8 @@ test('DAG dependsOn blocking, DFS cycle rejection, fanout join unlock, and upstr
     joinPolicy: 'any',
   });
 
+  await post('/api/tasks', { id: 'leaf', projectId: 'dag-proj', title: 'Leaf', dependsOn: ['down-cancel'] });
+  assert.equal(ledger.outbox.list(['pending'], 50).filter(r => r.eventType === 'batch.settled').length, 0);
   // Fail u-fail -> down-cancel auto-cancelled, down-block auto-paused (dagStatus='blocked'), down-any still queued
   await post('/api/tasks/u-fail/fail', { reason: 'Simulated upstream error' });
   const downCancel = await get('/api/tasks/down-cancel');
@@ -194,6 +197,14 @@ test('DAG dependsOn blocking, DFS cycle rejection, fanout join unlock, and upstr
   assert.ok(ledger.queryEvents({ taskId: 'down-cancel' }).some((e) => e.eventType === 'dag.downstream_cancelled'));
   assert.ok(ledger.queryEvents({ taskId: 'down-block' }).some((e) => e.eventType === 'dag.downstream_blocked'));
 
+  const summaries = ledger.outbox.list(['pending'], 50).filter(r => r.eventType === 'dag.interrupted');
+  assert.deepEqual(summaries.map(r => r.taskId), ['u-fail']);
+  const summary = ledger.queryEvents().find(e => e.eventId === summaries[0]!.eventId)!;
+  assert.deepEqual((summary.payload as { branches: unknown[] }).branches, [
+    { id: 'down-cancel', title: 'Down Cancel', status: 'cancelled' },
+    { id: 'down-block', title: 'Down Block', status: 'paused' },
+    { id: 'leaf', title: 'Leaf', status: 'cancelled' },
+  ]);
   // Completing u-ok unlocks down-any (joinPolicy='any') even though u-fail failed
   state.completeDirectTask('u-ok', { nowMs: 2000 });
   const downAny = await get('/api/tasks/down-any');
@@ -740,4 +751,21 @@ test('windows-native mode omits --environment on local Orca CLI and treats win-n
   for (const args of recordedArgs) {
     assert.equal(args.includes('--environment'), false, `Unexpected --environment in local win-native args: ${JSON.stringify(args)}`);
   }
+});
+
+test('spawn_subtasks without a join settles once after the last sibling commits', async t => {
+  const { ledger } = await apiFixture(t);
+  const service = new KernelApiService(ledger);
+  const state = new TaskStateMachine(ledger);
+  service.enqueueTask({ id: 'root', title: 'Root' });
+  const lease = state.claimTask('root', 'worker', 60_000, Date.now());
+  state.transitionTask('root', 'running', { ownerId: 'worker', fencingToken: lease.fencingToken });
+  const batch = service.spawnSubtasks('root', { tasks: [{ title: 'First' }, { title: 'Second' }] });
+  state.completeDirectTask(batch.taskIds[1]!);
+  assert.equal(ledger.outbox.list(['pending'], 10).length, 0);
+  state.completeDirectTask(batch.taskIds[0]!);
+  state.completeDirectTask(batch.taskIds[0]!);
+  assert.deepEqual(ledger.outbox.list(['pending'], 10).map(r => r.eventType), ['batch.settled']);
+  const summary = ledger.queryEvents().find(e => e.eventType === 'batch.settled')!;
+  assert.deepEqual((summary.payload as { branches: { title: string }[] }).branches.map(b => b.title).sort(), ['First','Second']);
 });

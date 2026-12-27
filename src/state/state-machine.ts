@@ -227,6 +227,7 @@ export class TaskStateMachine {
       if (nextStatus === 'done' || nextStatus === 'failed') {
         this.ledger.outbox.enqueue(transition, nextStatus === 'done' ? 'task.completed' : 'task.failed');
       }
+      if (nextStatus === 'cancelled') this.ledger.outbox.enqueue(transition, 'task.cancelled');
       if (nextStatus === 'done' && opts.landed) {
         this.appendExpressLanded(updated, opts.landed.headCommit, opts.landed.baseCommit, opts.landed.branch);
       }
@@ -633,6 +634,15 @@ export class TaskStateMachine {
       if (event) this.appendTaskEvent(updated, event.type, event.payload);
       this.insertDecisionCard(taskId, card, nowMs, updated.fencingToken);
       return updated;
+    });
+  }
+
+  replaceSkippedDecision(taskId: string, card: DecisionCardInput, nowMs: number): void {
+    writeTransaction(this.ledger.db, () => {
+      const task = this.getTask(taskId);
+      if (task.status !== 'needs_decision' || this.ledger.db.prepare(`SELECT 1 FROM decision_cards
+        WHERE task_id=? AND status='open' AND kind NOT IN ('worker_question','worker_escalation')`).get(taskId)) return;
+      this.insertDecisionCard(taskId, card, nowMs, task.fencingToken);
     });
   }
 

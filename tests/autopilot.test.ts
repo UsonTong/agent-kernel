@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { KernelApiService } from '../src/api/service.js';
+import { OutboxRelay } from '../src/outbox/relay.js';
 import { sampleWorker } from '../src/orca/observation.js';
 import { isTransientNetworkEscalation } from '../src/autopilot/network-retry.js';
 import { readExecutionHealth } from '../src/state/execution-health.js';
@@ -145,7 +146,7 @@ function fixture(t: TestContext, options: Partial<AutopilotOptions> = {}) {
   mkdirSync(repo);
   git(repo, 'init', '--quiet', '--initial-branch=main');
   const baseCommit = commitFiles(repo, { 'src/app.mjs': baseSource, 'tests/app.test.mjs': testSource }, 'base');
-  const ledger = new Ledger(join(root, 'ledger.sqlite'));
+  const ledger = new Ledger(join(root, 'ledger.sqlite'), undefined, { KERNEL_NOTIFY_TARGET: 'bot:demo' });
   const contract = { commands: [{ file: process.execPath, args: ['--test', 'tests/app.test.mjs'], cwd: '.', timeoutMs: 60_000 }],
     protectedPaths: ['tests'], allowNewTestsWithSourceChanges: false };
   const insert = ledger.db.prepare(`INSERT INTO projects (id, name, repo_path, default_branch, verify_command, max_concurrency,
@@ -2474,6 +2475,14 @@ test('low disk defers coding and verification, deduplicates the alert, and autom
   assert.deepEqual((await pass(autopilot)).dispatched, []);
   assert.deepEqual((await pass(autopilot)).dispatched, []);
   assert.deepEqual(cards(), ['open']);
+  const sent: string[] = [];
+  const relay = new OutboxRelay(f.ledger.outbox, {}, { send: async m => { sent.push(m.body); } });
+  relay.start();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await relay.stop();
+  assert.equal(sent.length, 1);
+  assert.match(sent[0]!, /磁盘空间不足[\s\S]*请释放磁盘空间/);
+  assert.match(String(f.ledger.outbox.list(['sent'], 1)[0]!.entityKey), /^system:disk:/);
   freeGiB = 5;
   assert.equal((await pass(autopilot)).dispatched.length, 2);
   assert.deepEqual(cards(), ['superseded']);
@@ -2586,4 +2595,59 @@ test('ADR-17: Wave 0 -> Wave 1 inherits immutable verified headCommit, skips rea
   assert.equal(roW1Start.baseBranch, 'main');
   const roW1Dispatch = f.ledger.queryEvents({ taskId: 'ro-w1' }).find((e) => e.eventType === 'task.dispatched')!;
   assert.equal((roW1Dispatch.payload as { inheritedCommit?: string }).inheritedCommit, undefined);
+});
+
+test('a failed receipt is retried after card insertion aborts, and skipped re-review gets a usable replacement', async t => {
+  const errors: unknown[] = [];
+  const f = fixture(t, { onError: error => errors.push(error) });
+  const autopilot = f.make();
+  f.enqueue('receipt', 'p1', {}, 0);
+  await pass(autopilot);
+  const db = f.ledger.db;
+  db.exec(`CREATE TEMP TRIGGER reject_card BEFORE INSERT ON decision_cards
+    BEGIN SELECT RAISE(ABORT, 'simulated crash'); END`);
+  f.orca.post('ctx_1', 'worker_done', 'could not implement', { outcome: 'failed' });
+  await pass(autopilot);
+  assert.ok(errors.some(e => String(e).includes('simulated crash')), String(errors));
+  assert.equal(f.status('receipt').status, 'running');
+  assert.equal(f.events('receipt').includes('autopilot.message_received'), false);
+  assert.equal(f.ledger.outbox.list(['pending'], 10).length, 0);
+  db.exec('DROP TRIGGER reject_card');
+  await pass(autopilot);
+  assert.equal(f.status('receipt').status, 'needs_decision');
+  assert.equal(f.events('receipt').filter(e => e === 'autopilot.message_received').length, 1);
+  const first = db.prepare("SELECT id FROM decision_cards WHERE status='open'").get()!;
+  db.exec(`UPDATE decision_cards SET options_json='["重跑审查","结案为失败"]';
+    UPDATE executions SET worktree_path=NULL`);
+  f.service.answerDecision(String(first.id), { answer: '1' });
+  await pass(autopilot);
+  await pass(autopilot);
+  const cards = db.prepare("SELECT id,question,options_json FROM decision_cards WHERE status='open'").all();
+  assert.equal(cards.length, 1);
+  assert.notEqual(cards[0]!.id, first.id);
+  assert.match(String(cards[0]!.question), /证据/);
+  assert.deepEqual(JSON.parse(String(cards[0]!.options_json)), ['再派一轮返工', '结案为失败']);
+  assert.equal(f.ledger.outbox.list(['pending'], 10).filter(r => r.eventType === 'decision.opened').length, 2);
+  f.service.answerDecision(String(cards[0]!.id), { answer: '2' });
+  await pass(autopilot);
+  assert.equal(f.status('receipt').status, 'failed');
+});
+
+test('persistent dispatch configuration failures notify once per task and reason across ticks and restarts', async t => {
+  const f = fixture(t);
+  f.ledger.db.exec('UPDATE projects SET contract_json=NULL');
+  f.enqueue('contract');
+  const pilot = f.make();
+  await pass(pilot);
+  await pass(pilot);
+  await pass(f.make());
+  assert.equal(f.orca.starts.length, 0);
+  assert.deepEqual(f.ledger.outbox.list(['pending'], 10).map(r => r.eventType), ['autopilot.dispatch_blocked']);
+  const sent: string[] = [];
+  const relay = new OutboxRelay(f.ledger.outbox, {}, { send: async m => { sent.push(m.body); } });
+  relay.start();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await relay.stop();
+  assert.equal(sent.length, 1);
+  assert.match(sent[0]!, /contract[\s\S]*project_contract_missing/);
 });

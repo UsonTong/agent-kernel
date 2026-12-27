@@ -1,13 +1,21 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { EventInput, LedgerEvent } from '../ledger/events.js';
+import { appendEvent, type EventInput, type LedgerEvent } from '../ledger/events.js';
 import { afterCommit, writeTransaction } from '../ledger/transaction.js';
 
 export const outboxStatuses = ['pending', 'sending', 'sent', 'superseded', 'dead'];
-export type NotificationType = 'task.completed' | 'task.failed' | 'task.circuit_broken' | 'decision.opened';
+export type NotificationType = 'task.completed' | 'task.failed' | 'task.circuit_broken' | 'decision.opened'
+  | 'request.failed' | 'request.answered' | 'autopilot.dispatch_blocked' | 'batch.settled' | 'dag.interrupted';
+type Trigger = Exclude<NotificationType, 'batch.settled'> | 'task.cancelled';
 
-export function notificationType(input: EventInput): NotificationType | undefined {
+export function notificationType(input: EventInput): Trigger | undefined {
   switch (input.eventType) {
     case 'circuit.tripped': return 'task.circuit_broken';
+    case 'decision.unparsed': return 'decision.opened';
+    case 'request.failed':
+    case 'request.answered':
+    case 'autopilot.dispatch_blocked':
+    case 'dag.interrupted':
+    case 'task.cancelled':
     case 'task.circuit_broken':
     case 'task.completed':
     case 'task.failed':
@@ -19,14 +27,15 @@ const columns = `id, event_id AS eventId, entity_key AS entityKey, event_type AS
   target, channel, dedupe_key AS dedupeKey, status, attempts, max_attempts AS maxAttempts,
   next_attempt_at AS nextAttemptAt, claimed_at AS claimedAt, last_error AS lastError,
   last_error_code AS lastErrorCode, created_at AS createdAt, sent_at AS sentAt,
-  task_id AS taskId, project_id AS projectId, decision_id AS decisionId, title`;
+  task_id AS taskId, project_id AS projectId, decision_id AS decisionId, title, superseded_reason AS supersededReason`;
 
 export interface Claim {
   id: number;
   eventId: string;
   eventType: NotificationType;
   target: string;
-  taskId: string;
+  taskId: string | null;
+  projectId: string;
   decisionId: string | null;
   attempts: number;
   maxAttempts: number;
@@ -45,21 +54,92 @@ export class OutboxStore {
 
   get enabled(): boolean { return !!this.target; }
 
-  enqueue(event: LedgerEvent, type: NotificationType): void {
-    if (!this.enabled || !event.taskId) return;
-    const decision = type === 'decision.opened' ? event.entityId : null;
+  enqueue(event: LedgerEvent, type: Trigger): void {
+    if (!this.enabled) return;
+    const { entityId: id, taskId } = event;
+    const payload = event.payload as Record<string, unknown> | null;
+    if (type === 'request.failed' || type === 'request.answered') {
+      const request = this.db.prepare(`SELECT project_id, status, json_array_length(enqueued_task_ids_json) AS count
+        FROM plan_requests WHERE id=?`).get(id);
+      if (!request || request.status !== (type === 'request.failed' ? 'failed' : 'answered') || (type === 'request.answered' && request.count !== 0)) return;
+      this.insert(event, type, 'request:' + id, id, String(request.project_id), type);
+      return;
+    }
+    if (type === 'decision.opened') {
+      const card = this.db.prepare(`SELECT project_id, title FROM decision_cards
+        WHERE id=? AND task_id IS ? AND status='open'`).get(id, taskId);
+      if (!card) return;
+      let key = id;
+      if (event.eventType === 'decision.unparsed') {
+        const count = Number(this.db.prepare(`SELECT count(*) AS n FROM events WHERE entity_type='decision'
+          AND entity_id=? AND event_type='decision.unparsed'`).get(id)!.n);
+        if (count > 3) return;
+        key += ':retry:' + count;
+      }
+      const entity = taskId ?? (payload?.volume ? 'system:disk:' + payload.volume : 'decision:' + id);
+      this.insert(event, type, entity, key, String(card.project_id), String(card.title), id);
+      return;
+    }
+    if (!taskId) return;
+    const task = this.db.prepare(`SELECT project_id, title, fencing_token, fanout_parent_id,
+      json_extract(spec_json,'$.lane') AS lane, json_extract(spec_json,'$.waveRole') AS role
+      FROM tasks WHERE id=?`).get(taskId);
+    if (!task) return;
+    const project = String(task.project_id);
+    const grouped = task.fanout_parent_id !== null || task.role === 'intermediate'
+      || (task.role === 'join' && type === 'task.cancelled');
+    if (grouped && (type === 'task.completed' || type === 'task.failed' || type === 'task.cancelled')) {
+      this.settleBatch(event, task.fanout_parent_id as string | null, project);
+      if (type === 'task.completed' && task.role !== 'join' && task.lane !== 'express') return;
+    }
+    if (type === 'task.cancelled') return;
+    let key = taskId;
+    if (type === 'task.circuit_broken') {
+      // Releasing a lease advances the fence. The escalation belongs to the attempt that just ended.
+      const attempt = payload?.previousFencingToken ?? event.fencingToken ?? task.fencing_token;
+      key += payload?.role === 'reviewer' ? ':review:' + event.eventId : ':attempt:' + attempt;
+    }
+    if (type === 'autopilot.dispatch_blocked') key = JSON.stringify([taskId, payload?.reason]);
+    this.insert(event, type, taskId, key, project, String(task.title));
+  }
+
+  private insert(event: LedgerEvent, type: NotificationType, entity: string, key: string,
+    project: string, title: string, decision: string | null = null) {
     const now = iso(event.ts);
-    const result = this.db.prepare(`INSERT OR IGNORE INTO notification_outbox
-        (event_id, entity_key, event_type, target, dedupe_key, task_id, project_id, decision_id,
-         title, payload_json, next_attempt_at, created_at)
-      SELECT ?, id, ?, ?, ?, id, project_id, ?, title, json_object('seq', ?), ?, ?
-      FROM tasks WHERE id=? AND (? != 'task.completed' OR
-        json_extract(spec_json,'$.lane')='express' OR json_extract(spec_json,'$.waveRole')='join'
-        OR (fanout_parent_id IS NULL AND coalesce(json_extract(spec_json,'$.waveRole'),'')!='intermediate'))
-        AND (? IS NULL OR EXISTS (SELECT 1 FROM decision_cards WHERE id=? AND task_id=tasks.id AND status='open'))`)
-      .run(event.eventId, type, this.target, `${type}:${decision ?? event.taskId}:home`, decision,
-        event.seq, now, now, event.taskId, type, decision, decision);
+    const result = this.db.prepare(`INSERT INTO notification_outbox
+      (event_id, entity_key, event_type, target, dedupe_key, task_id, project_id, decision_id,
+       title, payload_json, next_attempt_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,json_object('seq',?),?,?)
+      ON CONFLICT(dedupe_key) DO NOTHING`)
+      .run(event.eventId, entity, type, this.target, `${type}:${key}:home`, event.taskId, project, decision,
+        title, event.seq, now, now);
     if (result.changes) afterCommit(this.db, this.notify);
+  }
+
+  private settleBatch(event: LedgerEvent, parent: string | null, project: string) {
+    // A join may anchor a Planner batch. Follow hard edges in both directions for unanchored groups
+    // so a cancelled join cannot turn its siblings into separate one-branch summaries.
+    const members = this.db.prepare(`WITH RECURSIVE members(id) AS (
+      SELECT id FROM tasks WHERE fanout_parent_id=?
+      UNION SELECT ? WHERE ? IS NULL
+      UNION SELECT t.id FROM members m JOIN task_edges e ON e.kind='depends_on'
+        AND (e.from_task_id=m.id OR e.to_task_id=m.id)
+        JOIN tasks t ON t.id=CASE WHEN e.from_task_id=m.id THEN e.to_task_id ELSE e.from_task_id END
+        WHERE ? IS NULL AND json_extract(t.spec_json,'$.waveRole') IN ('intermediate','join')
+    )
+    SELECT id, title, status, fanout_parent_id AS parent, json_extract(spec_json,'$.waveRole') AS role
+    FROM tasks WHERE id IN members
+      OR id IN (SELECT t.id FROM task_edges e JOIN tasks t ON t.id=e.to_task_id
+        WHERE e.kind='depends_on' AND e.from_task_id IN members AND json_extract(t.spec_json,'$.waveRole')='join')
+    ORDER BY id`).all(parent, event.taskId, parent, parent) as { id: string; title: string; status: string; role: string | null; parent: string | null }[];
+    if (members.some(m => m.role === 'join' ? m.status !== 'cancelled'
+      : !['done', 'failed', 'cancelled'].includes(m.status))) return;
+    const branches = members.filter(m => m.role !== 'join').map(({ id, title, status }) => ({ id, title, status }));
+    if (!branches.length) return;
+    const root = parent ?? members.find(m => m.parent)?.parent ?? branches[0]!.id;
+    if (this.db.prepare('SELECT 1 FROM notification_outbox WHERE dedupe_key=?').get(`batch.settled:${root}:home`)) return;
+    const summary = appendEvent(this.db, { entityType: 'workflow', entityId: root, ts: event.ts,
+      eventType: 'batch.settled', payload: { branches } });
+    this.insert(summary, 'batch.settled', 'batch:' + root, root, project, '批次收官');
   }
 
   summary(now = Date.now()) {
@@ -87,10 +167,10 @@ export class OutboxStore {
     return writeTransaction(this.db, () => {
       const filter = ids ? JSON.stringify(ids) : null;
       const rows = this.db.prepare(`UPDATE notification_outbox SET status='pending', attempts=0, claimed_at=NULL,
-        next_attempt_at=?, last_error=NULL, last_error_code=NULL, payload_json=json_remove(payload_json,'$.failedAt')
+        target=coalesce(nullif(?,''),target), next_attempt_at=?, last_error=NULL, last_error_code=NULL, payload_json=json_remove(payload_json,'$.failedAt')
         WHERE id IN (SELECT id FROM notification_outbox WHERE status='dead'
           AND (? IS NULL OR id IN (SELECT value FROM json_each(?))) ORDER BY id LIMIT ?) RETURNING id`)
-        .all(iso(Date.now()), filter, filter, limit);
+        .all(this.target, iso(Date.now()), filter, filter, limit);
       if (rows.length) afterCommit(this.db, this.notify);
       return { ok: true, replayed: rows.length, ids: rows.map(row => Number(row.id)).sort((a, b) => a - b) };
     });
@@ -115,10 +195,10 @@ export class OutboxStore {
         ORDER BY n.id LIMIT ?) RETURNING ${columns}`).all(time, time, limit) as unknown as Claim[];
   }
 
-  finish(row: Claim, status: 'sent' | 'superseded', now: number) {
+  finish(row: Claim, status: 'sent' | 'superseded', now: number, reason: string | null = null) {
     return this.db.prepare(`UPDATE notification_outbox SET status=?, sent_at=?, claimed_at=NULL,
-      last_error=NULL, last_error_code=NULL WHERE id=? AND status='sending' AND claimed_at=? AND attempts=?`)
-      .run(status, iso(now), row.id, row.claimedAt, row.attempts);
+      last_error=NULL, last_error_code=NULL, superseded_reason=? WHERE id=? AND status='sending' AND claimed_at=? AND attempts=?`)
+      .run(status, iso(now), reason, row.id, row.claimedAt, row.attempts);
   }
 
   fail(row: Claim, code: string, message: string, now: number, retryAt: number | null) {

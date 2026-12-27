@@ -27,15 +27,17 @@
 3. 最多 20 个基线已有的常规命名测试文件或夹具目录内的普通文件。使用仓库相对路径，去首尾空白并统一为 `/`，拒绝重复、穿越、通配、隐藏路径、敏感项、构建及校验配置、固定依赖、只追加路径与 `contract.protectedPaths`。删除、改名和模式变化仍会被拦截。
 4. 更新不会自动重启任务。对验收失败的待决卡调用 `answer_decision`，传入 `decisionId` 和 `answer` 为 `重跑审查`，复用原提交且不增加返工次数。核对 `task.protected_files_updated` 和新判决的 `verdictEvidence.exemptedProtectedFiles`。
 
-## 通知积压与死信重放（ADR-19）
+## 通知积压与死信重放（ADR-19、ADR-22）
 
 计划任务通过 `--from` 显式指定发送端，默认 `agent-kernel`，可用 `KERNEL_NOTIFY_FROM` 覆盖。遇 `NO_ACTIVE_SENDER_TERMINAL` 时检查发送端配置，修复后重放死信。非零退出时，`lastError` 和错误日志保留脱敏后的首行摘要，优先读取标准错误，最多 240 字符。
 
-1. 升级前按下节备份并确认完整性为 `ok`。v8 不回填旧任务或旧决策。切换时停用旧轮询转发器，避免重复通知。服务环境中设置 `KERNEL_NOTIFY_TARGET`（示例 `bot:demo`）。目标为空或 `KERNEL_OUTBOX_ENABLED=false` 时暂停入队和发送，已有记录保留。重新启用后继续处理积压，既有记录沿用入队目标。
+1. 升级前按下节备份并确认完整性为 `ok`。v9 保留 v8 的队列、尝试次数和租约，不补发历史缺行。切换时停用旧轮询转发器，避免重复通知。服务环境中设置 `KERNEL_NOTIFY_TARGET`（示例 `bot:demo`）。目标为空或 `KERNEL_OUTBOX_ENABLED=false` 时暂停入队和发送，已有记录保留。重新启用后继续处理积压，既有记录沿用入队目标。
 2. 通过已鉴权客户端检查 `GET /api/health` 或 `GET /health` 的 `outbox`。核对 `enabled`、`pendingCount`、`sendingCount`、`deadCount`、`lastSuccessAt`。若 `oldestPendingAgeMs` 持续增长，查 `GET /api/outbox?status=pending,sending,dead&limit=50`（默认 50，最多 200），按 `entityKey` 找最早未完成的 ID。
-3. `pending` 等待首发或退避，`sending` 持有租约。默认超过 90 秒（`KERNEL_OUTBOX_LEASE_MS`）按 `LEASE_TIMEOUT` 回收，未耗尽尝试次数时立即重排。成功为 `sent`，发前判定过时为 `superseded`。可重试故障依次等待 10 秒、30 秒、2 分钟、5 分钟，此后保持 5 分钟，均有上下 20% 抖动。第 6 次失败或配置错误进入 `dead`。
-4. 对照 `lastErrorCode`、`lastError` 和 `notification_outbox` 的 `error` 日志。遇 `ENOENT_BINARY` 核实服务环境中的 `KERNEL_ORCA_BIN`、`ORCA_BIN`、`ORCA_CLI_COMMAND` 和本地安装目录下的 `orca.exe` 或 `orca.cmd`。遇 `ENOENT_CWD` 检查服务临时目录是否存在且可写。超时或拒连时核实 Orca 可用性。遇 `INVALID_TARGET` 或 `CONFIG_ERROR` 先核对目标、命令参数和客户端版本，确认记录中的目标有效再重放。
-5. 修复后用已鉴权的 `POST /api/outbox/42/replay` 重放示例 ID。不存在返回 404，非死信返回 409。批量使用 `POST /api/outbox/replay-dead`，可附 JSON `{"ids":[42,43],"limit":2}`，省略请求体会重放全部死信。核对响应的 `replayed` 和 `ids`，再确认状态及最后成功时间。重放保留事件 ID 和去重键，收件端按事件 ID 去重。
+3. `pending` 等待首发或退避，`sending` 持有租约。默认超过 90 秒（`KERNEL_OUTBOX_LEASE_MS`）按 `LEASE_TIMEOUT` 回收，未耗尽尝试次数时立即重排。成功为 `sent`，发前判定过时为 `superseded`，通过 `GET /api/outbox?status=superseded` 查看 `supersededReason`。可重试故障依次等待 10 秒、30 秒、2 分钟、5 分钟，此后保持 5 分钟，均有上下 20% 抖动。第 6 次失败或配置错误进入 `dead`。
+4. 对照 `lastErrorCode`、`lastError` 和 `notification_outbox` 的 `error` 日志。遇 `ENOENT_BINARY` 核实服务环境中的 `KERNEL_ORCA_BIN`、`ORCA_BIN`、`ORCA_CLI_COMMAND` 和本地安装目录下的 `orca.exe` 或 `orca.cmd`。遇 `ENOENT_CWD` 检查服务临时目录是否存在且可写。超时或拒连时核实 Orca 可用性。遇 `INVALID_TARGET` 或 `CONFIG_ERROR` 先核对目标、命令参数和客户端版本，确认当前生效的通知目标有效再重放。
+5. 修复后用已鉴权的 `POST /api/outbox/42/replay` 重放示例 ID。不存在返回 404，非死信返回 409。批量使用 `POST /api/outbox/replay`（兼容 `POST /api/outbox/replay-dead`），可附 JSON `{"ids":[42,43],"limit":2}`，省略请求体会重放全部死信。核对响应的 `replayed` 和 `ids`，再确认状态及最后成功时间。单条及批量重放默认使用当前启用的通知目标，未启用时保留原目标。重放保留事件 ID 和去重键，收件端按事件 ID 去重。
+
+派活受阻时按告警检查合约、模型映射和提供方，同一任务同一原因仅告警一次。流水线中断时按摘要检查失败源和暂停分支。若待合并任务转返工，查 `reconcile.merge_requeued`、`merge.conflict` 或 `merge.rolled_back`。回退 v9 时停写保留现场，按下节恢复升级前 v8 快照并逐项核对增量。
 
 ## SQLite 备份、恢复和补采
 

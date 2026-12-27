@@ -247,14 +247,16 @@ export interface UpstreamFailureSettlement {
 export function settleImpossibleDagTasks(ledger: Ledger, nowMs = Date.now()): UpstreamFailureSettlement[] {
   return writeTransaction(ledger.db, () => {
     const settled: UpstreamFailureSettlement[] = [];
+    const sources = new Map<string, Set<string>>();
+    const affected = new Map<string, { id: string; title: string; status: string }[]>();
     for (;;) {
       const candidates = ledger.db.prepare(`
-        SELECT DISTINCT t.id, t.status, t.fencing_token AS fencingToken, t.spec_json AS specJson
+        SELECT DISTINCT t.id, t.title, t.status, t.fencing_token AS fencingToken, t.spec_json AS specJson
         FROM tasks t
         JOIN task_edges e ON e.to_task_id = t.id AND e.kind = 'depends_on'
         WHERE t.status IN ('queued', 'rework_queued')
         ORDER BY t.created_at ASC, t.id ASC
-      `).all() as { id: string; status: string; fencingToken: number; specJson: string }[];
+      `).all() as { id: string; title: string; status: string; fencingToken: number; specJson: string }[];
 
       let changed = false;
       for (const candidate of candidates) {
@@ -315,6 +317,13 @@ export function settleImpossibleDagTasks(ledger: Ledger, nowMs = Date.now()): Up
           payload,
         });
 
+        const roots = new Set(dep.failedUpstreams.flatMap(id => [...(sources.get(id) ?? [id])]));
+        sources.set(candidate.id, roots);
+        for (const root of roots) {
+          const changes = affected.get(root) ?? [];
+          changes.push({ id: candidate.id, title: candidate.title, status: nextStatus });
+          affected.set(root, changes);
+        }
         settled.push({
           taskId: candidate.id,
           action: onUpstreamFailure === 'block' ? 'blocked' : 'cancelled',
@@ -324,6 +333,10 @@ export function settleImpossibleDagTasks(ledger: Ledger, nowMs = Date.now()): Up
         changed = true;
       }
       if (!changed) break;
+    }
+    for (const [taskId, branches] of affected) {
+      ledger.appendEvent({ entityType: 'task', entityId: taskId, taskId, ts: nowMs,
+        eventType: 'dag.interrupted', payload: { branches } });
     }
     return settled;
   });

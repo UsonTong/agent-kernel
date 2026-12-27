@@ -11,7 +11,7 @@ interface Migration {
   up?: (database: DatabaseSync) => void;
 }
 
-const migrations: readonly Migration[] = [
+export const migrations: readonly Migration[] = [
   {
     version: 1,
     sql: `
@@ -357,6 +357,45 @@ const migrations: readonly Migration[] = [
       ) STRICT;
       CREATE INDEX idx_notification_outbox_status_next ON notification_outbox(status, next_attempt_at);
       CREATE INDEX idx_notification_outbox_entity_id ON notification_outbox(entity_key, id);
+    `,
+  },
+  {
+    version: 9,
+    sql: `
+      ALTER TABLE notification_outbox RENAME TO notification_outbox_v8;
+      DROP INDEX idx_notification_outbox_status_next;
+      DROP INDEX idx_notification_outbox_entity_id;
+      CREATE TABLE notification_outbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_id TEXT NOT NULL UNIQUE,
+        entity_key TEXT NOT NULL,
+        event_type TEXT NOT NULL CHECK (event_type IN ('task.completed','task.failed','task.circuit_broken','decision.opened',
+          'request.failed','request.answered','batch.settled','dag.interrupted','autopilot.dispatch_blocked')),
+        target TEXT NOT NULL,
+        channel TEXT NOT NULL DEFAULT 'home',
+        dedupe_key TEXT NOT NULL UNIQUE,
+        task_id TEXT,
+        project_id TEXT,
+        decision_id TEXT,
+        title TEXT,
+        payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sending','sent','superseded','dead')),
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 6,
+        next_attempt_at TEXT NOT NULL,
+        claimed_at TEXT,
+        last_error TEXT,
+        last_error_code TEXT,
+        created_at TEXT NOT NULL,
+        sent_at TEXT,
+        superseded_reason TEXT
+      ) STRICT;
+      CREATE INDEX idx_notification_outbox_status_next ON notification_outbox(status, next_attempt_at);
+      CREATE INDEX idx_notification_outbox_entity_id ON notification_outbox(entity_key, id);
+      INSERT INTO notification_outbox SELECT *, NULL FROM notification_outbox_v8;
+      UPDATE sqlite_sequence SET seq = max(seq, (SELECT seq FROM sqlite_sequence WHERE name='notification_outbox_v8'))
+        WHERE name='notification_outbox' AND EXISTS (SELECT 1 FROM sqlite_sequence WHERE name='notification_outbox_v8');
+      DROP TABLE notification_outbox_v8;
     `,
   },
 ] as const;

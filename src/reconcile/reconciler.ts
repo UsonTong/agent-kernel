@@ -5,6 +5,9 @@ import type { JsonValue } from '../ledger/events.js';
 import type { Ledger } from '../ledger/ledger.js';
 import { withKernelGit, type KernelGit } from '../handoff/git.js';
 import { WorktreeBusyError, WorktreeWriterLock } from '../handoff/writer-lock.js';
+import { MergeCoordinator, ProjectMergeBusyError } from '../merge/coordinator.js';
+import { projectContract } from '../verify/project-contract.js';
+import { writeTransaction } from '../ledger/transaction.js';
 import { isSquashMerged } from '../merge/squash.js';
 import { TaskStateMachine } from '../state/state-machine.js';
 import type { TaskStatus } from '../state/status.js';
@@ -169,18 +172,18 @@ export class Reconciler {
         eventType: 'reconcile.temp_pruned', payload: { reason, count: report.prunedTempDirs } });
     }
     const merging = this.ledger.db.prepare(`
-      SELECT t.id AS taskId, p.repo_path AS repoPath, p.default_branch AS defaultBranch, t.status,
+      SELECT t.id AS taskId, p.id AS projectId, p.repo_path AS repoPath, p.default_branch AS defaultBranch, t.status,
         t.verdict, t.verdict_evidence_json AS verdictEvidence, t.fencing_token AS fencingToken
-      FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.status = 'merging' OR (t.status = 'ready_to_merge' AND EXISTS (
-        SELECT 1 FROM events e WHERE e.task_id = t.id AND e.fencing_token = t.fencing_token
-          AND e.event_type = 'lease.reclaimed' AND json_extract(e.payload_json, '$.fromStatus') = 'merging'
-      )) ORDER BY t.id
-    `).all() as unknown as TaskRow[];
+      FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.status IN ('merging','ready_to_merge')
+      ORDER BY t.id
+    `).all() as unknown as (TaskRow & { projectId: string })[];
     for (const task of merging) {
       try {
         if (await this.recoverMerge(task)) report.recoveredMerges.push(task.taskId);
       } catch (error) {
-        if (!(error instanceof WorktreeBusyError)) reportError(task.taskId, error);
+        if (error instanceof WorktreeBusyError || error instanceof ProjectMergeBusyError) continue;
+        reportError(task.taskId, error);
+        this.requeueMerge(task, 'recovery_error');
       }
     }
 
@@ -380,25 +383,51 @@ export class Reconciler {
     }
   }
 
-  private async recoverMerge(task: TaskRow): Promise<boolean> {
+  private requeueMerge(task: TaskRow, reason: string) {
+    writeTransaction(this.ledger.db, () => {
+      const current = this.state.getTask(task.taskId);
+      if (current.status !== 'ready_to_merge' || current.fencingToken !== task.fencingToken) return;
+      const nowMs = this.clock();
+      this.state.transitionTask(task.taskId, 'rework_queued', { nowMs });
+      this.ledger.appendEvent({ entityType: 'task', entityId: task.taskId, taskId: task.taskId, ts: nowMs,
+        eventType: 'reconcile.merge_requeued', payload: { reason } });
+    });
+  }
+
+  private async recoverMerge(task: TaskRow & { projectId: string }): Promise<boolean> {
     const ownerId = 'kernel-reconciler';
     const evidence = verifiedHead(task);
-    const saved = this.ledger.db.prepare(`SELECT wip_commit AS commitId,base_commit AS baseCommit FROM executions
-      WHERE task_id=? AND wip_commit IS NOT NULL ORDER BY started_at DESC LIMIT 1`).get(task.taskId) as
-      { commitId: string; baseCommit: string | null } | undefined;
+    const saved = this.ledger.db.prepare(`SELECT coalesce(
+        (SELECT json_extract(payload_json,'$.evidence.git.head') FROM events
+         WHERE entity_type='execution' AND entity_id=x.id AND event_type='reconcile.execution_reconciled'
+           AND json_extract(payload_json,'$.outcome')='completed' ORDER BY seq DESC LIMIT 1),
+        wip_commit) AS commitId,base_commit AS baseCommit FROM executions x
+      WHERE task_id=? ORDER BY fencing_token DESC, started_at DESC LIMIT 1`).get(task.taskId) as
+      { commitId: string | null; baseCommit: string | null } | undefined;
     const commit = evidence ?? saved?.commitId;
-    if (!commit || (!evidence && !this.options.verifyRecoveredCommit) || !oid.test(commit)) return false;
+    if (!commit || (!evidence && !this.options.verifyRecoveredCommit) || !oid.test(commit)) {
+      this.requeueMerge(task, 'missing_merge_evidence');
+      return false;
+    }
+    let unpublished = false;
     const writer = this.locks.acquire(task.repoPath, { ownerId, fencingToken: Math.max(task.fencingToken, 1) });
     try {
-      return await withKernelGit(this.options.tempRoot, async (git) => {
+      const recovered = await withKernelGit(this.options.tempRoot, async (git) => {
         const path = writer.worktreePath;
         const ref = task.defaultBranch.startsWith('refs/heads/') ? task.defaultBranch : `refs/heads/${task.defaultBranch}`;
         const head = await git.commitOid(path, ref);
         if (!evidence && !(await this.options.verifyRecoveredCommit?.({ taskId: task.taskId, repoPath: path,
-          commit, baseCommit: saved?.baseCommit ?? null }))) return false;
+          commit, baseCommit: saved?.baseCommit ?? null }))) {
+          this.requeueMerge(task, 'verification_failed');
+          return false;
+        }
         const matches = await git.isAncestor(path, commit, head) || await isSquashMerged({ repoPath: path,
           sourceCommit: commit, targetCommit: head, tempRoot: git.directory });
-        if (!matches || head !== await git.commitOid(path, ref)) return false;
+        if (head !== await git.commitOid(path, ref)) return false;
+        if (!matches) {
+          unpublished = true;
+          return false;
+        }
         await this.repairPublishedCheckout(git, path, ref, head);
         const now = this.clock();
         let active = this.state.getTask(task.taskId);
@@ -420,7 +449,23 @@ export class Reconciler {
         }
         return true;
       });
+      if (!unpublished || task.status !== 'ready_to_merge') return recovered;
     } finally { writer.release(); }
+
+    // A verified but unpublished candidate must still pass normal integration under the coordinator's own lock.
+    const current = this.state.getTask(task.taskId);
+    if (current.status !== 'ready_to_merge' || current.fencingToken !== task.fencingToken) return false;
+    const contract = projectContract(this.ledger, task.projectId);
+    if (!contract?.commands.length) {
+      this.requeueMerge(task, 'project_contract_missing');
+      return false;
+    }
+    const result = await new MergeCoordinator(this.ledger, this.state).mergeTask({
+      taskId: task.taskId, projectId: task.projectId, targetWorktreePath: task.repoPath, sourceCommit: commit,
+      ownerId, leaseDurationMs: 600_000, nowMs: this.clock(), verifyContract: contract,
+      ...(this.options.tempRoot ? { tempRoot: this.options.tempRoot } : {}),
+    });
+    return result.outcome === 'completed';
   }
 
   private async repairPublishedCheckout(git: KernelGit, path: string, ref: string, head: string): Promise<void> {

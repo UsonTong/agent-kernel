@@ -8,6 +8,7 @@ import { KernelApiService } from '../src/api/service.js';
 import { Autopilot, buildWorkerBrief, createKernelApiServer, Ledger, OrcaCommandError, recordProviderCooldown, resolveDocsDir, Scheduler, TaskStateMachine,
   type AutopilotOrca, type WorkerStartRequest, type OrcaWorkerEvent } from '../src/index.js';
 import { writeDoc, readMemory, flushMemory } from '../src/planner/memory.js';
+import { OutboxRelay } from '../src/outbox/relay.js';
 import { migratePlanner } from '../src/planner/schema.js';
 import { parsePlan, plannerBrief } from '../src/planner/protocol.js';
 
@@ -21,7 +22,7 @@ function fixture(t: TestContext) {
   const root = mkdtempSync(join(process.cwd(), '.test-tmp-planner-'));
   const docs = join(root, 'docs');
   const db = join(root, 'ledger.sqlite');
-  const ledger = new Ledger(db, docs);
+  const ledger = new Ledger(db, docs, { KERNEL_NOTIFY_TARGET: 'bot:demo' });
   const api = new KernelApiService(ledger);
   const repo = join(root, 'repo');
   const git = (...args: string[]) => execFileSync('git', ['-c','user.name=test','-c','user.email=t@local','-c','commit.gpgsign=false',...args],
@@ -82,7 +83,7 @@ test('planner migration is repeatable on v2 databases and preserves data and mig
   const reopened = new Ledger(ledger.path, ledger.docsDir);
   try {
     assert.deepEqual(new KernelApiService(reopened).getRequest(id), api.getRequest(id));
-    assert.deepEqual(reopened.db.prepare('SELECT version FROM schema_migrations').all().map(r => r.version), [1,2,3,4,5,6,7,8]);
+    assert.deepEqual(reopened.db.prepare('SELECT version FROM schema_migrations').all().map(r => r.version), [1,2,3,4,5,6,7,8,9]);
     assert.deepEqual(reopened.db.prepare('PRAGMA foreign_key_check').all(), []);
   } finally { reopened.close(); }
 });
@@ -1068,4 +1069,65 @@ test('ADR-17: attachments and ownerVerbatim deterministically survive Planner om
   } finally {
     await server.close();
   }
+});
+
+test('planner delivers failed, direct answers and clarification questions, suppressing stale requests and cards', async t => {
+  const f = fixture(t);
+  const sent: string[] = [];
+  const relay = new OutboxRelay(f.ledger.outbox, {}, { send: async m => { sent.push(m.body); } });
+  const drain = () => new Promise<void>(resolve => setImmediate(resolve));
+  relay.start();
+  try {
+    await drain();
+    for (const result of [answer, { action: 'invalid' }, clarify]) {
+      const id = f.submit();
+      await f.tick();
+      await f.reply(result);
+      await drain();
+      const body = sent.find(message => message.includes(id));
+      assert.ok(body && body.includes('项目：test'), JSON.stringify(sent));
+      if (result === answer) assert.ok(body.includes(answer.summary));
+      else if (result === clarify) assert.ok(body.includes(clarify.question));
+      else assert.match(body, /规划失败[\s\S]*原因：.+/);
+    }
+    assert.equal(sent.length, 3);
+    assert.deepEqual(f.ledger.outbox.list(['sent'], 10).map(r => [r.eventType, r.taskId]),
+      [['decision.opened', null], ['request.failed', null], ['request.answered', null]]);
+  } finally { await relay.stop(); }
+
+  const stale = f.submit();
+  await f.tick();
+  await f.reply(answer);
+  f.ledger.db.prepare("UPDATE plan_requests SET status='cancelled' WHERE id=?").run(stale);
+  const clarified = f.submit();
+  await f.tick();
+  await f.reply(clarify);
+  const card = f.ledger.db.prepare('SELECT decision_card_id AS id FROM plan_requests WHERE id=?').get(clarified)!;
+  f.api.answerDecision(String(card.id), { answer: '1' });
+  relay.start();
+  await drain();
+  await relay.stop();
+  assert.equal(sent.length, 3);
+  assert.ok(f.ledger.outbox.list(['superseded'], 10).every(r => r.supersededReason));
+  assert.equal(f.ledger.outbox.list(['superseded'], 10).length, 2);
+});
+
+test('Wave 0 plus Wave 1 without a join reports exactly one final batch', async t => {
+  const f = fixture(t);
+  const id = f.submit();
+  await f.tick();
+  await f.reply({ ...plan, tasks: ['root', 'left', 'right'].map((key, i) => ({
+    ...task, id: key, title: key, wave: i ? 1 : 0, ownedPaths: ['src/' + key],
+  })) });
+  const ids = f.api.getRequest(id).enqueuedTaskIds;
+  assert.equal(ids.length, 3);
+  const state = new TaskStateMachine(f.ledger);
+  const types = () => f.ledger.outbox.list(['pending'], 10).map(r => r.eventType);
+  assert.ok(!types().includes('request.answered'));
+  state.completeDirectTask(ids[0]!);
+  state.completeDirectTask(ids[1]!);
+  assert.ok(!types().includes('batch.settled'));
+  state.completeDirectTask(ids[2]!);
+  assert.equal(types().filter(type => type === 'batch.settled').length, 1);
+  assert.equal(types().filter(type => type === 'task.completed').length, 1);
 });

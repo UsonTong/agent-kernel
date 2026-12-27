@@ -610,9 +610,9 @@ export class Autopilot {
 
   private noteBlocked(taskId: string, reason: string, payload: JsonValue): void {
     if (this.blockedNotes.get(taskId) === reason) return;
-    this.blockedNotes.set(taskId, reason);
     this.ledger.appendEvent({ ts: this.clock(), entityType: 'task', entityId: taskId, taskId, eventType: 'autopilot.dispatch_blocked',
       payload: { reason, details: payload } });
+    this.blockedNotes.set(taskId, reason);
   }
 
   private diskReady(path: string, projectId: string): boolean {
@@ -1591,33 +1591,37 @@ export class Autopilot {
 
   /** Applies the failures.ts action for one worker failure. The caller holds a current lease. */
   private async applyFailure(task: TaskRow, execution: ExecutionInput, provider: string, classification: FailureClassification,
-    credentials: LeaseWriteOptions, dispatchId: string | null, detail: string, interactive = false): Promise<void> {
-    const now = credentials.nowMs ?? this.clock();
-    const cooldown = { quota: 3_600_000, rateLimit: 300_000, circuit: 3_600_000, ...this.options.cooldownMs };
-    const stop = async () => {
-      if (!dispatchId) return;
+    credentials: LeaseWriteOptions, dispatchId: string | null, detail: string, interactive = false, receipt?: OrcaWorkerEvent): Promise<void> {
+    writeTransaction(this.ledger.db, () => {
+      if (receipt) execution = { ...execution, finishedAt: this.receive(task, receipt) };
+      this.settleFailure(task, execution, provider, classification, credentials, detail, interactive);
+    });
+    if (dispatchId) {
       await this.client(execution.executionEnvironment).stopWorker(dispatchId).catch(() => undefined);
       await this.client(execution.executionEnvironment).releaseWorker(dispatchId).catch(() => undefined);
-    };
+    }
+  }
+
+  private settleFailure(task: TaskRow, execution: ExecutionInput, provider: string, classification: FailureClassification,
+    credentials: LeaseWriteOptions, detail: string, interactive: boolean): void {
+    const now = credentials.nowMs ?? this.clock();
+    const cooldown = { quota: 3_600_000, rateLimit: 300_000, circuit: 3_600_000, ...this.options.cooldownMs };
     const details = { category: classification.category, action: classification.action, provider, detail: detail.slice(0, 2000) };
     if (classification.action === 'trip_circuit') {
-      writeTransaction(this.ledger.db, () => {
-        recordProviderCooldown(this.ledger, provider, now + cooldown.circuit, now, { reason: classification.category });
-        this.ledger.appendEvent({ ts: now, entityType: 'provider', entityId: providerName(provider), taskId: task.taskId,
-          eventType: 'circuit.tripped', payload: details });
-        // An interactive startup prompt still needs a decision. An explicit auth rejection can switch immediately.
-        if (!interactive && classification.category === 'auth_invalid'
-          && !parseTaskSpec(JSON.parse(task.specJson) as JsonValue, task.title).provider
-          && this.options.router?.fallbackProviders?.some((candidate) => this.availability(candidate).allowed)
-          && this.automaticRetries(task.taskId) < (this.options.maxAutomaticRetries ?? 3)) {
-          this.state.releaseForRetry(task.taskId, { reason: classification.category, countRework: false, execution, details }, credentials);
-          return;
-        }
-        this.state.escalateTask(task.taskId, this.card(task, 'circuit_tripped', `熔断：${provider} ${classification.category}`,
-          `任务「${task.title}」的 worker 因 ${classification.category} 停止，已熔断 ${provider} 并冷却。\n\n${detail}`,
-          '请处理登录或配置后选择：再派一轮（换家或等冷却结束），还是结案为失败？', details), credentials, execution);
-      });
-      await stop();
+      recordProviderCooldown(this.ledger, provider, now + cooldown.circuit, now, { reason: classification.category });
+      this.ledger.appendEvent({ ts: now, entityType: 'provider', entityId: providerName(provider), taskId: task.taskId,
+        eventType: 'circuit.tripped', payload: details });
+      // An interactive startup prompt still needs a decision. An explicit auth rejection can switch immediately.
+      if (!interactive && classification.category === 'auth_invalid'
+        && !parseTaskSpec(JSON.parse(task.specJson) as JsonValue, task.title).provider
+        && this.options.router?.fallbackProviders?.some((candidate) => this.availability(candidate).allowed)
+        && this.automaticRetries(task.taskId) < (this.options.maxAutomaticRetries ?? 3)) {
+        this.state.releaseForRetry(task.taskId, { reason: classification.category, countRework: false, execution, details }, credentials);
+        return;
+      }
+      this.state.escalateTask(task.taskId, this.card(task, 'circuit_tripped', `熔断：${provider} ${classification.category}`,
+        `任务「${task.title}」的 worker 因 ${classification.category} 停止，已熔断 ${provider} 并冷却。\n\n${detail}`,
+        '请处理登录或配置后选择：再派一轮（换家或等冷却结束），还是结案为失败？', details), credentials, execution);
       return;
     }
     if (classification.action === 'fail_or_rework') {
@@ -1627,22 +1631,18 @@ export class Autopilot {
         this.state.escalateTask(task.taskId, this.card(task, 'verification_failed', `返工已达上限：${task.title}`,
           `worker 报告失败，已返工 ${task.reworkCount} 轮。\n\n${detail}`, '再派一轮返工，还是结案为失败？', details), credentials, execution);
       }
-      await stop();
       return;
     }
     const until = classification.action === 'handoff_or_cooldown'
       ? (classification.resetAt ? Math.max(Date.parse(classification.resetAt), now + 60_000) : now + cooldown.quota)
       : now + cooldown.rateLimit;
-    writeTransaction(this.ledger.db, () => {
-      recordProviderCooldown(this.ledger, provider, until, now, { reason: classification.category });
-      if (this.automaticRetries(task.taskId) >= (this.options.maxAutomaticRetries ?? 3)) {
-        this.state.escalateTask(task.taskId, this.card(task, 'circuit_tripped', `自动重试已达上限：${task.title}`,
-          `worker 多次因 ${classification.category} 中断。\n\n${detail}`, '再派一轮，还是结案为失败？', details), credentials, execution);
-        return;
-      }
-      this.state.releaseForRetry(task.taskId, { reason: classification.category, countRework: false, execution, details }, credentials);
-    });
-    await stop();
+    recordProviderCooldown(this.ledger, provider, until, now, { reason: classification.category });
+    if (this.automaticRetries(task.taskId) >= (this.options.maxAutomaticRetries ?? 3)) {
+      this.state.escalateTask(task.taskId, this.card(task, 'circuit_tripped', `自动重试已达上限：${task.title}`,
+        `worker 多次因 ${classification.category} 中断。\n\n${detail}`, '再派一轮，还是结案为失败？', details), credentials, execution);
+      return;
+    }
+    this.state.releaseForRetry(task.taskId, { reason: classification.category, countRework: false, execution, details }, credentials);
   }
 
   private processed(messageId: string, taskId: string): boolean {
@@ -1934,10 +1934,9 @@ export class Autopilot {
       }
       return;
     }
-    const finishedAt = this.receive(task, event);
-    await this.applyFailure(task, this.executionInput(execution, { status: 'failed', failureClass: effective.category, finishedAt }),
+    await this.applyFailure(task, this.executionInput(execution, { status: 'failed', failureClass: effective.category }),
       execution.provider, effective, credentials, execution.dispatchId, text,
-      event.stopReason === 'start-blocked' || event.stopReason === 'agent-interactive-prompt');
+      event.stopReason === 'start-blocked' || event.stopReason === 'agent-interactive-prompt', event);
   }
 
   private reviewerCandidates(task: TaskRow, author: string): ReviewerCandidate[] {
@@ -2436,6 +2435,14 @@ export class Autopilot {
       const now = this.clock();
       const record = (payload: JsonValue) => this.ledger.appendEvent({ ts: now, entityType: 'decision', entityId: card.id, taskId: card.taskId,
         fencingToken: task.fencingToken, eventType: 'decision.applied', payload });
+      const skip = (reason: string, explanation: string, messageId?: string | null) => writeTransaction(this.ledger.db, () => {
+        record({ action: 'skipped', reason, ...(messageId === undefined ? {} : { messageId }) });
+        this.state.replaceSkippedDecision(task.taskId, {
+          ...this.card(task, 'verification_failed', '上次决策未生效', explanation,
+            explanation + ' 请重新派活或结案为失败。', { previousDecisionId: card.id, reason }),
+          id: randomUUID(),
+        }, now);
+      });
       if (choiceDecisionKinds.includes(card.kind)) {
         if (task.status !== 'needs_decision') { record({ action: 'skipped', reason: `task_${task.status}` }); continue; }
         const selection = parseDecisionOption(JSON.parse(card.options) as string[], card.answer);
@@ -2447,7 +2454,7 @@ export class Autopilot {
         if (option === OPTION_REDELIVER || option === OPTION_DELIVER_PENDING || option === OPTION_REREVIEW) {
           const action = option === OPTION_REDELIVER ? 'redeliver' : option === OPTION_DELIVER_PENDING ? 'deliver_external_pending' : 'rereview';
           if (this.rereview(card.taskId, card.id, now, action, card.kind === environmentCard)) applied.push(card.id);
-          else record({ action: 'skipped', reason: 'recorded_submission_unavailable' });
+          else skip('recorded_submission_unavailable', '找不到原提交或验收证据与提交不符，无法复验或重投。');
           continue;
         }
         if (option !== OPTION_REWORK && option !== OPTION_FAIL) {
@@ -2469,7 +2476,7 @@ export class Autopilot {
       const execution = this.execution(card.taskId, task.fencingToken);
       if (!opened?.messageId || task.status === 'done' || task.status === 'failed' || task.status === 'cancelled'
         || !execution || !opened.dispatchId || !this.authorDispatches(execution).includes(opened.dispatchId)) {
-        record({ action: 'skipped', reason: 'worker_no_longer_active', messageId: opened?.messageId ?? null });
+        skip('worker_no_longer_active', '原执行者已离线，无法转交答复。', opened?.messageId ?? null);
         continue;
       }
       await this.client(execution.executionEnvironment).replyToMessage(opened.messageId, card.answer);

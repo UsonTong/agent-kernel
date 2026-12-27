@@ -337,10 +337,11 @@ export function settleRequest(ledger: Ledger, request: RequestLease, now: number
           edgeCount: settledMeta.edgeCount,
         } : {}),
       }, id + ' · ' + result.stateNote + ' · 已入队 ' + settledMeta.taskIds.join(', '));
-    } else requestEvent(ledger, id, now, 'request.answered', { round, summary: result.summary });
+    }
     db.prepare(`UPDATE plan_requests SET status=?,summary=?,decision_card_id=?,enqueued_task_ids_json=?,lease_owner=NULL,
       lease_expires_at=NULL,updated_at=? WHERE id=?`).run(status, result.action === 'clarify' ? null : result.summary, cardId,
         JSON.stringify(settledMeta.taskIds), now, id);
+    if (result.action === 'answer') requestEvent(ledger, id, now, 'request.answered', { round, summary: result.summary });
     return settledMeta;
   });
 }
