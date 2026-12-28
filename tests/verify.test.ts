@@ -2060,6 +2060,11 @@ test('ADR-23 real diff routes commands, bypass and telemetry independently of re
     assert.deepEqual(full.evidence.commands[0]?.args, ['all']);
     assert.equal(full.evidence.commands[1]?.exitCode, 0);
   }
+  const empty = await run(local, { reviewer: () => ({ decision: 'reject', findings: [] }) });
+  assert.equal(empty.verdict, 'falsified');
+  assert.equal(empty.evidence.review.status, 'rejected');
+  assert.equal(empty.evidence.effectiveVerdict, 'reject');
+  assert.deepEqual(empty.evidence.review.findings, []);
   const unknown = await run(local, { reviewer: () => ({ decision: 'reject', summary: 'legacy decline' }) });
   assert.equal(unknown.verdict, 'falsified');
   assert.equal(unknown.evidence.effectiveVerdict, 'reject');
@@ -2073,4 +2078,25 @@ test('ADR-23 real diff routes commands, bypass and telemetry independently of re
     } });
   assert.equal(fallback.verdict, 'verified');
   assert.equal(fallback.evidence.review.status, 'approved');
+});
+
+test('ADR-23 same-commit and non-ancestor re-reviews use the baseline diff', async t => {
+  const f = gitFixture(t);
+  const old = f.commit({ 'src/old.cjs': 'exports.old = true;\n' });
+  f.git('switch', '--quiet', '-c', 'rewritten', f.baseCommit);
+  const head = f.commit({ 'src/greet.cjs': legalSource });
+  for (const headCommit of [head, old]) {
+    const result = await verifyCommit(f.request(head, {
+      previousReview: { headCommit, summary: 'Needs work', blockers: [], repeats: 1 },
+      reviewer: request => {
+        assert.equal(request.previousReview?.headCommit, headCommit);
+        assert.equal(request.evidence.review.diffBaseCommit, f.baseCommit);
+        assert.match(request.diff, /diff --git a\/src\/greet\.cjs/);
+        assert.doesNotMatch(request.diff, /old\.cjs/);
+        return { decision: 'approve' };
+      },
+    }));
+    assert.equal(result.verdict, 'verified', JSON.stringify(result.evidence));
+    assert.equal(result.evidence.review.status, 'approved');
+  }
 });

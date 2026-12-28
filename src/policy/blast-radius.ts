@@ -25,7 +25,7 @@ export interface BlastRadiusInput extends MatchRiskPathsOptions {
   allowDocsOnly?: boolean;
 }
 
-const buildInput = /(?:^|\/)(?:package\.json|(?:pnpm|package)-lock\..+|pnpm-workspace\.ya?ml|npm-shrinkwrap\.json|\.npmrc|\.pnpmrc|\.yarnrc(?:\.yml)?|[^/]+\.lock|bun\.lockb|[tj]sconfig[^/]*\.json|(?:vite|webpack|rollup|babel|next)\.config\.[^/]+|makefile|dockerfile|cmakelists\.txt|requirements(?:-[^/]+)?\.txt|pyproject\.toml|pom\.xml|(?:build|settings)\.gradle(?:\.kts)?|go\.mod|cargo\.toml)$/i;
+const buildInput = /(?:^|\/)(?:package\.json|(?:pnpm|package)-lock\..+|pnpm-workspace\.ya?ml|npm-shrinkwrap\.json|\.npmrc|\.pnpmrc|\.yarnrc(?:\.yml)?|[^/]+\.lock|bun\.lockb|[tj]sconfig[^/]*\.json|(?:vite|webpack|rollup|babel|next)\.config\.[^/]+|makefile|dockerfile(?:\.[^/]+)?|cmakelists\.txt|(?:requirements|constraints)(?:-[^/]+)?\.txt|pyproject\.toml|pom\.xml|(?:build|settings)\.gradle(?:\.kts)?|gradle\.properties|go\.(?:mod|sum)|cargo\.toml)$/i;
 const asset = /\.(?:png|jpe?g|svg|webp|gif|ico|avif|woff2?|ttf|pdf)$/i;
 
 function nonRuntime(path: string): boolean {
@@ -36,7 +36,8 @@ function nonRuntime(path: string): boolean {
 }
 
 export function classifyBlastRadius(input: BlastRadiusInput): BlastRadius {
-  const { changedPaths, changedLines, policy = DEFAULT_POLICY } = input;
+  const { changedLines, policy = DEFAULT_POLICY } = input;
+  const changedPaths = input.changedPaths.map(path => path.replaceAll('\\', '/').replace(/^\.\//, ''));
   const { enabled, maxFastFiles, maxFastLines } = policy.blastRadius;
   const reasons: string[] = [];
   if (input.forceFullVerify) reasons.push('forceFullVerify');

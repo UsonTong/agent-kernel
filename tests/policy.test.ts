@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { parseStructuredReview } from '../src/verify/review.js';
 import { adjudicateReview, classifyBlastRadius, parsePolicy, PolicyStore, reviewRepetition } from '../src/index.js';
 import { createDefaultPolicy, isLegacyProtectedTestPath, matchRiskPaths } from '../src/index.js';
 
@@ -127,6 +128,12 @@ test('ADR-23 category ceilings retain evidence and never turn legacy refusals in
         advisoryCount: 1, ceilingDowngradedCount: 1, reviewBypassReason: null });
     }
   }
+  for (const decision of ['reject', 'approve'] as const) {
+    const { stats, findings } = adjudicateReview({ decision, findings: [] });
+    assert.equal(stats.rawVerdict, decision);
+    assert.equal(stats.effectiveVerdict, decision);
+    assert.deepEqual(findings, []);
+  }
   const p1 = { severity: 'P1', category: 'regression', summary: 'Missing entry' } as const;
   assert.equal(adjudicateReview({ decision: 'reject', summary: 'unstructured' }).stats.effectiveVerdict, 'reject');
   assert.equal(adjudicateReview({ decision: 'reject', findings: [{ ...p1, summary: '  ' }] }).stats.blockingCount, 0);
@@ -148,4 +155,50 @@ test('ADR-23 repeated signatures ignore order, line drift, whitespace and path s
   assert.equal(reviewRepetition(repeated, previous, { ...policy, maxOscillationRepeats: 3 }).oscillationDetected, false);
   assert.equal(reviewRepetition([other], previous, policy).repeats, 1);
   assert.deepEqual(reviewRepetition([{ ...p1, severity: 'P0' }, other], previous, policy), {});
+});
+
+test('ADR-23 normalizes public router inputs and always verifies dependency and build files in full', () => {
+  const route = (path: string, alwaysFullPaths: string[] = []) =>
+    classifyBlastRadius({ changedPaths: [path], changedLines: 1, alwaysFullPaths, verifyProfile: 'fast' });
+  assert.equal(route('.\\docs\\guide.md').tier, 'L0_docs');
+  assert.ok(route('.\\src\\helpers\\app.ts', ['./src/helpers/']).reasons.includes('alwaysFullPaths'));
+  for (const name of ['constraints.txt', 'constraints-dev.txt', 'Dockerfile.dev', 'Dockerfile.ci.local', 'go.sum', 'gradle.properties']) {
+    const result = route('.\\tools\\' + name);
+    assert.equal(result.tier, 'L2_full', name);
+    assert.ok(result.reasons.includes('build_config'), name);
+  }
+});
+
+test('ADR-23 normalizes model aliases, caps advisory categories and accepts null optional fields', () => {
+  const parse = (verdict: string, severity: string, category: string) => parseStructuredReview(JSON.stringify({
+    verdict, summary: 'Review', findings: [{ severity, category, summary: 'Name', file: null, line: null, evidence: null, fix: null }],
+  }))!;
+  for (const category of ['Style', 'Refactor', 'Nitpick']) {
+    const result = parse(' REJECT ', ' High ', ' ' + category + ' ');
+    assert.equal(result.decision, 'reject');
+    const { stats, findings } = adjudicateReview(result);
+    assert.equal(stats.effectiveVerdict, 'approve');
+    assert.deepEqual(findings, [{ severity: 'P2', category: category.toLowerCase(), summary: 'Name',
+      downgradedFrom: 'HIGH', ceilingApplied: true }]);
+  }
+  const result = parse(' Approve ', ' p2 ', 'Bug');
+  assert.equal(result.decision, 'approve');
+  const finding = result.findings![0]!;
+  assert.equal(finding.file, undefined);
+  assert.equal(finding.line, undefined);
+  assert.equal(finding.evidence, undefined);
+  assert.equal(finding.fix, undefined);
+  assert.equal(parse('approve', 'unknown', 'bug').decision, 'unavailable');
+});
+
+test('ADR-23 uses evidence for substantive blockers with blank summaries and maps aliases before adjudication', () => {
+  for (const [severity, level] of Object.entries({ CRITICAL: 'P0', HIGH: 'P1', P0: 'P0', P1: 'P1', MEDIUM: 'P2', LOW: 'P2', INFO: 'P2' })) {
+    const result = parseStructuredReview(JSON.stringify({ verdict: 'approve', summary: 'Review',
+      findings: [{ severity: severity.toLowerCase(), category: 'Bug', summary: '  ', evidence: ' Missing check ' }] }))!;
+    const { stats, findings } = adjudicateReview(result);
+    assert.equal(findings?.[0]?.severity, level, severity);
+    assert.equal(findings?.[0]?.summary, level === 'P2' ? '' : 'Missing check');
+    assert.equal(stats.effectiveVerdict, level === 'P2' ? 'approve' : 'reject');
+    assert.equal(stats.ceilingDowngradedCount, 0);
+  }
 });

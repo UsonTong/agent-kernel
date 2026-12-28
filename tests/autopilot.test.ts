@@ -8,6 +8,7 @@ import { KernelApiService } from '../src/api/service.js';
 import { OutboxRelay } from '../src/outbox/relay.js';
 import { sampleWorker } from '../src/orca/observation.js';
 import { isTransientNetworkEscalation } from '../src/autopilot/network-retry.js';
+import { OPTION_REREVIEW } from '../src/state/decision-options.js';
 import { readExecutionHealth } from '../src/state/execution-health.js';
 import { readProjectOrigins, syncProjectBaseline } from '../src/autopilot/origin.js';
 import {
@@ -2677,6 +2678,14 @@ test('ADR-23 parses JSON, retains legacy refusals and fails closed on malformed 
   const findings = [{ severity: 'HIGH', category: 'nitpick', summary: 'Naming' }];
   const body = JSON.stringify({ verdict: 'reject', summary: 'Review', findings });
   assert.deepEqual(reply(body), { decision: 'reject', summary: 'Review', findings });
+  const block = '```json\n' + body + '\n```';
+  assert.deepEqual(reply('Report\n' + block + '\nEnd'), reply(body));
+  assert.deepEqual(reply('```\n' + body + '\n```'), reply(body));
+  assert.equal(reply('Report\n' + block + '\n' + block).decision, 'unavailable');
+  assert.equal(reply('Report\n' + body).decision, 'unavailable');
+  const example = 'Example\n' + block.replace('reject', 'approve');
+  assert.equal(reply('REVIEW_DECISION=REJECT\n' + example).decision, 'reject');
+  assert.equal(reply('reject\n' + example).decision, 'reject');
   assert.deepEqual(reply(`REVIEW_DECISION=REJECT\n${body}`), reply(body));
   assert.equal(reply('REVIEW_DECISION=REJECT\nNeeds work').decision, 'reject');
   assert.equal(reply('{"verdict":"reject","summary":"bad","findings":[{}]}').decision, 'reject');
@@ -2717,4 +2726,68 @@ test('ADR-23 restores previous blockers and delta from verdict events, stops P1 
   const meta = JSON.parse(String(f.ledger.db.prepare("SELECT meta_json FROM step_token_usage WHERE stage='review'").get()?.meta_json));
   assert.equal(meta.reviewDepth, 'full');
   assert.equal(meta.advisoryCount, 1);
+});
+
+test('ADR-23 OPTION_REREVIEW after an empty rejection sends a nonempty baseline diff on the same commit', async t => {
+  const f = fixture(t, { reviewerProviders: ['claude'] });
+  const pilot = f.make();
+  f.orca.reviewReplies.set('claude', { body: JSON.stringify({ verdict: 'reject', summary: 'Needs work', findings: [] }) });
+  f.enqueue('again', 'p1', { provider: 'codex' }, 0);
+  await pass(pilot);
+  const head = f.orca.commit('ctx_1', { 'src/app.mjs': fixedSource });
+  f.orca.post('ctx_1', 'worker_done', 'COMMIT=' + head);
+  await pass(pilot);
+  assert.deepEqual(f.status('again'), { status: 'needs_decision', verdict: 'falsified', reworkCount: 0 });
+  const card = f.ledger.db.prepare("SELECT id FROM decision_cards WHERE task_id='again' AND status='open'").get()!;
+  f.orca.reviewReplies.clear();
+  f.service.answerDecision(String(card.id), { answer: OPTION_REREVIEW });
+  await pass(pilot);
+  assert.deepEqual(f.status('again'), { status: 'done', verdict: 'verified', reworkCount: 0 });
+  const briefs = [...f.orca.briefs.values()];
+  assert.equal(briefs.length, 2);
+  assert.match(briefs[1]!, /Baseline diff follows/);
+  assert.match(briefs[1]!, /diff --git a\/src\/app\.mjs/);
+  assert.ok(briefs[1]!.includes(head));
+});
+
+test('ADR-23 rewritten rework history never supplies the diff against a discarded candidate', async t => {
+  const f = fixture(t, { reviewerProviders: ['claude'] });
+  const pilot = f.make();
+  f.orca.reviewDecision = 'REJECT';
+  f.enqueue('rewrite', 'p1', { provider: 'codex' }, 3);
+  await pass(pilot);
+  const first = f.orca.commit('ctx_1', { 'src/app.mjs': fixedSource, 'src/old.mjs': 'export const old = true;' });
+  f.orca.post('ctx_1', 'worker_done', 'COMMIT=' + first);
+  await pass(pilot);
+  assert.equal(f.status('rewrite').reworkCount, 1);
+  const worktree = f.orca.worktrees.get('ctx_1')!;
+  git(worktree, 'rm', 'src/old.mjs');
+  git(worktree, 'commit', '--amend', '--no-edit');
+  f.orca.reviewDecision = 'APPROVE';
+  f.orca.post('ctx_1', 'worker_done', 'COMMIT=' + git(worktree, 'rev-parse', 'HEAD'));
+  await pass(pilot);
+  assert.equal(f.status('rewrite').status, 'done');
+  const briefs = [...f.orca.briefs.values()];
+  assert.equal(briefs.length, 2);
+  assert.match(briefs[1]!, /Baseline diff follows/);
+  assert.match(briefs[1]!, /diff --git a\/src\/app\.mjs/);
+  assert.doesNotMatch(briefs[1]!, /old\.mjs/);
+});
+
+test('ADR-23 full review skips same-provider fallback and retains the actual unavailable reason', async t => {
+  const f = fixture(t, { reviewerProviders: ['claude', 'codex'], allowSameProviderReviewFallback: true });
+  const pilot = f.make();
+  f.orca.reviewReplies.set('claude', { type: 'escalation', body: 'Reviewer offline' });
+  f.enqueue('offline', 'p1', { provider: 'codex', forceFullVerify: true });
+  await pass(pilot);
+  const head = f.orca.commit('ctx_1', { 'src/app.mjs': fixedSource });
+  f.orca.post('ctx_1', 'worker_done', 'COMMIT=' + head);
+  await pass(pilot);
+  assert.equal(f.status('offline').verdict, 'unverified');
+  assert.ok(f.events('offline').includes('verify.reviewer_unavailable'));
+  assert.deepEqual(f.orca.starts.filter(s => s.taskId.includes('#review#')).map(s => s.agent), ['claude']);
+  const row = f.ledger.db.prepare("SELECT verdict_evidence_json FROM tasks WHERE id='offline'").get();
+  const evidence = JSON.parse(String(row?.verdict_evidence_json));
+  assert.equal(evidence.reviewDepth, 'full');
+  assert.match(evidence.review.summary, /Reviewer offline/);
 });

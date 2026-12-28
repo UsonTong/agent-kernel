@@ -30,7 +30,7 @@ import type { expressLimits } from '../scheduler/express.js';
 import { TaskStateMachine, type DecisionCardInput, type ExecutionInput, type LeaseWriteOptions } from '../state/state-machine.js';
 import { choiceDecisionKinds, environmentCard, OPTION_DELIVER_PENDING, OPTION_FAIL, OPTION_REDELIVER, OPTION_REREVIEW, OPTION_REWORK,
   parseDecisionOption, pendingExternalCard, recordUnparsedDecision } from '../state/decision-options.js';
-import type { AcceptanceContract, CrossModelReviewer, VerificationEvidence, VerificationResult } from '../verify/contract.js';
+import type { AcceptanceContract, CrossModelReviewer, CrossModelReviewResult, VerificationEvidence, VerificationResult } from '../verify/contract.js';
 import { canDeliverPendingExternalTests, decideRework } from '../verify/contract.js';
 import { projectContract } from '../verify/project-contract.js';
 import { verifyCommit } from '../verify/runner.js';
@@ -2064,6 +2064,7 @@ export class Autopilot {
     const make = this.options.reviewerFactory ?? ((ctx: ReviewContext) => createOrcaReviewer(orca, ctx));
     return async (request) => {
       const blocked: string[] = [];
+      let lastUnavailable: CrossModelReviewResult | undefined;
       for (let index = 0; index < candidates.length; index += 1) {
         const { provider: candidate, model, effort, sameProviderFallback = false } = candidates[index]!;
         if (sameProviderFallback && request.evidence.reviewDepth === 'full') continue;
@@ -2142,6 +2143,9 @@ export class Autopilot {
           );
           if (result.decision === 'unavailable') {
             if (index < candidates.length - 1) {
+              // Later candidates may be blocked at startup or ineligible for a full review.
+              lastUnavailable = result;
+              used.provider = candidate;
               this.ledger.appendEvent({ ts: this.clock(), entityType: 'task', entityId: task.taskId, taskId: task.taskId,
                 fencingToken: task.fencingToken, eventType: 'verify.reviewer_unavailable',
                 payload: { ...telemetry, reviewer: candidate, environment, headCommit, sameProviderFallback,
@@ -2212,7 +2216,7 @@ export class Autopilot {
           });
         }
       }
-      return { decision: 'unavailable', summary: `Every reviewer candidate was blocked at start: ${blocked.join('; ')}` };
+      return lastUnavailable ?? { decision: 'unavailable', summary: `Every reviewer candidate was blocked at start: ${blocked.join('; ')}` };
     };
   }
 

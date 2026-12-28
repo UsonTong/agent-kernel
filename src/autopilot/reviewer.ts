@@ -162,11 +162,9 @@ export function parseReviewReply(event: OrcaWorkerEvent | null): CrossModelRevie
     const detail = [text, event.stopReason && !text.includes(event.stopReason) ? event.stopReason : undefined].filter(Boolean).join('\n');
     return { decision: 'unavailable', summary: `Reviewer ${event.type}: ${detail}`.slice(0, 8000) };
   }
-  const structured = parseStructuredReview(event.body ?? '');
-  if (structured) return structured;
   const match = /^REVIEW_DECISION=(APPROVE|REJECT)(?:\r?\n|$)/.exec(event.body ?? '');
   if (!match && /^reject(?:\r?\n|$)/i.test(event.body ?? '')) return { decision: 'reject', summary: text.slice(0, 8000) };
-  if (!match) return { decision: 'unavailable', summary: `Invalid review JSON or missing ${REVIEW_MARKER} line: ${text}`.slice(0, 8000) };
+  if (!match) return parseStructuredReview(event.body ?? '') ?? { decision: 'unavailable', summary: `Invalid review JSON or missing ${REVIEW_MARKER} line: ${text}`.slice(0, 8000) };
   const attached = parseStructuredReview((event.body ?? '').slice(match[0].length));
   if (attached && attached.decision.toUpperCase() === match[1]) return attached;
   if (attached) return { decision: 'reject', summary: 'Conflicting reviewer verdicts' };

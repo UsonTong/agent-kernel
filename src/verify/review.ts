@@ -3,14 +3,18 @@ import { z } from 'zod';
 import { DEFAULT_POLICY, REVIEW_CATEGORIES, type KernelPolicy } from '../policy/policy.js';
 import type { CrossModelReviewResult, VerificationEvidence } from './contract.js';
 
+const severityLevels = {
+  P0: 'P0', P1: 'P1', P2: 'P2', CRITICAL: 'P0', HIGH: 'P1', MEDIUM: 'P2', LOW: 'P2', INFO: 'P2',
+} as const;
+const optionalText = z.string().nullable().transform(value => value ?? undefined).optional();
 const findingSchema = z.object({
-  severity: z.enum(['P0', 'P1', 'P2', 'HIGH']),
-  category: z.enum(REVIEW_CATEGORIES),
-  file: z.string().optional(),
-  line: z.int().positive().optional(),
+  severity: z.string().trim().toUpperCase().pipe(z.enum(Object.keys(severityLevels) as (keyof typeof severityLevels)[])),
+  category: z.string().trim().toLowerCase().pipe(z.enum(REVIEW_CATEGORIES)),
+  file: optionalText,
+  line: z.int().positive().nullable().transform(value => value ?? undefined).optional(),
   summary: z.string().trim(),
-  evidence: z.string().optional(),
-  fix: z.string().optional(),
+  evidence: optionalText,
+  fix: optionalText,
 });
 export type ReviewFinding = z.infer<typeof findingSchema>;
 export type AuditedFinding = {
@@ -41,14 +45,23 @@ export function emptyReviewStats(reason: string | null = null): ReviewStats {
 export function parseStructuredReview(body: string): CrossModelReviewResult | undefined {
   const json = body.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1');
   let parsed;
-  try { parsed = JSON.parse(json); } catch { return undefined; }
-  if (parsed?.verdict !== 'approve' && parsed?.verdict !== 'reject') return undefined;
+  try {
+    parsed = JSON.parse(json);
+  } catch {
+    // Surrounding prose is allowed only for a single, explicitly tagged JSON block.
+    const parts = body.split('```');
+    const block = parts[1]?.trim();
+    if (parts.length !== 3 || !block || !/^json\b/i.test(block)) return undefined;
+    try { parsed = JSON.parse(block.slice(4)); } catch { return undefined; }
+  }
+  const decision = typeof parsed?.verdict === 'string' ? parsed.verdict.trim().toLowerCase() : undefined;
+  if (decision !== 'approve' && decision !== 'reject') return undefined;
   const summary = typeof parsed.summary === 'string' ? parsed.summary.slice(0, 8192) : '';
   const findings = findingSchema.array().safeParse(parsed.findings);
   if (!findings.success || typeof parsed.summary !== 'string') {
-    return { decision: parsed.verdict === 'reject' ? 'reject' : 'unavailable', summary: summary || 'Invalid structured review' };
+    return { decision: decision === 'reject' ? 'reject' : 'unavailable', summary: summary || 'Invalid structured review' };
   }
-  return { decision: parsed.verdict, summary, findings: findings.data };
+  return { decision, summary, findings: findings.data };
 }
 
 /** Only the kernel supplies audit fields. Invalid or legacy refusals cannot be converted into approvals. */
@@ -57,13 +70,15 @@ export function adjudicateReview(result: CrossModelReviewResult, policy = DEFAUL
   const parsed = findingSchema.array().safeParse(result.findings);
   if (!parsed.success || result.decision === 'unavailable') return { stats, findings: undefined };
   const findings: AuditedFinding[] = parsed.data.map(item => {
-    const fields = { category: item.category, summary: item.summary,
+    const severity = severityLevels[item.severity];
+    const advisory = policy.nonBlockingCategories.includes(item.category);
+    const summary = !advisory && severity !== 'P2' && !item.summary ? item.evidence?.trim() ?? '' : item.summary;
+    const fields = { category: item.category, summary,
       ...(item.file !== undefined ? { file: item.file } : {}),
       ...(item.line !== undefined ? { line: item.line } : {}),
       ...(item.evidence !== undefined ? { evidence: item.evidence } : {}),
       ...(item.fix !== undefined ? { fix: item.fix } : {}) };
-    const severity = item.severity === 'HIGH' ? 'P1' : item.severity;
-    if (severity !== 'P2' && (policy.nonBlockingCategories.includes(item.category) || !item.summary)) {
+    if (severity !== 'P2' && (advisory || !summary)) {
       stats.ceilingDowngradedCount++;
       return { ...fields, severity: 'P2', downgradedFrom: item.severity, ceilingApplied: true };
     }
@@ -71,7 +86,8 @@ export function adjudicateReview(result: CrossModelReviewResult, policy = DEFAUL
   });
   stats.blockingCount = findings.filter(item => item.severity !== 'P2').length;
   stats.advisoryCount = findings.length - stats.blockingCount;
-  stats.effectiveVerdict = stats.blockingCount ? 'reject' : 'approve';
+  // An empty refusal supplies no evidence that the objection was merely advisory.
+  if (findings.length) stats.effectiveVerdict = stats.blockingCount ? 'reject' : 'approve';
   return { stats, findings };
 }
 

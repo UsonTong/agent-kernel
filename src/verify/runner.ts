@@ -963,10 +963,12 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     const previous = request.previousReview;
     let diffBaseCommit = base;
     let diff: string | undefined;
-    if (previous && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(previous.headCommit)) {
+    if (previous && previous.headCommit !== head && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(previous.headCommit)) {
       try {
-        diff = await git.diff(previous.headCommit, head);
-        diffBaseCommit = previous.headCommit;
+        if (await git.isAncestor(previous.headCommit, head)) {
+          diff = await git.diff(previous.headCommit, head);
+          diffBaseCommit = previous.headCommit;
+        }
       } catch { /* Prior worktree history may have been collected. Use the baseline instead. */ }
     }
     evidence.review.diffBaseCommit = diffBaseCommit;
