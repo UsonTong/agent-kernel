@@ -22,6 +22,7 @@ export interface TaskSpec {
   model?: string;
   effort?: string;
   verifyProfile: VerifyProfile;
+  forceFullVerify?: boolean;
   waveRole?: 'intermediate' | 'join';
   allowNoRepoChanges?: true;
   workflowMode?: WorkflowMode;
@@ -149,6 +150,7 @@ export function parseTaskSpec(spec: JsonValue, title: string): TaskSpec {
     ...(model ? { model } : {}),
     ...(effort ? { effort } : {}),
     verifyProfile,
+    ...(typeof data.forceFullVerify === 'boolean' ? { forceFullVerify: data.forceFullVerify } : {}),
     ...(waveRole ? { waveRole } : {}),
     ...(data.readOnly === true && data.allowNoRepoChanges === true ? { allowNoRepoChanges: true } : {}),
     ...(workflowMode ? { workflowMode } : {}),

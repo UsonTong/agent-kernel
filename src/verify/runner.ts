@@ -5,6 +5,8 @@ import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, realpath } from 'node:fs/promises';
 import { isAbsolute, join, posix, resolve } from 'node:path';
 import type { ProcessRegistry } from '../control/process-registry.js';
+import { classifyBlastRadius } from '../policy/blast-radius.js';
+import { adjudicateReview, emptyReviewStats, reviewRepetition, reviewTelemetry } from './review.js';
 import { DEFAULT_POLICY, isLegacyProtectedTestPath, matchRiskPaths } from '../policy/policy.js';
 import { killProcessGroup } from '../reconcile/watchdog.js';
 import { createKernelTempDir, removeKernelTempDir, removeTempTree } from '../runtime/temp-directories.js';
@@ -599,23 +601,13 @@ function providerIdentity(provider: string): string {
   return name;
 }
 
-function countDiffChangedLines(diffText: string): number {
-  let count = 0;
-  for (const line of diffText.split(/\r?\n/)) {
-    if ((line.startsWith('+') && !line.startsWith('+++')) || (line.startsWith('-') && !line.startsWith('---'))) {
-      count += 1;
-    }
-  }
-  return count;
-}
-
 export async function verifyCommit(request: VerifyCommitRequest): Promise<VerificationResult> {
   const requestedWorkflowMode = request.workflowMode;
   const verifyProfile: VerifyProfile = requestedWorkflowMode && !request.waveRole
     ? (requestedWorkflowMode === 'v0_direct' ? 'fast' : 'standard')
     : (request.verifyProfile === 'fast' ? 'fast' : 'standard');
   const canUseFastLane = verifyProfile === 'fast' && request.waveRole !== 'join' && requestedWorkflowMode !== 'v2_guarded';
-  const intermediate = request.waveRole === 'intermediate' && canUseFastLane;
+  const policy = request.policy ?? DEFAULT_POLICY;
   let verifyLane = effectiveVerifyLane(canUseFastLane ? 'fast' : 'heavy');
   let verifyQueueWaitMs = 0;
   const onVerifyQueueWait = (ms: number) => { verifyQueueWaitMs = ms; };
@@ -631,10 +623,11 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
   let directory: string | undefined;
   const verifyStartedAt = Date.now();
   let verifyTelemetryRecorded = false;
+  let verifyEndedAt: number | undefined;
   const recordVerifyTelemetry = (outcome: StepOutcome, exitCode: number | null): void => {
     if (verifyTelemetryRecorded || !request.ledger) return;
     verifyTelemetryRecorded = true;
-    const endedAt = Date.now();
+    const endedAt = verifyEndedAt ?? Date.now();
     const executedCommands = evidence.commands.filter((command) => !command.skipped).length;
     const attempt = Math.max(1, Math.trunc(request.attempt ?? 1));
     const dedupeKey = `verify:${request.taskId ?? 'anon'}:${request.executionId ?? request.headCommit}:${attempt}`;
@@ -671,6 +664,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
           baseCommit: evidence.baseCommit,
           headCommit: evidence.headCommit,
           verifyProfile,
+          ...reviewTelemetry(evidence),
           verifyLane,
           verifyQueueWaitMs,
           ...(evidence.fastPath ? { fastPath: evidence.fastPath } : {}),
@@ -715,7 +709,11 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     const [base, head] = await waitForGit([git.resolveCommit(request.baseCommit), git.resolveCommit(request.headCommit)]);
     evidence.baseCommit = base;
     evidence.headCommit = head;
-    if (base === head && request.cleanReadOnlySubmission && request.waveRole !== 'join') {
+    if (base === head && request.cleanReadOnlySubmission && request.waveRole !== 'join'
+      && !request.forceFullVerify && requestedWorkflowMode !== 'v2_guarded') {
+      const stats = emptyReviewStats('read_only');
+      Object.assign(evidence, stats, { tier: 'L0_docs', effectiveVerifyProfile: 'docs_only', reviewDepth: 'bypass', reasons: ['read_only'] });
+      Object.assign(evidence.review, stats, { reviewDepth: 'bypass' });
       evidence.fastPath = 'read_only';
       evidence.review.summary = 'Read-only submission at the clean baseline';
       return finish('verified', 'Read-only exemption: clean workspace with zero repository changes');
@@ -726,8 +724,11 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     setCheck('passed', 'The candidate is a new descendant of the baseline');
 
     current = 'sensitive_paths';
-    const [baseTree, headTree, history] = await waitForGit([git.tree(base), git.tree(head), git.historyPaths(base, head)]);
-    const changed = changedPaths(baseTree, headTree);
+    const [baseTree, headTree, history, stats] = await waitForGit([
+      git.tree(base), git.tree(head), git.historyPaths(base, head), git.diffStats(base, head),
+    ]);
+    // Keep both sides of deletions, renames and mode changes even if local diff settings hide a path.
+    const changed = [...new Set([...stats.paths, ...changedPaths(baseTree, headTree)])].sort();
     const sensitive = sensitivePaths([...changed, ...history]);
     if (sensitive.length) return finish('falsified', 'The candidate changes sensitive configuration', sensitive);
     setCheck('passed', 'Sensitive configuration is intact');
@@ -746,66 +747,68 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
       }
     }
     const blocked = protectedFiles.changed.filter(path => !evidence.exemptedProtectedFiles?.includes(path));
-    if (blocked.length) return finish('falsified', 'Protected tests, fixtures or verification configuration changed', blocked);
     const legacyProtectedPaths = contract.protectedPaths?.filter((entry) => {
       const normalized = entry.replaceAll('\\', '/').replace(/\/+$/, '');
       return Boolean(normalized) && !isLegacyProtectedTestPath(normalized) && !isTestPath(`${normalized}/sample.ts`);
     });
-    const escalatedByRiskPaths = matchRiskPaths(changed, {
+    const riskOptions = {
       ...(request.projectId ? { projectId: request.projectId } : {}),
       ...(contract.riskPaths ? { contractRiskPaths: contract.riskPaths } : {}),
       ...(legacyProtectedPaths?.length ? { legacyProtectedPaths } : {}),
       ...(protectedFiles.addedTests.length ? { excludePaths: protectedFiles.addedTests } : {}),
       ...(request.policy ? { policy: request.policy } : {}),
-    });
-    const policy = request.policy ?? DEFAULT_POLICY;
+    };
+    const escalatedByRiskPaths = matchRiskPaths(changed, riskOptions);
     const expressRisk = request.express === true && escalatedByRiskPaths.length > 0;
     const usedGrant = Boolean(evidence.exemptedProtectedFiles);
-    const fastIntermediate = intermediate && !expressRisk && !usedGrant;
-    let diffCache: string | undefined;
-    const readDiff = async (): Promise<string> => {
-      diffCache ??= await git.diff(base, head);
-      return diffCache;
-    };
-    const workflowDecision = usedGrant
-      ? evaluateWorkflowEscalation({ requestedMode: 'v2_guarded', changedPaths: changed,
-          escalatedByRiskPaths, trustMode: policy.trustMode })
-      : fastIntermediate
-      ? evaluateWorkflowEscalation({ requestedMode: 'v0_direct', changedPaths: changed,
-          isCodeRepo: false, escalatedByRiskPaths: [], trustMode: policy.trustMode })
-      : requestedWorkflowMode
-      ? evaluateWorkflowEscalation({
-          requestedMode: requestedWorkflowMode,
-          changedPaths: changed,
-          changedLines: requestedWorkflowMode === 'v0_direct' ? countDiffChangedLines(await readDiff()) : 0,
-          isCodeRepo: true,
-          escalatedByRiskPaths,
-          trustMode: policy.trustMode,
-        })
-      : evaluateWorkflowEscalation({
-          requestedMode: resolveWorkflowMode({ verifyProfile }),
-          changedPaths: changed,
-          changedLines: 0,
-          isCodeRepo: false,
-          escalatedByRiskPaths,
-          trustMode: policy.trustMode,
-        });
-    if (requestedWorkflowMode || expressRisk || usedGrant) {
-      evidence.effectiveWorkflowMode = workflowDecision.effectiveMode;
-      if (workflowDecision.scaleThresholdExceeded) evidence.scaleThresholdExceeded = true;
-      if (workflowDecision.reasons.length) evidence.escalationReasons = workflowDecision.reasons;
+    const safeRegularDiff = changed.every(path => {
+      const entry = headTree.get(path);
+      return !entry || (entry.type === 'blob' && entry.mode === '100644');
+    });
+    const legacy = !policy.blastRadius.enabled;
+    const fastIntermediate = request.waveRole === 'intermediate' && !usedGrant && !request.forceFullVerify
+      && (legacy ? canUseFastLane && !expressRisk : !escalatedByRiskPaths.length);
+    const deferRisk = legacy && fastIntermediate;
+    const workflowDecision = evaluateWorkflowEscalation({
+      requestedMode: usedGrant || request.forceFullVerify || request.waveRole === 'join' ? 'v2_guarded'
+        : deferRisk ? 'v0_direct' : requestedWorkflowMode ?? resolveWorkflowMode({ verifyProfile }),
+      changedPaths: changed, changedLines: stats.lines,
+      isCodeRepo: Boolean(requestedWorkflowMode) && !deferRisk,
+      escalatedByRiskPaths: deferRisk ? [] : escalatedByRiskPaths, trustMode: policy.trustMode,
+    });
+    const route = classifyBlastRadius({
+      ...riskOptions, policy, changedPaths: changed, changedLines: stats.lines,
+      ...(deferRisk ? { excludePaths: changed } : {}),
+      ...(contract.alwaysFullPaths ? { alwaysFullPaths: contract.alwaysFullPaths } : {}),
+      ...(request.waveRole ? { waveRole: request.waveRole } : {}),
+      workflowMode: workflowDecision.effectiveMode, verifyProfile,
+      forceFullVerify: request.forceFullVerify === true, protectedEdit: usedGrant,
+      allowDocsOnly: safeRegularDiff && !protectedFiles.addedTests.length,
+    });
+    const forceFull = route.tier === 'L2_full';
+    if (legacy && !forceFull && workflowDecision.requiresCrossModelReview) route.reviewDepth = 'light';
+    if (request.previousReview && route.reviewDepth === 'bypass') {
+      route.reviewDepth = 'light';
+      route.reasons.push('previous_rejection');
     }
-    verifyLane = effectiveVerifyLane(canUseFastLane && workflowDecision.effectiveMode === 'v0_direct' ? 'fast' : 'heavy');
-    if (escalatedByRiskPaths.length && !fastIntermediate) {
+    const fast = route.effectiveVerifyProfile === 'fast' && !forceFull;
+    const reviewStats = emptyReviewStats();
+    Object.assign(evidence, route, reviewStats);
+    Object.assign(evidence.review, reviewStats, { reviewDepth: route.reviewDepth });
+    evidence.effectiveWorkflowMode = forceFull ? 'v2_guarded' : workflowDecision.effectiveMode;
+    if (workflowDecision.scaleThresholdExceeded) evidence.scaleThresholdExceeded = true;
+    if (workflowDecision.reasons.length) evidence.escalationReasons = workflowDecision.reasons;
+    verifyLane = effectiveVerifyLane(fast && (canUseFastLane || contract.commands.some(command => command.fastArgs)) ? 'fast' : 'heavy');
+    evidence.reviewMode = forceFull ? 'strict_v2' : workflowDecision.reviewMode;
+    if (blocked.length) return finish('falsified', 'Protected tests, fixtures or verification configuration changed', blocked);
+    if (escalatedByRiskPaths.length && !deferRisk) {
       evidence.escalatedByRiskPaths = escalatedByRiskPaths;
-      evidence.reviewMode = 'strict_v2';
-      setCheck('passed', `Risk paths touched (${escalatedByRiskPaths.length}); escalated to strict V2 review without blocking edits`, escalatedByRiskPaths);
+      setCheck('passed', 'Risk paths touched. Escalated to strict V2 review without blocking edits', escalatedByRiskPaths);
     } else {
-      evidence.reviewMode = workflowDecision.reviewMode;
       setCheck('passed', usedGrant ? 'Only task-authorized baseline files changed. Full verification required'
-        : fastIntermediate && escalatedByRiskPaths.length
+        : deferRisk && escalatedByRiskPaths.length
         ? 'Protected baseline intact. Final join verifies risk paths at guarded rigor'
-        : 'Protected file SHA-256 fingerprints match the baseline', fastIntermediate && escalatedByRiskPaths.length ? escalatedByRiskPaths : undefined);
+        : 'Protected file SHA-256 fingerprints match the baseline', deferRisk && escalatedByRiskPaths.length ? escalatedByRiskPaths : undefined);
     }
     const protectedNotes = [
       ...(protectedFiles.addedTests.length ? [`new test files allowed: ${protectedFiles.addedTests.join(', ')}`] : []),
@@ -829,11 +832,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
 
     current = 'clean_commands';
     let pending: string[] = [];
-    const safeRegularDiff = changed.every((path) => {
-      const entry = headTree.get(path);
-      return !entry || (entry.type === 'blob' && entry.mode === '100644');
-    });
-    const docsOnly = !fastIntermediate && !workflowDecision.forceFullCommands
+    const docsOnly = !legacy ? route.tier === 'L0_docs' : !fastIntermediate && !forceFull
       && escalatedByRiskPaths.length === 0
       && protectedFiles.addedTests.length === 0
       && safeRegularDiff
@@ -843,20 +842,20 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     if (docsOnly) {
       evidence.fastPath = 'docs_only';
       setCheck('passed', 'Docs-only fast path: skipped build/test commands');
-    } else if (!fastIntermediate && !contract.commands.length && requestedWorkflowMode && workflowDecision.allowZeroCommands
+    } else if (!forceFull && !fastIntermediate && !contract.commands.length && requestedWorkflowMode && workflowDecision.allowZeroCommands
       && safeRegularDiff && !protectedFiles.addedTests.length) {
       setCheck('passed', 'v0_direct workflow: no acceptance commands required');
     } else {
       if (!contract.commands.length) return finish('unverified', 'No trusted acceptance commands were configured');
       const newTests = new Set(protectedFiles.addedTests);
       const runnerCommands = buildNewTestRunnerCommands(contract.newTestRunners, protectedFiles.addedTests);
-      const selected = await selectCommands(git, contract.commands, base, head, verifyProfile === 'fast' && !workflowDecision.forceFullCommands);
+      const selected = await selectCommands(git, contract.commands, base, head, fast);
       const allCommands = [...withEntryCoverage(selected, protectedFiles.appendedFiles),
         ...runnerCommands.map(command => resolveCommandArgs(command, base))];
       const scope: CleanCommandScope = {
         changedPaths: changed,
         ...(contract.alwaysFullPaths ? { alwaysFullPaths: contract.alwaysFullPaths } : {}),
-        ...(workflowDecision.forceFullCommands ? { forceFull: true } : {}),
+        ...(forceFull ? { forceFull: true } : {}),
         direct: !fastIntermediate && workflowDecision.allowZeroCommands,
         contractCommandCount: contract.commands.length,
       };
@@ -870,7 +869,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
         ...(request.projectId !== undefined ? { projectId: request.projectId } : {}),
         ...(request.signal ? { signal: request.signal } : {}),
         ...(!scope.forceFull && dependencyInputsUnchanged(changed) ? { dependencySnapshotBase: base } : {}),
-        ...(process.platform === 'win32' && verifyProfile === 'fast' && !scope.forceFull
+        ...(process.platform === 'win32' && fast
           && process.env.KERNEL_VERIFY_PNPM_NATIVE_REUSE !== '0' ? {
             validateDependencyInstall: true,
             ...(request.trustedDependencyRepo ? { trustedDependencyRepo: request.trustedDependencyRepo } : {}),
@@ -934,11 +933,13 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
       setCheck('passed', skips.every(Boolean) ? 'No acceptance commands matched this change' : 'All selected acceptance commands passed in the clean commit export');
     }
 
-    recordVerifyTelemetry('succeeded', 0);
+    verifyEndedAt = Date.now();
 
     current = 'cross_model_review';
-    if (!workflowDecision.requiresCrossModelReview) {
-      const fastDetail = fastIntermediate ? 'Intermediate wave: deterministic gates passed. Final join runs cross-model review.'
+    if (route.reviewDepth === 'bypass') {
+      const reason = docsOnly ? 'docs_only' : fastIntermediate ? 'intermediate' : legacy ? 'legacy_fast' : 'standalone_policy';
+      evidence.reviewBypassReason = evidence.review.reviewBypassReason = reason;
+      const fastDetail = docsOnly ? 'Docs-only fast path: review bypassed' : fastIntermediate ? 'Intermediate wave: deterministic gates passed. Final join runs cross-model review.'
         : requestedWorkflowMode === 'v0_direct'
         ? 'v0_direct workflow: skipped second-model review after direct checks passed'
         : 'Fast verify profile: skipped second-model review after all deterministic gates passed';
@@ -951,7 +952,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     }
     const author = providerIdentity(request.authorProvider);
     const reviewer = providerIdentity(request.reviewerProvider);
-    if (!author || !reviewer || (author === reviewer && (usedGrant || !request.allowSameProviderReview))) {
+    if (!author || !reviewer || (author === reviewer && (route.reviewDepth === 'full' || !request.allowSameProviderReview))) {
       evidence.review.status = 'unavailable';
       return finish('unverified', 'Cross-model review requires a distinct author and reviewer provider');
     }
@@ -959,10 +960,28 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
       evidence.review.status = 'unavailable';
       return finish('unverified', 'Cross-model reviewer is unavailable');
     }
+    const previous = request.previousReview;
+    let diffBaseCommit = base;
+    let diff: string | undefined;
+    if (previous && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(previous.headCommit)) {
+      try {
+        diff = await git.diff(previous.headCommit, head);
+        diffBaseCommit = previous.headCommit;
+      } catch { /* Prior worktree history may have been collected. Use the baseline instead. */ }
+    }
+    evidence.review.diffBaseCommit = diffBaseCommit;
     const result = await request.reviewer({ authorProvider: request.authorProvider, reviewerProvider: request.reviewerProvider,
-      diff: await readDiff(), evidence: structuredClone(evidence) });
+      diff: diff ?? await git.diff(base, head), evidence: structuredClone(evidence),
+      ...(previous ? { previousReview: structuredClone(previous) } : {}) });
     if (typeof result.summary === 'string') evidence.review.summary = result.summary.slice(0, 8192);
-    if (result.decision === 'approve') {
+    const { stats: verdictStats, findings } = adjudicateReview(result, policy.reviewPolicy);
+    Object.assign(evidence, verdictStats);
+    Object.assign(evidence.review, verdictStats);
+    if (findings) {
+      evidence.review.findings = findings;
+      Object.assign(evidence.review, reviewRepetition(findings, previous, policy.reviewPolicy));
+    }
+    if (verdictStats.effectiveVerdict === 'approve') {
       evidence.review.status = 'approved';
       if (pending.length) {
         setCheck('passed', 'Cross-model reviewer approved the candidate');
@@ -970,9 +989,11 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
       }
       return finish('verified', 'Cross-model reviewer approved the candidate');
     }
-    if (result.decision === 'reject') {
+    if (verdictStats.effectiveVerdict === 'reject') {
       evidence.review.status = 'rejected';
-      return finish('falsified', 'Cross-model reviewer rejected the candidate');
+      return finish('falsified', evidence.review.oscillationDetected
+        ? 'review_oscillation_detected: repeated P1 blockers require owner decision'
+        : 'Cross-model reviewer rejected the candidate');
     }
     evidence.review.status = 'unavailable';
     return finish('unverified', 'Cross-model reviewer did not return an approval or rejection');
@@ -983,6 +1004,12 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
     }
     return finish('unverified', errorMessage(error));
   } finally {
+    if (current === 'cross_model_review') {
+      if (evidence.review.status === 'unavailable') {
+        evidence.effectiveVerdict = evidence.review.effectiveVerdict = 'unavailable';
+      }
+      recordVerifyTelemetry('succeeded', 0);
+    }
     if (directory) {
       try {
         await removeKernelTempDir(directory);

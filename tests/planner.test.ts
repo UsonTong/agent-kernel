@@ -104,9 +104,10 @@ test('fanout persists the batch baseRef for children and join, with validated ta
   const repo = join(f.root, 'repo');
   f.git('-C', repo, 'tag', 'release');
   const commit = f.git('-C', repo, 'rev-parse', 'HEAD').toString().trim();
-  const batch = f.api.fanoutTasks({ projectId: 'test', baseRef: 'release',
+  const batch = f.api.fanoutTasks({ projectId: 'test', baseRef: 'release', forceFullVerify: true,
     tasks: [{ title: 'Inherited' }, { title: 'Pinned', baseRef: commit }], joinTask: { title: 'Join' } });
   const specFor = (id: string) => JSON.parse(String(f.ledger.db.prepare('SELECT spec_json FROM tasks WHERE id=?').get(id)?.spec_json));
+  for (const id of [...batch.taskIds, batch.joinTaskId!]) assert.equal(specFor(id).forceFullVerify, true);
   assert.equal(specFor(batch.taskIds[0]!).baseRef, 'release');
   assert.equal(specFor(batch.taskIds[1]!).baseRef, commit);
   assert.equal(specFor(batch.joinTaskId!).baseRef, 'release');
@@ -464,7 +465,7 @@ test('GSD 3-wave plan atomically persists DAG/fanout lineage, unlocks by wave in
   const repo = join(f.root, 'repo');
   f.git('-C', repo, 'branch', 'release');
   const release = f.git('-C', repo, 'rev-parse', 'release').toString().trim();
-  const id = f.api.submitRequest({ projectId: 'test', prompt: '用户原话', baseRef: 'release' }).id;
+  const id = f.api.submitRequest({ projectId: 'test', prompt: '用户原话', baseRef: 'release', forceFullVerify: true }).id;
   await f.tick();
   assert.equal(f.starts[0]?.baseBranch, release);
 
@@ -574,6 +575,7 @@ test('GSD 3-wave plan atomically persists DAG/fanout lineage, unlocks by wave in
     assert.equal(child.dagStatus, 'waiting');
   }
   const specFor = (id: string) => JSON.parse(String(f.ledger.db.prepare('SELECT spec_json FROM tasks WHERE id=?').get(id)?.spec_json));
+  for (const taskId of req.enqueuedTaskIds) assert.equal(specFor(taskId).forceFullVerify, true);
   for (const taskId of req.enqueuedTaskIds) assert.equal(specFor(taskId).baseRef, 'release');
   assert.equal(specFor(w0Id).verifyProfile, 'fast');
   assert.equal(specFor(w0Id).waveRole, 'intermediate');

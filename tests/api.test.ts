@@ -636,6 +636,15 @@ test('REST and MCP accept scoped contract fields and normalize verifyProfile on 
   const enqueueSchema = tools.find((tool) => tool.name === 'enqueue_task')!.inputSchema.properties;
   assert.deepEqual(enqueueSchema.verifyProfile, { type: 'string', enum: ['standard', 'fast'] });
 
+  for (const name of ['enqueue_task', 'submit_request', 'fanout_tasks', 'spawn_subtasks']) {
+    assert.deepEqual(tools.find(tool => tool.name === name)!.inputSchema.properties.forceFullVerify, { type: 'boolean' });
+  }
+  const forced = await post('/api/tasks', { projectId: 'mono', title: 'Full', forceFullVerify: true, spec: { forceFullVerify: false } });
+  assert.equal(forced.body.spec.forceFullVerify, true);
+  for (const input of [{ forceFullVerify: 'true' }, { spec: { forceFullVerify: 1 } }]) {
+    assert.equal((await post('/api/tasks', { projectId: 'mono', title: 'Invalid', ...input })).status, 400);
+  }
+
   // REST + MCP normalize verifyProfile strictly ('fast' stays 'fast', invalid falls back to 'standard').
   const restFast = await post('/api/tasks', { id: 't-rest-fast', projectId: 'mono', title: 'Fast', verifyProfile: 'fast', spec: { goal: 'quick' } });
   assert.equal(restFast.status, 201);
@@ -647,10 +656,11 @@ test('REST and MCP accept scoped contract fields and normalize verifyProfile on 
 
   const mcpFast = JSON.parse((await rpc('tools/call', {
     name: 'enqueue_task',
-    arguments: { id: 't-mcp-fast', projectId: 'mono', title: 'MCP Fast', verifyProfile: 'fast', spec: { kind: 'frontend' } },
+    arguments: { id: 't-mcp-fast', projectId: 'mono', title: 'MCP Fast', forceFullVerify: true, verifyProfile: 'fast', spec: { kind: 'frontend' } },
   })).body.result.content[0].text);
   assert.equal(mcpFast.spec.verifyProfile, 'fast');
   assert.equal(mcpFast.spec.kind, 'frontend');
+  assert.equal(mcpFast.spec.forceFullVerify, true);
 });
 
 test('REST and MCP enqueue supersede only listed active tasks and audit the replacement', async (t) => {

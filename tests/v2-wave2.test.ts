@@ -245,6 +245,7 @@ test('three-tier workflow modes (v0_direct, v1_standard, v2_guarded) and auto-es
 
   const directRes = await verifyCommit({
     repoPath: repo, tempRoot: scratch, baseCommit, headCommit: smallHead,
+    policy: { ...createDefaultPolicy(), blastRadius: { ...createDefaultPolicy().blastRadius, enabled: false } },
     workflowMode: 'v0_direct', authorProvider: 'codex', reviewerProvider: 'claude',
     contract: { commands: [] },
     reviewer,

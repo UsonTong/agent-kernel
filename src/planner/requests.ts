@@ -16,6 +16,7 @@ export const requestFields = `id,project_id AS projectId,prompt,mode,status,roun
 
 export interface RequestSubmissionContext {
   baseRef?: string;
+  forceFullVerify?: boolean;
   attachments: string[];
   ownerVerbatim?: string;
 }
@@ -25,12 +26,14 @@ export function requestSubmissionContext(ledger: Ledger, requestId: string): Req
     WHERE entity_type='request' AND entity_id=? AND event_type='request.submitted' ORDER BY seq LIMIT 1`).get(requestId) as
     { payload?: string } | undefined;
   let baseRef: string | undefined;
+  let forceFullVerify: boolean | undefined;
   let attachments: string[] = [];
   let ownerVerbatim: string | undefined;
   if (typeof row?.payload === 'string') {
     try {
       const parsed = JSON.parse(row.payload) as Record<string, unknown>;
       if (typeof parsed.baseRef === 'string') baseRef = parsed.baseRef;
+      if (typeof parsed.forceFullVerify === 'boolean') forceFullVerify = parsed.forceFullVerify;
       attachments = normalizeAttachments(parsed.attachments);
       ownerVerbatim = normalizeOwnerVerbatim(parsed.ownerVerbatim);
     } catch {
@@ -44,6 +47,7 @@ export function requestSubmissionContext(ledger: Ledger, requestId: string): Req
   return {
     ...(baseRef !== undefined ? { baseRef } : {}),
     attachments,
+    ...(forceFullVerify !== undefined ? { forceFullVerify } : {}),
     ...(ownerVerbatim !== undefined ? { ownerVerbatim } : {}),
   };
 }
@@ -118,6 +122,7 @@ function serializePlannedTaskSpec(
   const ownerVerbatim = context.ownerVerbatim ?? task.ownerVerbatim;
   if (ownerVerbatim) spec.ownerVerbatim = ownerVerbatim;
   if (task.ownedPaths !== undefined) spec.ownedPaths = task.ownedPaths;
+  if (context.forceFullVerify !== undefined) spec.forceFullVerify = context.forceFullVerify;
   if (context.baseRef !== undefined) spec.baseRef = context.baseRef;
   const workflowMode = task.workflowMode ?? (waveRole === 'join' ? 'v2_guarded' : undefined);
   if (workflowMode) spec.workflowMode = workflowMode;

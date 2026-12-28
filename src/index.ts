@@ -35,6 +35,8 @@ export { ExecFileQuotaCommandRunner, probeAgyUsage, probeCodexRateLimits, probeP
 export type { ProviderQuota, QuotaProvider, QuotaWindow, QuotaCommandRunner, QuotaCommandOptions, QuotaProbeOptions } from './routing/quota.js';
 export { ProviderBudget } from './routing/budget.js';
 export type { BudgetOptions, DispatchBudgetBlock, DispatchBudgetOptions, HandoffBlock, ProviderBudgetLimit } from './routing/budget.js';
+export { classifyBlastRadius, type BlastRadius, type BlastRadiusInput, type ReviewDepth } from './policy/blast-radius.js';
+export { adjudicateReview, previousRejection, reviewRepetition, type ReviewFinding, type AuditedFinding } from './verify/review.js';
 export { decideRework, VERIFY_PROFILES } from './verify/contract.js';
 export type {
   AcceptanceContract, CommandEvidence, CrossModelReviewer, CrossModelReviewRequest, CrossModelReviewResult,

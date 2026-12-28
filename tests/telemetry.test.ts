@@ -887,6 +887,7 @@ test('main-flow hooks record verify, planning, coding, review, rework, and failo
     },
     projectId: 'proj-direct',
     taskId: 'task-direct-verify',
+    reviewer: () => ({ decision: 'approve' }),
     executionId: 'exec-direct-1',
     authorProvider: 'claude',
     reviewerProvider: 'codex',

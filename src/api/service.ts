@@ -146,6 +146,12 @@ function validateAttachmentsInput(value: unknown): string[] | undefined {
   return out;
 }
 
+function fullVerifyFlag(...values: unknown[]): { forceFullVerify?: boolean } {
+  if (values.some(value => value !== undefined && typeof value !== 'boolean')) throw new ApiError(400, 'Invalid forceFullVerify');
+  if (values.every(value => value === undefined)) return {};
+  return { forceFullVerify: values.includes(true) };
+}
+
 function validateOwnerVerbatimInput(value: unknown): string | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== 'string' || !value.trim() || value.length > MAX_OWNER_VERBATIM_LENGTH || value.includes('\0')) {
@@ -205,6 +211,9 @@ function summarizeVerdictEvidence(evidence: JsonValue): JsonValue {
     ...(typeof record.baseCommit === 'string' ? { baseCommit: record.baseCommit } : {}),
     ...(typeof record.headCommit === 'string' ? { headCommit: record.headCommit } : {}),
     ...(typeof record.verifyProfile === 'string' ? { verifyProfile: record.verifyProfile } : {}),
+    ...Object.fromEntries(['tier', 'effectiveVerifyProfile', 'reviewDepth', 'reasons', 'rawVerdict', 'effectiveVerdict',
+      'blockingCount', 'advisoryCount', 'ceilingDowngradedCount', 'reviewBypassReason']
+      .filter(key => Object.hasOwn(record, key)).map(key => [key, record[key]])),
     ...(typeof record.reviewMode === 'string' ? { reviewMode: record.reviewMode } : {}),
     ...(Array.isArray(record.escalatedByRiskPaths) && record.escalatedByRiskPaths.length
       ? { escalatedByRiskPaths: record.escalatedByRiskPaths } : {}),
@@ -557,6 +566,7 @@ export class KernelApiService {
         projectId,
         mode,
         maxRounds,
+        ...fullVerifyFlag(data.forceFullVerify),
         ...(baseRef ? { baseRef } : {}),
         ...(attachments.length ? { attachments } : {}),
         ...(ownerVerbatim ? { ownerVerbatim } : {}),
@@ -962,7 +972,7 @@ export class KernelApiService {
   }
 
   private normalizeTaskSpecInput(data: Record<string, unknown>, projectId: string, waveRole?: 'intermediate' | 'join',
-    defaultBaseRef?: string, defaults?: { attachments?: readonly string[]; ownerVerbatim?: string }): {
+    defaultBaseRef?: string, defaults?: { attachments?: readonly string[]; ownerVerbatim?: string; forceFullVerify?: boolean }): {
     specJson: string;
     dependsOn: string[];
     joinPolicy: JoinPolicy;
@@ -1024,7 +1034,8 @@ export class KernelApiService {
     }
 
     let normalizedSpec: unknown = rawSpec;
-    const hasTopLevelStructured = data.attachments !== undefined || data.ownerVerbatim !== undefined
+    const hasTopLevelStructured = data.forceFullVerify !== undefined || defaults?.forceFullVerify !== undefined
+      || data.attachments !== undefined || data.ownerVerbatim !== undefined
       || Boolean(defaults?.attachments?.length) || Boolean(defaults?.ownerVerbatim);
     if ((data.ownedPaths !== undefined || data.resourceLock !== undefined || data.resourceLocks !== undefined || hasTopLevelStructured)
       && (rawSpec === null || typeof rawSpec !== 'object' || Array.isArray(rawSpec))) {
@@ -1032,6 +1043,7 @@ export class KernelApiService {
     }
     if (rawSpec !== null && typeof rawSpec === 'object' && !Array.isArray(rawSpec)) {
       const specRecord = { ...(rawSpec as Record<string, unknown>) };
+      Object.assign(specRecord, fullVerifyFlag(defaults?.forceFullVerify, data.forceFullVerify, specRecord.forceFullVerify));
       const topAttachments = validateAttachmentsInput(data.attachments);
       const specAttachments = validateAttachmentsInput(specRecord.attachments);
       const mergedAttachments = [...new Set([
@@ -1263,6 +1275,7 @@ export class KernelApiService {
       };
       return this.createFanout({
         ...data, projectId: parent.projectId,
+        ...fullVerifyFlag(data.forceFullVerify, inherited.forceFullVerify),
         ...(data.attachments === undefined && Array.isArray(inherited.attachments) ? { attachments: inherited.attachments } : {}),
         ...(data.ownerVerbatim === undefined && typeof inherited.ownerVerbatim === 'string' ? { ownerVerbatim: inherited.ownerVerbatim } : {}),
         tasks: (data.tasks as unknown[]).map(item => normalize(item)),
@@ -1297,9 +1310,11 @@ export class KernelApiService {
     if (baseRef !== undefined && !isTaskBaseRef(baseRef)) throw new ApiError(400, 'Invalid baseRef');
     const batchAttachments = validateAttachmentsInput(data.attachments);
     const batchOwnerVerbatim = validateOwnerVerbatimInput(data.ownerVerbatim);
-    const batchDefaults = (batchAttachments?.length || batchOwnerVerbatim)
-      ? { ...(batchAttachments?.length ? { attachments: batchAttachments } : {}), ...(batchOwnerVerbatim ? { ownerVerbatim: batchOwnerVerbatim } : {}) }
-      : undefined;
+    const batchDefaults = {
+      ...fullVerifyFlag(data.forceFullVerify),
+      ...(batchAttachments?.length ? { attachments: batchAttachments } : {}),
+      ...(batchOwnerVerbatim ? { ownerVerbatim: batchOwnerVerbatim } : {}),
+    };
 
     const result = writeTransaction(this.ledger.db, () => {
       if (projectId === ADHOC_PROJECT_ID) {

@@ -20,6 +20,29 @@
 - 按 dispatch 核对 `execution.network_retry_scheduled` 的 `attempt`、`nextRetryAt` 和 `execution.network_retry_sent`。默认依次等待 2、5、15 分钟，`KERNEL_NETWORK_RETRY_DELAYS_MS` 可指定 1 至 3 个逗号分隔的正整数毫秒值。等待期间避免手动重复轻推。认证、地区、额度、审批、业务提问和编译测试失败均不自动轻推。
 - 核对 `reconcile.orphan_worker_cleaned` 与 `reconcile.worker_abandoned` 的执行编号，再查下轮 `reconcile.cycle_completed.errors`。放弃清理仅表示停止自动重试，`stop_unknown` 仍需人工确认进程是否退出。若错误数仍非零，按 `errorSamples` 排查其他故障。
 
+## 变更面路由与复审止停（ADR-23）
+
+旧策略无需补字段。以下为 `policy.json` 的可选配置及默认值，可通过策略更新接口按块局部修改。
+
+```json
+{
+  "blastRadius": { "enabled": true, "maxFastFiles": 15, "maxFastLines": 600 },
+  "reviewPolicy": {
+    "nonBlockingCategories": ["style", "refactor", "nitpick"],
+    "maxOscillationRepeats": 2,
+    "standaloneDepth": "light",
+    "intermediateDepth": "bypass"
+  }
+}
+```
+
+1. 两个深度字段仅作用于 L1，可选 `light`、`bypass` 或 `full`。阈值为包含边界的非负整数，重复轮数至少为 2。非阻断列表整体替换。清空列表取消按类别降级。
+2. 强制全验在任务 API、`enqueue_task`、`submit_request`、`fanout_tasks` 或 `spawn_subtasks` 传布尔值 `forceFullVerify: true`。批次和规划请求传给所有子单与合龙。局部显式 `false` 不能覆盖上游的 `true`。普通 `standard` 请求仍可自动走快验。未配置快速参数的命令保留原参数。
+3. 逐单查 `get_task.verdictEvidence` 的 `tier`、`effectiveVerifyProfile`、`reasons`、`reviewDepth` 与 `reviewBypassReason`。核对 `rawVerdict`、`effectiveVerdict`、`blockingCount`、`advisoryCount` 和 `ceilingDowngradedCount`。旁路没有模型判决，两项判决均为 null。明细见 `review.findings` 的 `downgradedFrom` 和 `ceilingApplied`。
+4. 按 14 天窗口统计每次 `task.verdict_recorded` 中的 `evidence`，按任务查最近结果可读 `list_tasks` 的 `verdictSummary`。步骤记录的 `meta_json` 含相同路由字段。耗时按 verify 和 review 分开计算，审查故障切换按实际调用计数。检查全量率、快验命中率、拒绝转通过数和漏检反馈。
+5. 出现 `review_oscillation_detected` 时核对两轮提交、`review.diffBaseCommit`、`review.repeats` 与阻断证据。按卡片选重审、明确指导返工或结案失败。旧文本拒绝仍阻断，缺少签名时沿用任务返工上限。
+6. 回滚自动选档将 `blastRadius.enabled` 设为 `false`，恢复旧档位及中间单延迟风险检查行为。强制全验、合龙、急诊风险和授权编辑仍有保护。完整撤回按 ADR-23 回退提交，无需变更账本。
+
 ## 既有测试触发 protected_files（ADR-21）
 
 1. 核对判决中的基线和候选提交，逐文件确认断言与覆盖没有弱化。仅在 `queued`、`rework_queued`、`paused` 或 `needs_decision` 时授权。

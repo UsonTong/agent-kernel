@@ -3,6 +3,8 @@
 
 import type { ProcessRegistry } from '../control/process-registry.js';
 import type { Ledger } from '../ledger/ledger.js';
+import type { BlastRadius } from '../policy/blast-radius.js';
+import type { AuditedFinding, PreviousReview, ReviewFinding, ReviewStats } from './review.js';
 import type { KernelPolicy } from '../policy/policy.js';
 import type { Verdict } from '../state/state-machine.js';
 import type { WorkflowMode } from '../v2/workflow-modes.js';
@@ -99,7 +101,11 @@ export type CommandEvidence = {
   skipReason?: string;
 };
 
-export type ReviewEvidence = {
+export type ReviewEvidence = Partial<ReviewStats & Pick<BlastRadius, 'reviewDepth'>> & {
+  findings?: AuditedFinding[];
+  repeats?: number;
+  oscillationDetected?: boolean;
+  diffBaseCommit?: string;
   status: 'approved' | 'rejected' | 'unavailable' | 'not_run';
   authorProvider: string;
   reviewerProvider: string;
@@ -108,7 +114,7 @@ export type ReviewEvidence = {
 
 export type ReviewMode = 'fast' | 'standard' | 'strict_v2';
 
-export type VerificationEvidence = {
+export type VerificationEvidence = Partial<BlastRadius & ReviewStats> & {
   baseCommit: string;
   headCommit: string;
   checks: VerificationCheck[];
@@ -136,7 +142,7 @@ export interface VerificationResult {
 }
 
 export function canDeliverPendingExternalTests(evidence: VerificationEvidence): boolean {
-  const fastBypassAllowed = evidence.verifyProfile === 'fast'
+  const fastBypassAllowed = (evidence.reviewDepth ? evidence.reviewDepth === 'bypass' : evidence.verifyProfile === 'fast')
     && evidence.reviewMode !== 'strict_v2'
     && (evidence.escalatedByRiskPaths?.length ?? 0) === 0;
   return (evidence.review.status === 'approved' || fastBypassAllowed)
@@ -148,10 +154,12 @@ export interface CrossModelReviewRequest {
   readonly authorProvider: string;
   readonly reviewerProvider: string;
   readonly diff: string;
+  readonly previousReview?: PreviousReview;
   readonly evidence: Readonly<VerificationEvidence>;
 }
 
 export interface CrossModelReviewResult {
+  findings?: ReviewFinding[];
   decision: 'approve' | 'reject' | 'unavailable';
   summary?: string;
 }
@@ -175,7 +183,9 @@ export interface VerifyCommitRequest {
   policy?: KernelPolicy;
   /** Opt-in emergency fallback when no distinct cross-model reviewer is available. Defaults to false. */
   allowSameProviderReview?: boolean;
-  /** Verification rigor profile: 'standard' runs second-model review; 'fast' runs all deterministic gates and skips second-model review unless escalated by riskPaths. */
+  forceFullVerify?: boolean;
+  previousReview?: PreviousReview;
+  /** Requested profile. The committed change determines the effective profile and review depth. */
   verifyProfile?: VerifyProfile;
   waveRole?: 'intermediate' | 'join';
   express?: boolean;

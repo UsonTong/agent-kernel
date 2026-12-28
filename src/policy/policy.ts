@@ -54,6 +54,9 @@ export const SessionGrantSchema = z.object({
 
 export type SessionGrant = z.infer<typeof SessionGrantSchema>;
 
+export const REVIEW_CATEGORIES = ['bug', 'regression', 'security', 'spec_gap', 'test_gap', 'style', 'refactor', 'nitpick'] as const;
+const reviewDepth = z.enum(['bypass', 'light', 'full']);
+
 export const KernelPolicySchema = z.object({
   version: z.literal(1).default(1),
   trustMode: z.enum(TRUST_MODES).default('balanced'),
@@ -82,6 +85,17 @@ export const KernelPolicySchema = z.object({
     },
   }),
   hardDeny: z.array(z.enum(HARD_DENY_RULE_IDS)).max(8).default([...HARD_DENY_RULE_IDS]),
+  blastRadius: z.object({
+    enabled: z.boolean().default(true),
+    maxFastFiles: z.int().nonnegative().default(15),
+    maxFastLines: z.int().nonnegative().default(600),
+  }).strict().prefault({}),
+  reviewPolicy: z.object({
+    nonBlockingCategories: z.array(z.enum(REVIEW_CATEGORIES)).default(['style', 'refactor', 'nitpick']),
+    maxOscillationRepeats: z.int().min(2).default(2),
+    intermediateDepth: reviewDepth.default('bypass'),
+    standaloneDepth: reviewDepth.default('light'),
+  }).strict().prefault({}),
   riskPaths: z.array(z.string().min(1).max(500)).default([...DEFAULT_RISK_PATHS]),
   projectRiskPaths: z.record(z.string().min(1).max(200), z.array(z.string().min(1).max(500))).default({}),
   sessionGrants: z.array(SessionGrantSchema).default([]),
@@ -596,6 +610,10 @@ export class PolicyStore {
       ...previous,
       ...record,
     };
+    for (const key of ['blastRadius', 'reviewPolicy'] as const) {
+      const patch = record[key];
+      if (patch && typeof patch === 'object' && !Array.isArray(patch)) merged[key] = { ...previous[key], ...patch };
+    }
     if (record.targets && typeof record.targets === 'object' && !Array.isArray(record.targets)) {
       const targetPatch = record.targets as Record<string, unknown>;
       merged.targets = {

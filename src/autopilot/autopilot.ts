@@ -16,7 +16,8 @@ import { observeDispatch, sampleWorker, type WorkerObserver } from '../orca/obse
 import type { OrcaWorkerEvent } from '../orca/adapter.js';
 import { isStopUnknown, OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError, record, string, type OrcaRecord } from '../orca/runner.js';
 import type { OrcaWorkerHandle, WorkerLookupQuery, WorkerStartRequest } from '../orca/start.js';
-import { PolicyStore } from '../policy/policy.js';
+import { adjudicateReview, previousRejection, reviewTelemetry } from '../verify/review.js';
+import { PolicyStore, type KernelPolicy } from '../policy/policy.js';
 import {
   collectAndRecordStepUsage, mapFailureToOutcome, type StepOutcome, type StepRole, type StepStage,
 } from '../telemetry/step-usage.js';
@@ -236,7 +237,11 @@ export function verdictReasons(evidence: VerificationEvidence): string[] {
         reasons.push(`Command \`${[failed.file, ...failed.args].join(' ')}\` exited ${failed.exitCode ?? 'without a code'}${output ? `:\n${output}` : ''}`);
       }
     }
-    if (check.id === 'cross_model_review' && evidence.review.summary) reasons.push(`Reviewer: ${evidence.review.summary.slice(0, 2000)}`);
+    if (check.id === 'cross_model_review') {
+      const blockers = evidence.review.findings?.filter(item => item.severity !== 'P2');
+      if (blockers?.length) reasons.push('Reviewer blockers: ' + JSON.stringify(blockers).slice(0, 4000));
+      else if (evidence.review.summary) reasons.push(`Reviewer: ${evidence.review.summary.slice(0, 2000)}`);
+    }
   }
   return reasons.length ? reasons : ['The delivery did not pass acceptance.'];
 }
@@ -471,11 +476,14 @@ export class Autopilot {
     return { ownerId: this.ownerId, fencingToken: task.fencingToken, nowMs: this.clock() };
   }
 
-  private executionInput(row: ExecutionRow, patch: Partial<ExecutionInput>): ExecutionInput {
+  private executionInput(row: ExecutionRow, patch: Partial<ExecutionInput>, evidence?: VerificationEvidence): ExecutionInput {
+    const summary = row.summaryJson === null ? null : JSON.parse(row.summaryJson) as JsonValue;
     return {
       id: row.executionId, executionEnvironment: row.executionEnvironment, provider: row.provider, model: row.model, dispatchId: row.dispatchId, orcaRunId: row.runId,
       worktreePath: row.worktreePath, baseCommit: row.baseCommit, status: row.executionStatus, startedAt: row.startedAt,
-      summary: row.summaryJson === null ? null : JSON.parse(row.summaryJson) as JsonValue, ...patch,
+      summary: evidence?.tier && summary && typeof summary === 'object' && !Array.isArray(summary)
+        ? { ...summary, ...reviewTelemetry(evidence) } : summary,
+      ...patch,
     };
   }
 
@@ -1532,6 +1540,17 @@ export class Autopilot {
     return row ? JSON.parse(String(row.payload)) as RecordedVerdict : undefined;
   }
 
+  private previousReview(taskId: string) {
+    // Failed deterministic checks and transport outages do not close open review items.
+    const row = this.ledger.db.prepare(`SELECT json_extract(payload_json, '$.evidence.review') AS review,
+      json_extract(payload_json, '$.evidence.headCommit') AS headCommit FROM events
+      WHERE task_id = ? AND event_type = 'task.verdict_recorded'
+      AND json_extract(payload_json, '$.evidence.review.status') IN ('approved', 'rejected')
+      ORDER BY seq DESC LIMIT 1`).get(taskId);
+    return row && typeof row.headCommit === 'string'
+      ? previousRejection({ headCommit: row.headCommit, review: JSON.parse(String(row.review)) }) : undefined;
+  }
+
   private pendingDeliveryApproval(taskId: string, fencingToken: number): string | undefined {
     const row = this.ledger.db.prepare(`SELECT json_extract(payload_json, '$.pendingDecisionId') AS id FROM events
       WHERE task_id=? AND fencing_token=? AND event_type='decision.applied'
@@ -1542,11 +1561,11 @@ export class Autopilot {
 
   private async finishDelivery(task: TaskRow, execution: ExecutionRow, evidence: SubmissionEvidence, pendingDecisionId?: string): Promise<void> {
     const { branch, headCommit, baseCommit, dispatchId } = evidence;
-    const executionResult = this.executionInput(execution, { status: 'completed', finishedAt: this.clock(), wipCommit: headCommit });
+    const executionResult = this.executionInput(execution, { status: 'completed', finishedAt: this.clock(), wipCommit: headCommit }, evidence);
     const summary = {
       branch, commit: headCommit, baseCommit, worktreePath: execution.worktreePath, dispatchId,
       provider: execution.provider, reviewer: evidence.review.reviewerProvider, verdict: pendingDecisionId ? 'unverified' : 'verified', merged: false,
-      verifyProfile: evidence.verifyProfile ?? 'standard',
+      verifyProfile: evidence.verifyProfile ?? 'standard', ...reviewTelemetry(evidence),
       ...(evidence.fastPath ? { fastPath: evidence.fastPath } : {}),
       checks: evidence.checks.map(({ id, status }) => ({ id, status })),
       review: evidence.review.summary?.slice(0, 2000) ?? null, reworkCount: task.reworkCount,
@@ -2040,14 +2059,14 @@ export class Autopilot {
 
   /** Tries reviewer candidates in order; one stuck at an interactive prompt is stopped, cooled down and skipped. */
   private reviewerChain(task: TaskRow, candidates: readonly ReviewerCandidate[], base: Omit<ReviewContext, 'onDispatched'>, headCommit: string,
-    used: { provider: string }, environment: string): CrossModelReviewer {
+    used: { provider: string }, environment: string, reviewPolicy: KernelPolicy['reviewPolicy']): CrossModelReviewer {
     const orca = this.client(environment);
     const make = this.options.reviewerFactory ?? ((ctx: ReviewContext) => createOrcaReviewer(orca, ctx));
     return async (request) => {
       const blocked: string[] = [];
       for (let index = 0; index < candidates.length; index += 1) {
         const { provider: candidate, model, effort, sameProviderFallback = false } = candidates[index]!;
-        if (sameProviderFallback && request.evidence.exemptedProtectedFiles?.length) continue;
+        if (sameProviderFallback && request.evidence.reviewDepth === 'full') continue;
         const reviewStartedAt = this.clock();
         let dispatchedWorker: OrcaWorkerHandle | undefined;
         let settledInfo: ReviewSettlementInfo | undefined;
@@ -2065,7 +2084,7 @@ export class Autopilot {
             dispatchedWorker = worker;
             this.ledger.appendEvent({ ts: this.clock(), entityType: 'task',
               entityId: task.taskId, taskId: task.taskId, fencingToken: task.fencingToken, eventType: 'verify.review_dispatched',
-              payload: { reviewer: candidate, environment, model: model ?? null, effort: effectiveEffort, dispatchId: worker.dispatchId, runId: worker.runId ?? null, headCommit, sameProviderFallback } });
+              payload: { ...reviewTelemetry(request.evidence), reviewer: candidate, environment, model: model ?? null, effort: effectiveEffort, dispatchId: worker.dispatchId, runId: worker.runId ?? null, headCommit, sameProviderFallback } });
           },
           onSettled: (info) => { settledInfo = info; } });
         try {
@@ -2075,9 +2094,11 @@ export class Autopilot {
           if (result.decision === 'unavailable') {
             cooldown = this.recordReviewerUnavailableCooldown(candidate, result.summary, task.taskId);
           }
-          const reviewOutcome: StepOutcome = result.decision === 'approve'
+          const { stats } = adjudicateReview(result, reviewPolicy);
+          const telemetry = { ...reviewTelemetry(request.evidence), ...stats };
+          const reviewOutcome: StepOutcome = stats.effectiveVerdict === 'approve'
             ? 'succeeded'
-            : result.decision === 'reject'
+            : stats.effectiveVerdict === 'reject'
               ? 'rejected'
               : settledInfo?.timedOut
                 ? 'timed_out'
@@ -2107,7 +2128,7 @@ export class Autopilot {
                 headCommit,
                 worktreePath: base.worktreeSelector,
                 sameProviderFallback,
-                decision: result.decision,
+                decision: result.decision, ...telemetry,
                 ...(index > 0 ? { failoverFrom: candidates[index - 1]?.provider ?? null } : {}),
               },
             },
@@ -2123,7 +2144,7 @@ export class Autopilot {
             if (index < candidates.length - 1) {
               this.ledger.appendEvent({ ts: this.clock(), entityType: 'task', entityId: task.taskId, taskId: task.taskId,
                 fencingToken: task.fencingToken, eventType: 'verify.reviewer_unavailable',
-                payload: { reviewer: candidate, environment, headCommit, sameProviderFallback,
+                payload: { ...telemetry, reviewer: candidate, environment, headCommit, sameProviderFallback,
                   ...(cooldown ? { category: cooldown.category, cooldownUntil: cooldown.until,
                     ...(cooldown.consecutive === undefined ? {} : { consecutiveFailures: cooldown.consecutive }) } : {}) } });
               continue;
@@ -2131,7 +2152,7 @@ export class Autopilot {
           } else {
             this.ledger.appendEvent({ ts: this.clock(), entityType: 'provider', entityId: providerName(candidate), taskId: task.taskId,
               fencingToken: task.fencingToken, eventType: 'verify.reviewer_succeeded',
-              payload: { decision: result.decision, headCommit, environment, sameProviderFallback } });
+              payload: { decision: result.decision, headCommit, environment, sameProviderFallback, ...telemetry } });
           }
           used.provider = candidate;
           return result;
@@ -2158,7 +2179,7 @@ export class Autopilot {
               endedAt: blockedEndedAt,
               durationMs: Math.max(0, blockedEndedAt - reviewStartedAt),
               dedupeKey: `review:${task.taskId}:${task.fencingToken}:${headCommit}:${candidate}:${index + 1}`,
-              meta: { headCommit, worktreePath: base.worktreeSelector, sameProviderFallback, blockedReason: error.blockedReason },
+              meta: { ...reviewTelemetry(request.evidence), effectiveVerdict: 'unavailable', headCommit, worktreePath: base.worktreeSelector, sameProviderFallback, blockedReason: error.blockedReason },
             },
             {},
             {
@@ -2253,7 +2274,8 @@ export class Autopilot {
         ...(host?.reviewExchange ? { windows: host.reviewExchange } : this.options.reviewReader ? { reader: this.options.reviewReader } : {}),
         worktreeSelector: summary.worktreeSelector ?? `path:${worktreePath}`, timeoutMs: this.options.reviewTimeoutMs ?? 20 * 60_000 };
       const reviewer = !candidates.length
-        ? undefined : this.reviewerChain(task, candidates, context, headCommit, used, execution.executionEnvironment);
+        ? undefined : this.reviewerChain(task, candidates, context, headCommit, used, execution.executionEnvironment, activePolicy.reviewPolicy);
+      const previousReview = this.previousReview(taskId);
       const cleanReadOnlySubmission = readOnly && headCommit === baseCommit && await (host
         ? host.inspect(worktreePath).then(info => info.head === headCommit && info.clean)
         : withKernelGit(this.options.tempRoot, async git =>
@@ -2288,6 +2310,8 @@ export class Autopilot {
             }
           } } : {}),
           authorProvider: execution.provider, reviewerProvider, verifyProfile,
+          forceFullVerify: spec.forceFullVerify === true,
+          ...(previousReview ? { previousReview } : {}),
           ...(allowSameProviderReview ? { allowSameProviderReview: true } : {}),
           ...(reviewer ? { reviewer } : {}),
           ...(this.options.tempRoot ? { tempRoot: this.options.tempRoot } : {}) });
@@ -2314,7 +2338,7 @@ export class Autopilot {
           projectId: task.projectId,
           escalatedByRiskPaths: result.evidence.escalatedByRiskPaths,
           legacyProtectedPaths: [...(contract.protectedPaths ?? [])],
-          requestedVerifyProfile: verifyProfile,
+          ...reviewTelemetry(result.evidence), requestedVerifyProfile: verifyProfile,
           reviewMode: result.evidence.reviewMode ?? 'strict_v2',
         },
       });
@@ -2336,7 +2360,7 @@ export class Autopilot {
           [`提交 ${headCommit} 的 WSL 检查和源码审查已通过。以下新增测试待项目经理在 Windows 执行：`,
             ...pendingExternalTests.map((file) => `- \`${file}\``)].join('\n'),
           '交付这个提交并标注待补验，或结案为失败？', details, [OPTION_DELIVER_PENDING, OPTION_FAIL]), credentials,
-        this.executionInput(execution, { status: 'failed', failureClass: pendingExternalCard, finishedAt: credentials.nowMs!, wipCommit: headCommit }),
+        this.executionInput(execution, { status: 'failed', failureClass: pendingExternalCard, finishedAt: credentials.nowMs!, wipCommit: headCommit }, evidence),
         { type: 'task.verification_external_pending', payload: details });
       });
       if (execution.dispatchId) await this.client(execution.executionEnvironment).releaseWorker(execution.dispatchId).catch(() => undefined);
@@ -2351,7 +2375,7 @@ export class Autopilot {
         this.state.escalateTask(taskId, this.card(current, environmentCard, `验收环境失败：${task.title}`,
           [`分支 \`${branch}\`，提交 ${headCommit}，返工次数保持 ${current.reworkCount}。`, ...verdictReasons(result.evidence)].join('\n'),
           '修复验收环境后重跑同一提交的验收与审查，或结案为失败？', details, [OPTION_REREVIEW, OPTION_FAIL]), credentials,
-        this.executionInput(execution, { status: 'failed', failureClass: environmentCard, finishedAt: credentials.nowMs!, wipCommit: headCommit }),
+        this.executionInput(execution, { status: 'failed', failureClass: environmentCard, finishedAt: credentials.nowMs!, wipCommit: headCommit }, evidence),
         { type: 'task.verification_environment_failed', payload: details });
       });
       if (execution.dispatchId) {
@@ -2360,12 +2384,17 @@ export class Autopilot {
       }
       return;
     }
-    this.state.recordVerdict(taskId, result.verdict, evidence as unknown as JsonValue, credentials);
+    const oscillation = evidence.review.oscillationDetected === true;
+    writeTransaction(this.ledger.db, () => {
+      this.state.recordVerdict(taskId, result.verdict, evidence as unknown as JsonValue, credentials);
+      if (oscillation) this.state.recordLeasedTaskEvent(taskId, 'review_oscillation_detected',
+        { ...reviewTelemetry(evidence), headCommit, repeats: evidence.review.repeats ?? 0, action: 'needs_decision' }, credentials);
+    });
     const sensitive = result.evidence.checks.some((check) => check.id === 'sensitive_paths' && check.status === 'failed');
     // Without a reviewer the worker cannot fix anything, so the owner decides instead of spending rework rounds.
     const noReviewer = result.verdict === 'unverified'
       && result.evidence.checks.some((check) => check.id === 'cross_model_review' && check.status === 'unverified');
-    const decision = result.verdict !== 'verified' && (sensitive || noReviewer || summary.verificationOnly)
+    const decision = result.verdict !== 'verified' && (oscillation || sensitive || noReviewer || summary.verificationOnly)
       ? 'escalate_needs_decision' : decideRework(result.verdict, current.reworkCount, current.maxRework);
     const checks = result.evidence.checks.map(({ id, status }) => ({ id, status }));
     if (decision === 'accepted') {
@@ -2399,7 +2428,7 @@ export class Autopilot {
       // Wait for a coding slot via the queue if the old author cannot resume now.
       this.state.releaseForRetry(taskId, { reason: execution.dispatchId ? 'rework_capacity' : `acceptance_${result.verdict}`,
         countRework: true, details: { reasons, headCommit },
-        execution: this.executionInput(execution, { status: 'failed', failureClass: 'model_failure', finishedAt: this.clock(), wipCommit: headCommit }) },
+        execution: this.executionInput(execution, { status: 'failed', failureClass: 'model_failure', finishedAt: this.clock(), wipCommit: headCommit }, evidence) },
       this.credentials(current));
       if (execution.dispatchId) {
         await this.client(execution.executionEnvironment).stopWorker(execution.dispatchId).catch(() => undefined);
@@ -2408,13 +2437,14 @@ export class Autopilot {
       return;
     }
     this.state.escalateTask(taskId, this.card(current, 'verification_failed',
-      sensitive ? `提交改了敏感配置，已拒收：${task.title}` : noReviewer ? `未验证，跨模型审查没有结果：${task.title}`
+      oscillation ? `连续复审出现相同 P1 阻断项，已停止自动返工：${task.title}`
+        : sensitive ? `提交改了敏感配置，已拒收：${task.title}` : noReviewer ? `未验证，跨模型审查没有结果：${task.title}`
         : summary.verificationOnly ? `复验未通过：${task.title}` : `验收${result.verdict === 'falsified' ? '被推翻' : '未验证'}，返工已达上限：${task.title}`,
       [`分支 \`${branch}\`，提交 ${headCommit}，已返工 ${current.reworkCount} 轮（上限 ${current.maxRework}）。`, '', ...reasons.map((line) => `- ${line}`)].join('\n'),
       '对同一提交重跑审查（不计返工），再派一轮返工（新 worker 接着这个分支做），还是结案为失败？',
       { verdict: result.verdict, headCommit, branch, checks }, [OPTION_REREVIEW, OPTION_REWORK, OPTION_FAIL]),
     this.credentials(current), this.executionInput(execution, { status: 'failed', failureClass: 'model_failure', finishedAt: this.clock(),
-      wipCommit: summary.expectedCommit ?? headCommit }));
+      wipCommit: summary.expectedCommit ?? headCommit }, evidence));
     if (execution.dispatchId) {
       await this.client(execution.executionEnvironment).stopWorker(execution.dispatchId).catch(() => undefined);
       await this.client(execution.executionEnvironment).releaseWorker(execution.dispatchId).catch(() => undefined);

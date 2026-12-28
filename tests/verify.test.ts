@@ -6,7 +6,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { createDefaultPolicy, decideRework, isDocsOnlyDiff, verifyCommit, type VerificationCheckId, type VerifyCommitRequest } from '../src/index.js';
+import { parsePolicy, createDefaultPolicy, decideRework, isDocsOnlyDiff, verifyCommit, type VerificationCheckId, type VerifyCommitRequest } from '../src/index.js';
 import { GitCommandError, VerificationGit } from '../src/verify/git.js';
 import { acceptanceContract } from '../src/api/service.js';
 import { checkProjectBaseline, missingTestFiles, runCleanCommands } from '../src/verify/runner.js';
@@ -15,6 +15,8 @@ import { prepareVitestReporter, readVitestBaseline } from '../src/verify/vitest-
 import { shrinkProjectBaseline } from '../src/verify/project-contract.js';
 import { acquireVerifySlot, verifyLimits } from '../src/verify/slots.js';
 import { Ledger } from '../src/ledger/ledger.js';
+
+const legacyRouting = parsePolicy({ blastRadius: { enabled: false } });
 
 const baselineSource = "exports.greet = (input) => input.toLowerCase();\n";
 const baselineTest = [
@@ -164,7 +166,10 @@ if (!changed && args[0] === 'standard') {
   }));
   assert.equal(missing.verdict, 'falsified');
   assert.deepEqual(missing.evidence.commands[0]?.incompleteTestFiles, ['apps/web/omitted.test.ts']);
-  const standard = await verifyCommit(f.request(style, { baseCommit, contract: { commands: [command] } }));
+  const automatic = await verifyCommit(f.request(style, { baseCommit, contract: { commands: [command] } }));
+  assert.equal(automatic.verdict, 'verified');
+  assert.deepEqual(automatic.evidence.commands[0]?.args, noTests.evidence.commands[0]?.args);
+  const standard = await verifyCommit(f.request(style, { baseCommit, forceFullVerify: true, contract: { commands: [command] } }));
   assert.equal(standard.verdict, 'verified');
   assert.deepEqual(standard.evidence.commands[0]?.args, ['../../tools/driver.mjs', 'standard', baseCommit]);
 });
@@ -1326,6 +1331,7 @@ test('docs-only fast path skips clean_commands for pure docs, rejects mixed code
   // Pure docs diff: skips clean_commands, runs review in standard mode, sets fastPath='docs_only'.
   const docsHead = fixture.commit({ 'README.md': '# Hello\n', 'docs/diagram.svg': '<svg/>' });
   const docsResult = await verifyCommit(fixture.request(docsHead, {
+    policy: legacyRouting,
     contract: baseContract,
     executeClean: async () => { commandsExecuted += 1; return []; },
     reviewer: async () => { reviewCalled += 1; return { decision: 'approve', summary: 'Docs look good' }; },
@@ -1522,7 +1528,7 @@ test('verifyProfile fast still enforces all deterministic gates and skips only c
   const reviewer = async () => { reviewerCalls += 1; return { decision: 'approve' as const }; };
 
   const goodHead = fixture.commit({ 'src/greet.cjs': legalSource });
-  const fastPassed = await verifyCommit(fixture.request(goodHead, { verifyProfile: 'fast', reviewer }));
+  const fastPassed = await verifyCommit(fixture.request(goodHead, { policy: legacyRouting, verifyProfile: 'fast', reviewer }));
   assert.equal(fastPassed.verdict, 'verified');
   assert.equal(fastPassed.evidence.verifyProfile, 'fast');
   assert.equal(reviewerCalls, 0);
@@ -1834,7 +1840,7 @@ test('fast intermediate scopes deterministic commands and leaves guarded command
   const run = (waveRole?: 'intermediate' | 'join', workflowMode: 'v1_standard' | 'v2_guarded' = 'v1_standard',
     alwaysFullPaths?: string[], express = false) =>
     verifyCommit(f.request(head, {
-      verifyProfile: 'fast', workflowMode, express, ...(waveRole ? { waveRole } : {}),
+      policy: legacyRouting, verifyProfile: 'fast', workflowMode, express, ...(waveRole ? { waveRole } : {}),
       contract: { commands, riskPaths: ['src/greet.cjs'], ...(alwaysFullPaths ? { alwaysFullPaths } : {}) },
       executeClean: async (_, active) => active.map(({ file }) => {
         calls.push(file);
@@ -2005,4 +2011,66 @@ test('ADR-17: added tests under legacy protected test dirs and author paths stay
   assert.equal(migrationResult.verdict, 'verified', JSON.stringify(migrationResult.evidence));
   assert.deepEqual(migrationResult.evidence.escalatedByRiskPaths, ['prisma/migrations/001/migration.sql']);
   assert.equal(migrationResult.evidence.effectiveWorkflowMode, 'v2_guarded');
+});
+
+test('ADR-23 real diff routes commands, bypass and telemetry independently of requested profile', async t => {
+  t.after(() => ledger.close());
+  const f = gitFixture(t);
+  const ledger = new Ledger(join(f.scratch, 'isolated.sqlite'));
+  const docs = f.commit({ 'README.md': '# Guide\n' });
+  const local = f.commit({ 'src/greet.cjs': legalSource });
+  const commands = [{ file: 'unit', args: ['all'], fastArgs: ['selected'] }, { file: 'integration', guardedOnly: true }];
+  const run = (head: string, overrides: Partial<VerifyCommitRequest>) => verifyCommit(f.request(head, {
+    contract: { commands }, executeClean: async (_, selected) => selected.map(({ file, args }) => ({
+      file, args: [...(args ?? [])], cwd: '.', timedOut: false, exitCode: 0, stdoutTail: '', stderrTail: '',
+    })), ...overrides,
+  }));
+  const doc = await run(docs, { reviewer: () => assert.fail('unexpected review') });
+  assert.equal(doc.verdict, 'verified');
+  assert.equal(doc.evidence.effectiveVerifyProfile, 'docs_only');
+  assert.equal(doc.evidence.reviewBypassReason, 'docs_only');
+  assert.deepEqual(doc.evidence.commands, []);
+  const fast = await run(local, { ledger, workflowMode: 'v1_standard', reviewer: () => ({ decision: 'reject',
+    findings: [{ severity: 'P0', category: 'style', summary: 'rename' }] }) });
+  assert.equal(fast.verdict, 'verified');
+  assert.equal(fast.evidence.tier, 'L1_fast');
+  assert.equal(fast.evidence.reviewDepth, 'light');
+  assert.equal(fast.evidence.review.findings?.[0]?.downgradedFrom, 'P0');
+  assert.deepEqual(fast.evidence.commands[0]?.args, ['selected']);
+  assert.equal(fast.evidence.commands[1]?.skipped, true);
+  const meta = JSON.parse(String(ledger.db.prepare("SELECT meta_json FROM step_token_usage WHERE stage='verify'").get()?.meta_json));
+  assert.equal(meta.verifyLane, 'fast');
+  assert.equal(meta.tier, 'L1_fast');
+  assert.equal(meta.ceilingDowngradedCount, 1);
+  assert.equal(meta.rawVerdict, 'reject');
+  assert.equal(meta.effectiveVerdict, 'approve');
+  const intermediate = await run(local, { waveRole: 'intermediate', reviewer: () => assert.fail('unexpected review') });
+  assert.equal(intermediate.verdict, 'verified');
+  assert.equal(intermediate.evidence.review.reviewBypassReason, 'intermediate');
+  for (const override of [
+    { forceFullVerify: true }, { waveRole: 'join' as const }, { workflowMode: 'v2_guarded' as const },
+    { waveRole: 'intermediate' as const, contract: { commands, riskPaths: ['src'] } },
+    { waveRole: 'intermediate' as const, contract: { commands, alwaysFullPaths: ['src'] } },
+    { policy: parsePolicy({ blastRadius: { maxFastLines: 2 } }) },
+  ]) {
+    const full = await run(local, { verifyProfile: 'fast', ...override });
+    assert.equal(full.verdict, 'verified', JSON.stringify(full.evidence));
+    assert.equal(full.evidence.reviewDepth, 'full');
+    assert.equal(full.evidence.review.status, 'approved');
+    assert.deepEqual(full.evidence.commands[0]?.args, ['all']);
+    assert.equal(full.evidence.commands[1]?.exitCode, 0);
+  }
+  const unknown = await run(local, { reviewer: () => ({ decision: 'reject', summary: 'legacy decline' }) });
+  assert.equal(unknown.verdict, 'falsified');
+  assert.equal(unknown.evidence.effectiveVerdict, 'reject');
+  const fallback = await run(local, { waveRole: 'intermediate',
+    previousReview: { headCommit: '0'.repeat(40), summary: 'legacy decline', blockers: [], repeats: 1 },
+    reviewer: request => {
+      assert.match(request.diff, /README.md/);
+      assert.equal(request.evidence.review.diffBaseCommit, f.baseCommit);
+      assert.equal(request.previousReview?.summary, 'legacy decline');
+      return { decision: 'approve' };
+    } });
+  assert.equal(fallback.verdict, 'verified');
+  assert.equal(fallback.evidence.review.status, 'approved');
 });

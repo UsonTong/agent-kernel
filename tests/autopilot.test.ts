@@ -11,7 +11,7 @@ import { isTransientNetworkEscalation } from '../src/autopilot/network-retry.js'
 import { readExecutionHealth } from '../src/state/execution-health.js';
 import { readProjectOrigins, syncProjectBaseline } from '../src/autopilot/origin.js';
 import {
-  Autopilot, chooseRoute, clearProviderCooldown, createKernelApiServer, DEFAULT_AUTOPILOT_PROJECTS, DEFAULT_WORKER_START_TIMEOUT_MS,
+  Autopilot, PolicyStore, parsePolicy, chooseRoute, clearProviderCooldown, createKernelApiServer, DEFAULT_AUTOPILOT_PROJECTS, DEFAULT_WORKER_START_TIMEOUT_MS,
   isInvalidEffortError, Ledger, OrcaAdapter, OrcaCommandError, OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError, parseReviewReply, parseTaskSpec,
   projectModels, ProviderBudget, providerCooldownUntil, readAutopilotConfig, readModelSettings, recordProviderCooldown, REVIEW_MARKER, selectReviewerCandidates,
   waitForDispatchSettlement, type AutopilotOptions, type AutopilotOrca, type JsonValue, type OrcaCommandOptions,
@@ -2003,7 +2003,7 @@ test('reviewer upstream 5xx applies 15m -> 30m -> 60m exponential backoff and re
 
 test('task verifyProfile defaults to standard and skips second-model review with audit trail when set to fast', async (t) => {
   const f = fixture(t, { reviewerProviders: ['claude', 'antigravity'] });
-  const autopilot = f.make();
+  const autopilot = f.make(f.orca, { policyStore: new PolicyStore(undefined, parsePolicy({ blastRadius: { enabled: false } })) });
 
   // Default / invalid verifyProfile -> standard (runs reviewer).
   f.enqueue('profile-std', 'p1', { provider: 'codex', verifyProfile: 'invalid-value' });
@@ -2161,6 +2161,7 @@ test('adopts a live outcome-unknown worker after lease reclaim instead of launch
     stopWorker: (d) => f.orca.stopWorker(d),
     releaseWorker: (d) => f.orca.releaseWorker(d),
     async startWorker(request: WorkerStartRequest): Promise<OrcaWorkerHandle> {
+      if (request.taskId.includes('#review#')) return f.orca.startWorker(request);
       startCalls += 1;
       git(f.repo, 'worktree', 'add', '--quiet', '-b', request.name!, orphanPath, request.baseBranch!);
       f.orca.worktrees.set('ctx_orphan_1', orphanPath);
@@ -2211,6 +2212,9 @@ test('adopts a live outcome-unknown worker after lease reclaim instead of launch
   f.orca.post('ctx_orphan_1', 'worker_done', `COMMIT=${commit}`);
   await pass(autopilot);
   assert.deepEqual(f.status('adopt-live'), { status: 'done', reworkCount: 0, verdict: 'verified' });
+  assert.equal(startCalls, 1);
+  assert.equal(f.orca.briefs.size, 1);
+  assert.match([...f.orca.briefs.values()][0]!, /Light review/);
 
   // When a prior outcome-unknown worker has already exited, autopilot does not adopt it and launches a new worker.
   f.enqueue('adopt-dead', 'p2', { provider: 'codex', verifyProfile: 'fast' });
@@ -2665,4 +2669,52 @@ test('parallel dispatch waits retain audit events without notifying the outbox',
   assert.deepEqual(waits.map(e => (e.payload as { reason: string }).reason).sort(),
     ['provider_concurrency', 'resource_conflict']);
   assert.equal(f.ledger.outbox.summary().pendingCount, 0);
+});
+
+test('ADR-23 parses JSON, retains legacy refusals and fails closed on malformed findings', () => {
+  const reply = (body: string) => parseReviewReply({ id: 'msg', dispatchId: 'worker', type: 'worker_done',
+    stopReason: undefined, subject: 'Review', body, payload: { outcome: 'succeeded' } });
+  const findings = [{ severity: 'HIGH', category: 'nitpick', summary: 'Naming' }];
+  const body = JSON.stringify({ verdict: 'reject', summary: 'Review', findings });
+  assert.deepEqual(reply(body), { decision: 'reject', summary: 'Review', findings });
+  assert.deepEqual(reply(`REVIEW_DECISION=REJECT\n${body}`), reply(body));
+  assert.equal(reply('REVIEW_DECISION=REJECT\nNeeds work').decision, 'reject');
+  assert.equal(reply('{"verdict":"reject","summary":"bad","findings":[{}]}').decision, 'reject');
+  assert.equal(reply('{"verdict":"approve","summary":"bad","findings":[{}]}').decision, 'unavailable');
+});
+
+test('ADR-23 restores previous blockers and delta from verdict events, stops P1 oscillation before rework cap', async t => {
+  const f = fixture(t);
+  const autopilot = f.make();
+  const findings = [{ severity: 'P1', category: 'bug', file: 'src/app.mjs', summary: 'Missing error handling' },
+    { severity: 'P1', category: 'style', summary: 'Prefer shorter names' }];
+  f.orca.reviewReplies.set('claude', { body: JSON.stringify({ verdict: 'reject', summary: 'Needs work', findings }) });
+  f.enqueue('repeat', 'p1', { provider: 'codex', forceFullVerify: true }, 5);
+  await pass(autopilot);
+  const first = f.orca.commit('ctx_1', { 'src/app.mjs': fixedSource, 'src/first.mjs': 'export const first = 1;' });
+  f.orca.post('ctx_1', 'worker_done', `COMMIT=${first}`);
+  await pass(autopilot);
+  assert.equal(f.status('repeat').reworkCount, 1);
+  const second = f.orca.commit('ctx_1', { 'src/second.mjs': 'export const second = 2;' });
+  f.orca.post('ctx_1', 'worker_done', `COMMIT=${second}`);
+  await pass(autopilot);
+  const briefs = [...f.orca.briefs.entries()].filter(([start]) => start.taskId.includes('#review#')).map(([, text]) => text);
+  assert.equal(briefs.length, 2);
+  assert.match(briefs[0]!, /Full independent review/);
+  assert.match(briefs[1]!, /Incremental re-review/);
+  assert.ok(briefs[1]!.includes(first));
+  assert.match(briefs[1]!, /Missing error handling/);
+  assert.doesNotMatch(briefs[1]!, /Prefer shorter names|first\.mjs/);
+  assert.match(briefs[1]!, /second\.mjs/);
+  assert.deepEqual(f.status('repeat'), { status: 'needs_decision', verdict: 'falsified', reworkCount: 1 });
+  assert.equal(f.events('repeat').filter(type => type === 'review_oscillation_detected').length, 1);
+  const summary = f.service.listTasks({ compact: true }).find(task => task.id === 'repeat')!.verdictSummary as Record<string, unknown>;
+  assert.equal(summary.tier, 'L2_full');
+  assert.equal(summary.blockingCount, 1);
+  assert.equal(summary.ceilingDowngradedCount, 1);
+  const execution = f.ledger.db.prepare("SELECT summary_json FROM executions WHERE task_id='repeat'").get();
+  assert.equal(JSON.parse(String(execution?.summary_json)).ceilingDowngradedCount, 1);
+  const meta = JSON.parse(String(f.ledger.db.prepare("SELECT meta_json FROM step_token_usage WHERE stage='review'").get()?.meta_json));
+  assert.equal(meta.reviewDepth, 'full');
+  assert.equal(meta.advisoryCount, 1);
 });
