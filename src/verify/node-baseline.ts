@@ -86,6 +86,7 @@ export async function prepareNodeReporter(scratch: string, tree: string, sequenc
   const reporter = join(scratch, `node-reporter-${sequence}.mjs`);
   await mkdir(reports);
   await writeFile(reporter, `
+import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { relative, resolve, sep, join } from 'node:path';
 export default async function* kernelReporter(source) {
@@ -117,7 +118,7 @@ export default async function* kernelReporter(source) {
       && pathOf(data.name) === pathOf(data.file);
     tests.push({ file: pathOf(data.file), title: [...names.slice(0, data.nesting), data.name].join(' '), state, fileOnly });
   }
-  await writeFile(join(${JSON.stringify(reports)}, process.pid + '.json'),
+  await writeFile(join(${JSON.stringify(reports)}, process.pid + '-' + randomUUID() + '.json'),
     JSON.stringify({ tests, files, fault: fault || !complete }), { flag: 'wx' });
 }
 `, { flag: 'wx' });

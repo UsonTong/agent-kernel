@@ -426,6 +426,86 @@ test('three consecutive lost workers open one card, and the selected action gove
   }
 });
 
+function circuitFixture(t: TestContext) {
+  const { state, ledger, task } = fixture(t);
+  task('mixed');
+  let now = 0;
+  function attempt(outcome: 'lost' | 'stalled' | 'model_failure' | 'verifying', priorStall = false) {
+    const { fencingToken } = state.claimTask('mixed', 'owner', 100, ++now);
+    const opts = { ownerId: 'owner', fencingToken, nowMs: now };
+    const id = `attempt-${fencingToken}`;
+    const execution = { id, provider: 'codex', dispatchId: id, startedAt: now };
+    state.transitionTask('mixed', 'running', opts);
+    if (priorStall) {
+      state.recordExecution('mixed', { ...execution, id: id + '-prior', status: 'failed', failureClass: 'stalled' }, opts);
+    }
+    if (outcome === 'lost') {
+      state.recordExecution('mixed', { ...execution, status: 'running' }, opts);
+      assert.ok(state.reconcileLostExecution({ taskId: 'mixed', executionId: id, dispatchId: id, fencingToken },
+        'reconciled_lost', {}, ++now));
+    } else if (outcome === 'verifying') {
+      state.transitionTask('mixed', 'verifying', opts);
+      state.releaseForRetry('mixed', { reason: 'verification_failed', countRework: true }, opts);
+    } else {
+      state.releaseForRetry('mixed', { reason: outcome, countRework: false,
+        execution: { ...execution, status: 'failed', failureClass: outcome, finishedAt: now } }, opts);
+    }
+    return state.getTask('mixed').status;
+  }
+  const cards = () => ledger.queryEvents().filter(e => e.eventType === 'decision.opened');
+  const notifications = () => ledger.outbox.list(['pending'], 20).filter(r => r.eventType === 'task.circuit_broken');
+  return { attempt, cards, notifications, api: new KernelApiService(ledger) };
+}
+
+for (const sequence of [['lost', 'stalled', 'lost'], ['lost', 'lost', 'stalled']] as const) {
+  test(`mixed circuit trips on the third attempt: ${sequence.join(' -> ')}`, t => {
+    const f = circuitFixture(t);
+    assert.equal(f.attempt(sequence[0]), 'rework_queued');
+    assert.equal(f.attempt(sequence[1]), 'rework_queued');
+    assert.equal(f.attempt(sequence[2]), 'needs_decision');
+    const cards = f.cards();
+    assert.equal(cards.length, 1);
+    const card = cards[0]!.payload as { kind: string; question: string; details: unknown };
+    assert.equal(card.kind, 'reconcile_lost_circuit');
+    assert.match(card.question, /已连续失联\/卡死 3 次（失联回收 2 次、卡死 1 次）/);
+    assert.deepEqual(card.details, { count: 3, reconciledLostCount: 2, stalledCount: 1 });
+    assert.equal(f.notifications().length, 1);
+    f.api.answerDecision(cards[0]!.entityId, { answer: '继续重试（清零失联计数）' });
+    assert.equal(f.attempt('stalled'), 'rework_queued');
+    assert.equal(f.attempt('lost'), 'rework_queued');
+    assert.equal(f.attempt('stalled'), 'needs_decision');
+    assert.equal(f.notifications().length, 2);
+  });
+}
+
+test('stalls alone leave retry policy to the automatic retry circuit', t => {
+  const f = circuitFixture(t);
+  for (let i = 0; i < 3; i++) assert.equal(f.attempt('stalled'), 'rework_queued');
+  assert.deepEqual(f.cards(), []);
+  assert.deepEqual(f.notifications(), []);
+});
+
+for (const boundary of ['model_failure', 'verifying'] as const) {
+  test(`${boundary} resets the mixed lost and stalled streak`, t => {
+    const f = circuitFixture(t);
+    assert.equal(f.attempt('lost'), 'rework_queued');
+    assert.equal(f.attempt('stalled'), 'rework_queued');
+    assert.equal(f.attempt(boundary), 'rework_queued');
+    assert.equal(f.attempt('lost'), 'rework_queued');
+    assert.equal(f.attempt('stalled'), 'rework_queued');
+    assert.equal(f.attempt('lost'), 'needs_decision');
+  });
+}
+
+test('only the latest terminal outcome per lease counts, including a pending reconciliation', t => {
+  const f = circuitFixture(t);
+  assert.equal(f.attempt('stalled', true), 'rework_queued');
+  assert.equal(f.attempt('lost', true), 'rework_queued');
+  assert.equal(f.attempt('stalled'), 'needs_decision');
+  assert.deepEqual((f.cards()[0]!.payload as { details: unknown }).details,
+    { count: 3, reconciledLostCount: 1, stalledCount: 2 });
+});
+
 test('detects a clock jump on a live process and across restart using the SQLite cycle record', async (t) => {
   const f = fixture(t);
   const orca = new FixtureOrca();

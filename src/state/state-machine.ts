@@ -478,7 +478,8 @@ export class TaskStateMachine {
         && this.ledger.db.prepare(`SELECT 1 FROM events WHERE task_id=? AND fencing_token=?
           AND event_type='lease.reclaimed'`).get(task.id, task.fencingToken);
       const canSettle = ownsCurrent && (active.status === 'claimed' || active.status === 'running' || active.status === 'verifying');
-      const card = outcome === 'reconciled_lost' && (canSettle || justReclaimed) ? this.lostCircuitCard(task.id, 1) : undefined;
+      const card = outcome === 'reconciled_lost' && (canSettle || justReclaimed)
+        ? this.lostCircuitCard(task.id, 1, observed.fencingToken) : undefined;
       if (card) {
         this.supersedeWorkerQuestions(task.id, task.fencingToken, nowMs, card.kind);
         const transition = move('needs_decision', true);
@@ -502,7 +503,7 @@ export class TaskStateMachine {
     });
   }
 
-  private lostCircuitCard(taskId: string, count = 0): DecisionCardInput | undefined {
+  private lostCircuitCard(taskId: string, pendingLost = 0, pendingToken?: number): DecisionCardInput | undefined {
     // Use attempt order so a late reconciliation cannot extend a newer streak.
     const streak = this.ledger.db.prepare(`
       WITH boundary AS (
@@ -511,24 +512,39 @@ export class TaskStateMachine {
           OR (event_type='task.transitioned' AND json_extract(payload_json,'$.toStatus')='verifying'))
       ), outcomes AS (
         SELECT e.fencing_token, e.seq, CASE e.event_type WHEN 'execution.recorded'
-          THEN json_extract(e.payload_json,'$.status') ELSE json_extract(e.payload_json,'$.outcome') END AS outcome
+          THEN json_extract(e.payload_json,'$.status') ELSE json_extract(e.payload_json,'$.outcome') END AS outcome,
+          CASE e.event_type WHEN 'execution.recorded' THEN json_extract(e.payload_json,'$.failureClass') END AS failure_class
         FROM events e CROSS JOIN boundary b WHERE e.task_id=? AND e.seq>b.seq
           AND e.event_type IN ('execution.recorded','reconcile.execution_reconciled')
           AND e.fencing_token>=COALESCE((SELECT fencing_token FROM events WHERE seq=b.seq),0)
       )
-      SELECT outcome FROM outcomes WHERE outcome IN ('reconciled_lost','completed','failed','unverified','cancelled')
+      SELECT fencing_token, outcome, failure_class FROM outcomes
+      WHERE outcome IN ('reconciled_lost','completed','failed','unverified','cancelled')
       ORDER BY fencing_token DESC, seq DESC
     `).iterate(taskId, taskId);
+    let lostCount = pendingLost;
+    let stalledCount = 0;
+    // Only the latest terminal event per lease counts. Reconciliation appends its event after this check.
+    let lastToken = pendingToken;
     for (const row of streak) {
-      if (row.outcome !== 'reconciled_lost') break;
-      count++;
+      const token = Number(row.fencing_token);
+      if (token === lastToken) continue;
+      lastToken = token;
+      if (row.outcome === 'reconciled_lost') lostCount++;
+      else if (row.outcome === 'failed' && row.failure_class === 'stalled') stalledCount++;
+      else break;
     }
-    if (count < this.maxConsecutiveReconcileLost) return;
+    const totalCount = lostCount + stalledCount;
+    if (lostCount === 0 || totalCount < this.maxConsecutiveReconcileLost) return;
     const options = [OPTION_RETRY_LOST, OPTION_PAUSE, OPTION_FAIL];
-    return { id: randomUUID(), kind: reconcileLostCard, title: '任务连续失联熔断',
-      contextMd: `任务 ${taskId} 已连续失联回收 ${count} 次，已停止自动重派。`,
-      question: `已连续失联回收 ${count} 次。请选择继续重试（清零失联计数）、暂停任务或结案为失败。`,
-      options, recommendedOption: OPTION_PAUSE, details: { count } };
+    const summary = stalledCount
+      ? `已连续失联/卡死 ${totalCount} 次（失联回收 ${lostCount} 次、卡死 ${stalledCount} 次）`
+      : `已连续失联回收 ${lostCount} 次`;
+    return { id: randomUUID(), kind: reconcileLostCard, title: stalledCount ? '任务连续失联/卡死熔断' : '任务连续失联熔断',
+      contextMd: `任务 ${taskId} ${summary}，已停止自动重派。`,
+      question: `${summary}。请选择继续重试（清零失联计数）、暂停任务或结案为失败。`,
+      options, recommendedOption: OPTION_PAUSE,
+      details: stalledCount ? { count: totalCount, reconciledLostCount: lostCount, stalledCount } : { count: lostCount } };
   }
 
   recordVerdict(taskId: string, verdict: Verdict, evidence: JsonValue, opts: LeaseWriteOptions): void {
@@ -592,7 +608,8 @@ export class TaskStateMachine {
         throw new InvalidStateTransitionError(taskId, task.status, 'rework_queued');
       }
       if (release.execution) this.recordExecution(taskId, release.execution, opts);
-      if (release.execution?.status === 'reconciled_lost') {
+      if (release.execution?.status === 'reconciled_lost'
+        || (release.execution?.status === 'failed' && release.execution.failureClass === 'stalled')) {
         const card = this.lostCircuitCard(taskId);
         if (card) return this.escalateTask(taskId, card, opts);
       }

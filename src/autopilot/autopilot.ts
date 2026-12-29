@@ -14,7 +14,7 @@ import type { Ledger } from '../ledger/ledger.js';
 import { writeTransaction } from '../ledger/transaction.js';
 import { observeDispatch, sampleWorker, type WorkerObserver } from '../orca/observation.js';
 import type { OrcaWorkerEvent } from '../orca/adapter.js';
-import { isStopUnknown, OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError, record, string, type OrcaRecord } from '../orca/runner.js';
+import { isStopUnknown, OrcaCommandError, OrcaStartOutcomeUnknownError, OrcaWorkerBlockedError, record, string, type OrcaRecord } from '../orca/runner.js';
 import type { OrcaWorkerHandle, WorkerLookupQuery, WorkerStartRequest } from '../orca/start.js';
 import { adjudicateReview, previousRejection, reviewTelemetry } from '../verify/review.js';
 import { PolicyStore, type KernelPolicy } from '../policy/policy.js';
@@ -52,7 +52,7 @@ export interface AutopilotOrca extends WorkerObserver {
   findRepoId(repoPath: string, selector?: string): Promise<string | undefined>;
   startWorker(request: WorkerStartRequest): Promise<OrcaWorkerHandle>;
   findWorker?(query: WorkerLookupQuery): Promise<OrcaWorkerHandle | undefined>;
-  peekRunMessages(runId: string): Promise<OrcaWorkerEvent[]>;
+  peekRunMessages(runId: string, options?: { strict?: boolean }): Promise<OrcaWorkerEvent[]>;
   sendToDispatch(dispatchId: string, subject: string, body: string, type?: 'question' | 'handoff' | 'status'): Promise<unknown>;
   /** Optional structured steer adapter for immediate interruptive redirect on a running dispatch. */
   steerDispatch?(dispatchId: string, message: string, mode: 'follow_up' | 'steer'): Promise<unknown>;
@@ -1772,7 +1772,16 @@ export class Autopilot {
       || latest.stage === 'settled' || this.pendingDecision(taskId, executionToken)) return;
     const check = await this.sampleProgress(orca, dispatchId, latest);
     const ids = this.authorDispatches(execution);
-    if (runId && (await orca.peekRunMessages(runId)).some((e) => ids.includes(e.dispatchId) && !this.processed(e.id, taskId))) return;
+    if (runId) {
+      let messages: OrcaWorkerEvent[];
+      try {
+        messages = await orca.peekRunMessages(runId, { strict: true });
+      } catch (error) {
+        this.options.onError?.(error);
+        return;
+      }
+      if (messages.some((e) => ids.includes(e.dispatchId) && !this.processed(e.id, taskId))) return;
+    }
     this.state.observeWorker(taskId, executionId, dispatchId, check.fingerprint, this.credentials(task), check.evidence);
     if (check.fingerprint !== sample.fingerprint || this.pendingDecision(taskId, executionToken)) return;
     const stopped = record(await orca.stopWorker(dispatchId));
@@ -2408,29 +2417,41 @@ export class Autopilot {
     const reasons = verdictReasons(result.evidence);
     const canResumeAuthor = decision === 'rework' && execution.dispatchId && this.availability(execution.provider).allowed
       && this.scheduler.reserveRework(taskId, current.fencingToken, execution.provider, this.clock());
+    let deliveryUnknown = false;
     if (canResumeAuthor && execution.dispatchId) {
       const attempt = current.reworkCount + 1;
+      let delivery: 'preparing' | 'sending' | 'sent' = 'preparing';
       try {
         await this.followAuthor(execution);
         const reworkStartedAt = this.clock();
+        delivery = 'sending';
         await this.client(execution.executionEnvironment).sendToDispatch(execution.dispatchId!, `Rework ${attempt}/${current.maxRework}: acceptance ${result.verdict}`,
           buildReworkMessage({ attempt, maxRework: current.maxRework, verdict: result.verdict, reasons, branch,
             context: { taskId, baseCommit: execution.baseCommit, headCommit, spec: this.authorizedSpec(current),
               contract: projectContract(this.ledger, current.projectId) ?? { commands: [] } } }));
+        delivery = 'sent';
         this.state.requestRework(taskId, { verdict: result.verdict, reasons, headCommit, attempt }, this.credentials(current));
         this.turnStartedAt.set(execution.executionId, reworkStartedAt);
         // A successful send can start a successor. Transient show errors are retried by collect.
         await this.followAuthor(execution).catch((error: unknown) => this.options.onError?.(error));
         return;
       } catch (error) {
-        reasons.push(`The rework request could not be delivered to the worker: ${message(error)}`);
+        // Once sent, a successor may already be working. Never dispatch a second author.
+        if (delivery === 'sent') throw error;
+        deliveryUnknown = delivery === 'sending' && error instanceof OrcaCommandError
+          && (error.failure.timedOut === true || error.failure.response?.ok === true
+            || ['transport_timeout', 'outcome_unknown', 'invalid_response'].includes(error.code)
+            || (error.code === 'command_failed' && !error.failure.response));
+        reasons.push(deliveryUnknown ? `返工投递结果不明，请先核对原工位是否已续跑。错误信息为 ${message(error)}`
+          : `The rework request could not be delivered to the worker: ${message(error)}`);
       } finally {
         this.scheduler.releaseReworkReservation(taskId, current.fencingToken);
       }
     }
-    if (decision === 'rework' && !canResumeAuthor) {
-      // Wait for a coding slot via the queue if the old author cannot resume now.
-      this.state.releaseForRetry(taskId, { reason: execution.dispatchId ? 'rework_capacity' : `acceptance_${result.verdict}`,
+    if (decision === 'rework' && !deliveryUnknown) {
+      const reason = canResumeAuthor ? 'rework_delivery_failed'
+        : execution.dispatchId ? 'rework_capacity' : `acceptance_${result.verdict}`;
+      this.state.releaseForRetry(taskId, { reason,
         countRework: true, details: { reasons, headCommit },
         execution: this.executionInput(execution, { status: 'failed', failureClass: 'model_failure', finishedAt: this.clock(), wipCommit: headCommit }, evidence) },
       this.credentials(current));
@@ -2441,7 +2462,8 @@ export class Autopilot {
       return;
     }
     this.state.escalateTask(taskId, this.card(current, 'verification_failed',
-      oscillation ? `连续复审出现相同 P1 阻断项，已停止自动返工：${task.title}`
+      deliveryUnknown ? `返工投递结果不明，已停止自动重派：${task.title}`
+        : oscillation ? `连续复审出现相同 P1 阻断项，已停止自动返工：${task.title}`
         : sensitive ? `提交改了敏感配置，已拒收：${task.title}` : noReviewer ? `未验证，跨模型审查没有结果：${task.title}`
         : summary.verificationOnly ? `复验未通过：${task.title}` : `验收${result.verdict === 'falsified' ? '被推翻' : '未验证'}，返工已达上限：${task.title}`,
       [`分支 \`${branch}\`，提交 ${headCommit}，已返工 ${current.reworkCount} 轮（上限 ${current.maxRework}）。`, '', ...reasons.map((line) => `- ${line}`)].join('\n'),

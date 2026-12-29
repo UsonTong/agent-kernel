@@ -679,6 +679,68 @@ test('sends falsified deliveries back to the same worker and opens a card after 
   assert.equal(git(f.repo, 'rev-parse', 'refs/heads/main'), f.baseCommit);
 });
 
+test('cross-Run rework delivery failures requeue from the last commit until the rework limit', async t => {
+  const f = fixture(t);
+  const taskId = 'cross-run';
+  f.enqueue(taskId, 'p1', {}, 2);
+  const loop = f.make();
+  const attempts: string[] = [];
+  f.orca.sendToDispatch = async dispatchId => {
+    attempts.push(dispatchId);
+    throw new Error('This caller coordinates Run run_new, not run_old');
+  };
+  await pass(loop);
+  for (let round = 1; round <= 3; round++) {
+    const dispatchId = `ctx_${round}`;
+    const branch = git(f.orca.worktrees.get(dispatchId)!, 'branch', '--show-current');
+    const headCommit = f.orca.commit(dispatchId, { 'src/app.mjs': baseSource + `// attempt ${round}\n` });
+    f.orca.post(dispatchId, 'worker_done', 'Submitted greeting');
+    await pass(loop);
+    if (round === 3) break;
+    assert.deepEqual(f.status(taskId), { status: 'rework_queued', verdict: 'falsified', reworkCount: round });
+    assert.equal(attempts.at(-1), dispatchId);
+    assert.deepEqual(f.service.listDecisions({}), []);
+    assert.ok(f.orca.stopped.includes(dispatchId));
+    assert.ok(f.orca.released.includes(dispatchId));
+    const old = f.ledger.db.prepare('SELECT status, wip_commit FROM executions WHERE dispatch_id=?').get(dispatchId);
+    assert.equal(old?.status, 'failed');
+    assert.equal(old?.wip_commit, headCommit);
+    const retry = f.ledger.queryEvents({ taskId }).find(event => event.eventType === 'task.transitioned'
+      && (event.payload as { details?: { headCommit: string } }).details?.headCommit === headCommit);
+    const payload = retry?.payload as { reason: string; details: { reasons: string[] } };
+    assert.equal(payload.reason, 'rework_delivery_failed');
+    assert.match(payload.details.reasons.join('\n'), /This caller coordinates Run run_new, not run_old/);
+    assert.deepEqual((await pass(loop)).dispatched, [taskId]);
+    assert.equal(f.orca.authorStarts().at(-1)?.baseBranch, branch);
+    assert.equal(git(f.orca.worktrees.get(`ctx_${round + 1}`)!, 'rev-parse', 'HEAD'), headCommit);
+  }
+  assert.deepEqual(attempts, ['ctx_1', 'ctx_2']);
+  assert.deepEqual(f.status(taskId), { status: 'needs_decision', verdict: 'falsified', reworkCount: 2 });
+  const [card] = f.service.listDecisions({}) as unknown as { kind: string; title: string }[];
+  assert.equal(card?.kind, 'verification_failed');
+  assert.match(card!.title, /返工已达上限/);
+});
+
+test('an ambiguous rework send cannot launch a second author or count as a lost worker', async t => {
+  const f = fixture(t);
+  f.enqueue('uncertain');
+  const loop = f.make();
+  await pass(loop);
+  f.orca.commit('ctx_1', { 'src/app.mjs': baseSource + '// incomplete\n' });
+  f.orca.post('ctx_1', 'worker_done', 'Submitted greeting');
+  f.orca.sendToDispatch = async () => {
+    throw new OrcaCommandError('command_timeout', 'Missing send receipt', { timedOut: true });
+  };
+  await pass(loop);
+  await pass(loop);
+  assert.deepEqual(f.status('uncertain'), { status: 'needs_decision', reworkCount: 0, verdict: 'falsified' });
+  assert.equal(f.orca.authorStarts().length, 1);
+  const cards = f.service.listDecisions({}) as unknown as { kind: string; title: string }[];
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0]?.kind, 'verification_failed');
+  assert.match(cards[0]!.title, /返工投递结果不明/);
+});
+
 test('an audited file grant lets a pending decision reverify the original commit without rework', async t => {
   const f = fixture(t);
   f.service.updateProjectContract('p1', { verifyCommand: 'node --test',
@@ -1598,6 +1660,50 @@ test('a new completion wins over the stall deadline and a failed stop never laun
   orca.post('ctx_1', 'worker_done', 'finished');
   await pass(loop);
   assert.equal(f.status('safe').verdict, 'verified');
+});
+
+test('checkProgress skips stopWorker when strict pre-stop inbox peek reports incomplete history', async (t) => {
+  const f = fixture(t, { workerStallMs: 10_000 });
+  const { orca } = observed(f);
+  const errors: unknown[] = [];
+  const peekCalls: Array<{ runId: string; strict: boolean | undefined }> = [];
+  let inboxIncomplete = true;
+  const basePeek = orca.peekRunMessages.bind(orca);
+  orca.peekRunMessages = async (runId = '', options?: { strict?: boolean }) => {
+    peekCalls.push({ runId, strict: options?.strict });
+    if (inboxIncomplete) {
+      if (options?.strict) {
+        throw new OrcaCommandError('inbox_incomplete', 'Orca inbox reached max limit=800 without covering older unread mail');
+      }
+      // Non-strict collect() sees a degraded partial window that hides a waiting question.
+      return [];
+    }
+    return basePeek();
+  };
+
+  const loop = f.make(orca, { onError: (error) => errors.push(error) });
+  f.enqueue('wait-question');
+  await pass(loop);
+  await pass(loop);
+
+  // Worker has an unread question hidden behind deep unread history when stall threshold passes.
+  const qId = orca.post('ctx_1', 'question', 'Need operator answer before continuing');
+  f.advance(12_000);
+  await pass(loop);
+
+  assert.ok(peekCalls.some((call) => call.runId === 'run_1' && call.strict === true),
+    'Expected checkProgress to call peekRunMessages with strict: true before stopWorker');
+  assert.equal(errors.length, 1);
+  assert.ok(errors[0] instanceof OrcaCommandError && errors[0].code === 'inbox_incomplete');
+  assert.deepEqual(orca.stopped, [], 'Incomplete inbox peek must never stop a live worker');
+  assert.equal(f.status('wait-question').status, 'running');
+
+  // Once inbox recovery succeeds on a later pass, the waiting question is delivered normally.
+  inboxIncomplete = false;
+  await pass(loop);
+  assert.deepEqual(orca.stopped, []);
+  const openCards = f.service.listDecisions({ status: 'open' }) as unknown as { id: string }[];
+  assert.equal(openCards.some((card) => card.id === 'ask-' + qId), true);
 });
 
 function softClaude(f: ReturnType<typeof fixture>) {

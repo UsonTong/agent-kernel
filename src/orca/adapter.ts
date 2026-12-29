@@ -19,6 +19,7 @@ export interface OrcaAdapterOptions {
   maxStartAttempts?: number;
   retryDelayMs?: number;
   pollIntervalMs?: number;
+  onError?: (error: unknown) => void;
 }
 
 export interface OrcaCapabilities {
@@ -48,6 +49,10 @@ export interface OrcaWorkerReadOptions {
   source?: 'auto' | 'transcript' | 'terminal';
 }
 
+export interface OrcaPeekRunOptions {
+  strict?: boolean;
+}
+
 export interface OrcaWorkerOutput {
   dispatchId: string;
   source: string;
@@ -59,6 +64,11 @@ export interface OrcaWorkerOutput {
 
 const replayOnlyCapability = 'orchestration.replay-only-retry.v1';
 const watchedTypes = 'worker_done,escalation,question';
+const checkBatchSaturationThreshold = 50;
+const inboxInitialLimit = 100;
+const inboxMaxLimit = 800;
+const defaultPollIntervalMs = 1000;
+const maxDefaultInboxPollIntervalMs = 2000;
 
 function comparableRepoPath(path: string): string {
   return /^[A-Za-z]:[\\/]|^\\\\/.test(path) ? path.replaceAll('\\', '/').toLowerCase() : path;
@@ -130,13 +140,85 @@ function mismatchedRun(error: unknown): string | undefined {
     ?? /\bThis caller (?:is not bound to|does not coordinate) Run ([\w-]+)(?:, which is bound to|, which has no coordinator now)/i.exec(error.message)?.[1];
 }
 
+function isWatchedMessageType(type: unknown): type is OrcaWorkerEvent['type'] {
+  return type === 'worker_done' || type === 'escalation' || type === 'question';
+}
+
+function isSettlementEvent(event: OrcaWorkerEvent): boolean {
+  return event.type === 'worker_done' || event.type === 'escalation';
+}
+
+function isElevatedPriority(row: OrcaRecord): boolean {
+  const priority = string(row.priority)?.toLowerCase();
+  if (priority !== undefined) return priority !== 'normal' && priority !== 'low';
+  if (typeof row.priority === 'number') return row.priority > 0;
+  return row.type === 'escalation';
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function isOutputLimitError(error: unknown): boolean {
+  const matches = (value: unknown): boolean => {
+    if (!value || typeof value !== 'object') return false;
+    const candidate = value as { code?: unknown; message?: unknown };
+    if (candidate.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return true;
+    return typeof candidate.message === 'string' && /maxBuffer|stdout.*limit|output.*too large/i.test(candidate.message);
+  };
+  if (matches(error)) return true;
+  if (error instanceof OrcaCommandError && matches(error.failure.cause)) return true;
+  if (error instanceof Error && matches(error.cause)) return true;
+  return false;
+}
+
+function parseUnreadInboxEvents(rawMessages: readonly unknown[]): OrcaWorkerEvent[] {
+  const unread = rawMessages.flatMap((value) => {
+    const row = record(value);
+    if (!row || (row.read === undefined ? row.handled === true : row.read !== 0)) return [];
+    const event = parseEvent(row);
+    return event ? [{ event, sequence: typeof row.sequence === 'number' ? row.sequence : Infinity }] : [];
+  });
+  // Reversing the inbox's newest-first order also gives FIFO for rows without a sequence.
+  return unread.reverse().sort((a, b) => a.sequence - b.sequence).map(({ event }) => event);
+}
+
+function isBatchSaturated(result: OrcaRecord, rawCount: number, limit: number): boolean {
+  return rawCount >= limit
+    || result.hasMore === true
+    || result.truncated === true
+    || (typeof result.totalUnread === 'number' && result.totalUnread > rawCount)
+    || (typeof result.unreadCount === 'number' && result.unreadCount > rawCount);
+}
+
+function mergeEventsById(checkedEvents: readonly OrcaWorkerEvent[], inboxEvents: readonly OrcaWorkerEvent[]): OrcaWorkerEvent[] {
+  const inboxIds = new Set<string>();
+  const dedupedInbox: OrcaWorkerEvent[] = [];
+  for (const event of inboxEvents) {
+    if (inboxIds.has(event.id)) continue;
+    inboxIds.add(event.id);
+    dedupedInbox.push(event);
+  }
+  const seenOlder = new Set<string>();
+  const olderPrefix: OrcaWorkerEvent[] = [];
+  for (const event of checkedEvents) {
+    if (inboxIds.has(event.id) || seenOlder.has(event.id)) continue;
+    seenOlder.add(event.id);
+    olderPrefix.push(event);
+  }
+  return [...olderPrefix, ...dedupedInbox];
+}
+
 type Mailbox = { worktree: string; handle: Promise<string>; mismatchedRuns: Set<string> };
+type CheckRunResult = { events: OrcaWorkerEvent[]; saturated: boolean; normalBoundaryIds: ReadonlySet<string> };
+type PeekRunInboxOptions = { normalBoundaryIds?: ReadonlySet<string>; onIncomplete?: (error: Error) => void; strict?: boolean };
 
 export class OrcaAdapter {
   private readonly runner: OrcaCommandRunner;
   private readonly maxStartAttempts: number;
   private readonly retryDelayMs: number;
   private readonly pollIntervalMs: number;
+  private readonly maxInboxPollIntervalMs: number;
   private startMode: StartRequestMode;
   private mailbox: Mailbox | undefined;
   private closingMailbox: Promise<void> | undefined;
@@ -149,7 +231,10 @@ export class OrcaAdapter {
     this.startMode = options.startRequestMode ?? 'replay-only';
     this.maxStartAttempts = validInteger(options.maxStartAttempts ?? 3, 'maxStartAttempts');
     this.retryDelayMs = validInteger(options.retryDelayMs ?? 100, 'retryDelayMs', 0);
-    this.pollIntervalMs = validInteger(options.pollIntervalMs ?? 100, 'pollIntervalMs');
+    this.pollIntervalMs = validInteger(options.pollIntervalMs ?? defaultPollIntervalMs, 'pollIntervalMs');
+    this.maxInboxPollIntervalMs = options.pollIntervalMs === undefined
+      ? maxDefaultInboxPollIntervalMs
+      : this.pollIntervalMs;
   }
 
   async probeCapabilities(): Promise<OrcaCapabilities> {
@@ -276,28 +361,72 @@ export class OrcaAdapter {
   async pollEvents(runId: string, dispatchId: string, timeoutMs = 30_000): Promise<OrcaWorkerEvent[]> {
     validInteger(timeoutMs, 'timeoutMs');
     const deadline = performance.now() + timeoutMs;
-    const messages = await this.checkRunMessages(runId, timeoutMs);
-    if (messages) return messages.filter((event) => event.dispatchId === dispatchId);
+    const checked = await this.checkRunMessages(runId, timeoutMs);
+    let lastMatched: OrcaWorkerEvent[] = [];
+    if (checked) {
+      const matched = checked.events.filter((event) => event.dispatchId === dispatchId);
+      const hasNormalSettlement = matched.some((event) => isSettlementEvent(event) && checked.normalBoundaryIds.has(event.id));
+      const hasElevatedMatch = matched.some((event) => !checked.normalBoundaryIds.has(event.id));
+      if (!checked.saturated || (hasNormalSettlement && !hasElevatedMatch)) return matched;
+      lastMatched = matched;
+    }
+    const requireSettlement = checked?.saturated === true;
+    let nextPollIntervalMs = this.pollIntervalMs;
+    let warnedIncomplete = false;
+    const onIncomplete = (error: Error) => {
+      if (warnedIncomplete) return;
+      warnedIncomplete = true;
+      this.reportWarning(error);
+    };
     do {
       const remaining = Math.max(1, Math.ceil(deadline - performance.now()));
       let inbox: OrcaWorkerEvent[];
       try {
-        inbox = await this.peekRunInbox(runId, remaining);
+        inbox = await this.peekRunInbox(runId, remaining, checked
+          ? { normalBoundaryIds: checked.normalBoundaryIds, onIncomplete }
+          : { onIncomplete });
       } catch (error) {
-        if (error instanceof OrcaCommandError && error.failure.timedOut && remaining <= timeoutMs) return [];
+        if (error instanceof OrcaCommandError && error.failure.timedOut && remaining <= timeoutMs) return lastMatched;
         throw error;
       }
-      const events = inbox.filter((event) => event.dispatchId === dispatchId);
-      if (events.length) return events;
-      const waitMs = Math.min(this.pollIntervalMs, deadline - performance.now());
+      const combined = checked ? mergeEventsById(checked.events, inbox) : inbox;
+      const events = combined.filter((event) => event.dispatchId === dispatchId);
+      if (events.length > 0) lastMatched = events;
+      if (requireSettlement ? events.some(isSettlementEvent) : events.length > 0) return events;
+      const waitMs = Math.min(nextPollIntervalMs, deadline - performance.now());
       if (waitMs > 0) await delay(waitMs);
+      nextPollIntervalMs = Math.min(nextPollIntervalMs * 2, this.maxInboxPollIntervalMs);
     } while (performance.now() < deadline);
-    return [];
+    return lastMatched;
   }
 
   /** Unread worker messages of a Run without consuming them; callers deduplicate by message ID. */
-  async peekRunMessages(runId: string): Promise<OrcaWorkerEvent[]> {
-    return await this.checkRunMessages(runId) ?? this.peekRunInbox(runId);
+  async peekRunMessages(runId: string, options?: OrcaPeekRunOptions): Promise<OrcaWorkerEvent[]> {
+    const strict = options?.strict === true;
+    const checked = await this.checkRunMessages(runId);
+    if (!checked) return this.peekRunInbox(runId, undefined, { strict });
+    if (!checked.saturated) return checked.events;
+    try {
+      const inboxEvents = await this.peekRunInbox(runId, undefined, {
+        normalBoundaryIds: checked.normalBoundaryIds,
+        strict,
+      });
+      return mergeEventsById(checked.events, inboxEvents);
+    } catch (error) {
+      if (strict) {
+        if (error instanceof OrcaCommandError && error.code === 'inbox_incomplete') throw error;
+        throw new OrcaCommandError(
+          'inbox_incomplete',
+          `Orca strict inbox fallback failed for Run ${runId}: ${errorMessage(error)}`,
+          { cause: error },
+        );
+      }
+      this.reportWarning(new Error(
+        `Orca inbox fallback failed for Run ${runId}; returning ${checked.events.length} checked event(s) only: ${errorMessage(error)}`,
+        { cause: error },
+      ));
+      return checked.events;
+    }
   }
 
   /** Mails a worker Dispatch from the kernel mailbox. A finished worker starts a follow-up turn. */
@@ -377,7 +506,7 @@ export class OrcaAdapter {
     while (performance.now() < deadline) {
       const remaining = Math.max(1, Math.ceil(deadline - performance.now()));
       const events = await this.pollEvents(runId, dispatchId, Math.min(remaining, 30_000));
-      const settlement = events.find(({ type }) => type === 'worker_done' || type === 'escalation');
+      const settlement = events.find(isSettlementEvent);
       if (settlement) return settlement;
       // Unread items from another dispatch can make --peek --wait return immediately.
       const waitMs = Math.min(this.pollIntervalMs, deadline - performance.now());
@@ -452,7 +581,7 @@ export class OrcaAdapter {
     return handle;
   }
 
-  private async checkRunMessages(runId: string, timeoutMs?: number): Promise<OrcaWorkerEvent[] | undefined> {
+  private async checkRunMessages(runId: string, timeoutMs?: number): Promise<CheckRunResult | undefined> {
     return this.withMailboxRecovery(async (handle, mailbox) => {
       if (mailbox.mismatchedRuns.has(runId)) return undefined;
       const wait = timeoutMs === undefined ? [] : ['--wait'];
@@ -469,21 +598,120 @@ export class OrcaAdapter {
         return undefined;
       }
       if (!Array.isArray(result.messages)) throw new OrcaCommandError('invalid_response', 'Orca check did not return a message list');
-      return result.messages.map((row) => parseEvent(row)).filter((event) => event !== undefined);
+      const saturated = isBatchSaturated(result, result.messages.length, checkBatchSaturationThreshold);
+      const normalBoundaryIds = new Set<string>();
+      for (const value of result.messages) {
+        const row = record(value);
+        if (!row || !isWatchedMessageType(row.type) || isElevatedPriority(row)) continue;
+        const id = string(row.id);
+        if (id) normalBoundaryIds.add(id);
+      }
+      const events = result.messages.map((row) => parseEvent(row)).filter((event) => event !== undefined);
+      return { events, saturated, normalBoundaryIds };
     });
   }
 
-  private async peekRunInbox(runId: string, timeoutMs?: number): Promise<OrcaWorkerEvent[]> {
-    const result = await this.command(['orchestration', 'inbox', '--terminal', `run:${runId}`, '--limit', '100', '--full'], timeoutMs);
-    if (!Array.isArray(result.messages)) throw new OrcaCommandError('invalid_response', 'Orca inbox did not return a message list');
-    const unread = result.messages.flatMap((value) => {
-      const row = record(value);
-      if (!row || (row.read === undefined ? row.handled === true : row.read !== 0)) return [];
-      const event = parseEvent(row);
-      return event ? [{ event, sequence: typeof row.sequence === 'number' ? row.sequence : Infinity }] : [];
-    });
-    // Reversing the inbox's newest-first order also gives FIFO for rows without a sequence.
-    return unread.reverse().sort((a, b) => a.sequence - b.sequence).map(({ event }) => event);
+  private async peekRunInbox(runId: string, timeoutMs?: number, options?: PeekRunInboxOptions): Promise<OrcaWorkerEvent[]> {
+    const inboxDeadline = timeoutMs === undefined ? undefined : performance.now() + timeoutMs;
+    const reportIncomplete = options?.onIncomplete ?? ((error: Error) => this.reportWarning(error));
+    let lastEvents: OrcaWorkerEvent[] | undefined;
+    let lastLimit = 0;
+
+    for (let limit = inboxInitialLimit; limit <= inboxMaxLimit; limit *= 2) {
+      let stepTimeoutMs: number | undefined;
+      if (inboxDeadline !== undefined) {
+        const remaining = inboxDeadline - performance.now();
+        if (lastEvents !== undefined && remaining <= 0) {
+          const timeoutError = new OrcaCommandError(
+            'inbox_incomplete',
+            `Orca inbox expansion for Run ${runId} stopped at limit=${lastLimit} due to timeout; `
+            + 'unread history may be deep—consider rotating the Run',
+          );
+          if (options?.strict) throw timeoutError;
+          reportIncomplete(timeoutError);
+          return lastEvents;
+        }
+        stepTimeoutMs = Math.max(1, Math.ceil(remaining));
+      }
+
+      let rawMessages: unknown[];
+      let saturated: boolean;
+      try {
+        const result = await this.command(
+          ['orchestration', 'inbox', '--terminal', `run:${runId}`, '--limit', String(limit), '--full'],
+          stepTimeoutMs,
+        );
+        if (!Array.isArray(result.messages)) {
+          throw new OrcaCommandError('invalid_response', 'Orca inbox did not return a message list');
+        }
+        rawMessages = result.messages;
+        saturated = isBatchSaturated(result, rawMessages.length, limit);
+      } catch (error) {
+        if (options?.strict) {
+          if (error instanceof OrcaCommandError && error.code === 'inbox_incomplete') throw error;
+          throw new OrcaCommandError(
+            'inbox_incomplete',
+            `Orca strict inbox read for Run ${runId} failed at limit=${limit}: ${errorMessage(error)}`,
+            { cause: error },
+          );
+        }
+        if (isOutputLimitError(error)) {
+          const limitError = new Error(
+            `Orca inbox for Run ${runId} exceeded stdout output limit at limit=${limit}; `
+            + 'unread history is too deep—consider rotating the Run',
+            { cause: error },
+          );
+          if (lastEvents !== undefined) {
+            reportIncomplete(limitError);
+            return lastEvents;
+          }
+          throw limitError;
+        }
+        if (lastEvents !== undefined) {
+          reportIncomplete(new Error(
+            `Orca inbox expansion for Run ${runId} failed at limit=${limit}; `
+            + `returning partial window (limit=${lastLimit}): ${errorMessage(error)}`,
+            { cause: error },
+          ));
+          return lastEvents;
+        }
+        throw error;
+      }
+
+      const events = parseUnreadInboxEvents(rawMessages);
+      lastEvents = events;
+      lastLimit = limit;
+
+      if (!saturated) return events;
+      if (options?.normalBoundaryIds && options.normalBoundaryIds.size > 0
+        && rawMessages.some((value) => {
+          const id = string(record(value)?.id);
+          return id !== undefined && options.normalBoundaryIds!.has(id);
+        })) {
+        return events;
+      }
+    }
+
+    const incompleteError = new OrcaCommandError(
+      'inbox_incomplete',
+      `Orca inbox for Run ${runId} reached max limit=${inboxMaxLimit} without covering older unread mail; `
+      + 'unread history is too deep—consider rotating the Run',
+    );
+    if (options?.strict) throw incompleteError;
+    reportIncomplete(incompleteError);
+    return lastEvents ?? [];
+  }
+
+  private reportWarning(error: unknown): void {
+    if (this.options.onError) {
+      try {
+        this.options.onError(error);
+        return;
+      } catch {
+        // A diagnostics hook must never turn a successful send into a retry.
+      }
+    }
+    process.stderr.write(`[orca-adapter] ${errorMessage(error)}\n`);
   }
 
   private async sendMailboxCommand(command: readonly string[], args: readonly string[]): Promise<OrcaRecord> {
@@ -513,7 +741,8 @@ export class OrcaAdapter {
         try {
           await this.command(['terminal', 'close', '--terminal', handle]);
         } catch (error) {
-          if (!isMailboxInactive(error)) throw error;
+          // Cleanup cannot invalidate a send receipt or mask the original rejection.
+          if (!isMailboxInactive(error)) this.reportWarning(error);
         }
       }
     });

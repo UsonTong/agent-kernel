@@ -12,6 +12,7 @@ import { acceptanceContract } from '../src/api/service.js';
 import { checkProjectBaseline, missingTestFiles, runCleanCommands } from '../src/verify/runner.js';
 import { dependencyInputsUnchanged, matchingTrustedInstall, seedDependencySnapshot } from '../src/verify/dependency-snapshot.js';
 import { prepareVitestReporter, readVitestBaseline } from '../src/verify/vitest-baseline.js';
+import { prepareNodeReporter } from '../src/verify/node-baseline.js';
 import { shrinkProjectBaseline } from '../src/verify/project-contract.js';
 import { acquireVerifySlot, verifyLimits } from '../src/verify/slots.js';
 import { Ledger } from '../src/ledger/ledger.js';
@@ -464,6 +465,231 @@ test('ADR-14 independently admits fast and heavy, reserves the next global slot 
   (await blocked)();
 });
 
+function withVerifySlotEnv(t: TestContext) {
+  const keys = [
+    'KERNEL_VERIFY_MAX_CONCURRENT',
+    'KERNEL_VERIFY_MAX_PER_PROJECT',
+    'KERNEL_VERIFY_MAX_PER_PROJECT_HEAVY',
+    'KERNEL_VERIFY_MAX_PER_PROJECT_FAST',
+    'KERNEL_AGING_BOOST_MINUTES',
+  ] as const;
+  const previous = keys.map(key => process.env[key]);
+  const releases: Array<() => void> = [];
+  t.after(() => {
+    for (const release of releases) release();
+    keys.forEach((key, i) => {
+      if (previous[i] === undefined) delete process.env[key];
+      else process.env[key] = previous[i]!;
+    });
+  });
+  process.env.KERNEL_VERIFY_MAX_CONCURRENT = '2';
+  delete process.env.KERNEL_VERIFY_MAX_PER_PROJECT;
+  process.env.KERNEL_VERIFY_MAX_PER_PROJECT_HEAVY = '1';
+  process.env.KERNEL_VERIFY_MAX_PER_PROJECT_FAST = '1';
+  return {
+    track(release: () => void): () => void {
+      releases.push(release);
+      return release;
+    },
+    async pickNext(pending: Map<string, Promise<() => void>>): Promise<[string, () => void]> {
+      const [name, release] = await Promise.race(
+        [...pending.entries()].map(async ([key, promise]): Promise<readonly [string, () => void]> => [key, await promise]),
+      );
+      pending.delete(name);
+      releases.push(release);
+      return [name, release];
+    },
+  };
+}
+
+test('verify slot promotes aged low-priority task over higher priority while keeping priority before threshold', async (t) => {
+  const { track, pickNext } = withVerifySlotEnv(t);
+  let now = 1_000_000;
+  const clock = () => now;
+  const agingMs = 60_000;
+
+  // Before reaching aging threshold, priority 95 stays ahead of priority 0.
+  const holdBefore = track(await acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', agingMs, now: clock }));
+  const pendingBefore = new Map<string, Promise<() => void>>();
+  pendingBefore.set('low', acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', priority: 0, agingMs, now: clock }));
+  now += agingMs - 1;
+  pendingBefore.set('high', acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', priority: 95, agingMs, now: clock }));
+
+  holdBefore();
+  const [beforeFirst, releaseBeforeFirst] = await pickNext(pendingBefore);
+  assert.equal(beforeFirst, 'high');
+  releaseBeforeFirst();
+  const [beforeSecond, releaseBeforeSecond] = await pickNext(pendingBefore);
+  assert.equal(beforeSecond, 'low');
+  releaseBeforeSecond();
+
+  // Once priority 0 reaches the aging threshold, it preempts newly queued priority 95.
+  now = 2_000_000;
+  const holdAged = track(await acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', agingMs, now: clock }));
+  const pendingAged = new Map<string, Promise<() => void>>();
+  pendingAged.set('low', acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', priority: 0, agingMs, now: clock }));
+  now += agingMs;
+  pendingAged.set('high', acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', priority: 95, agingMs, now: clock }));
+
+  holdAged();
+  const [agedFirst, releaseAgedFirst] = await pickNext(pendingAged);
+  assert.equal(agedFirst, 'low');
+  releaseAgedFirst();
+  const [agedSecond, releaseAgedSecond] = await pickNext(pendingAged);
+  assert.equal(agedSecond, 'high');
+  releaseAgedSecond();
+
+  // Negative agingMs is clamped to 0 (immediately aged when elapsed >= 0).
+  now = 3_000_000;
+  const holdNegative = track(await acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', now: clock }));
+  const pendingNegative = new Map<string, Promise<() => void>>();
+  pendingNegative.set('low-clamped', acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', priority: 0, agingMs: -500, now: clock }));
+  pendingNegative.set('high-fresh', acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', priority: 95, agingMs, now: clock }));
+
+  holdNegative();
+  const [negFirst, releaseNegFirst] = await pickNext(pendingNegative);
+  assert.equal(negFirst, 'low-clamped');
+  releaseNegFirst();
+  const [negSecond, releaseNegSecond] = await pickNext(pendingNegative);
+  assert.equal(negSecond, 'high-fresh');
+  releaseNegSecond();
+});
+
+test('verify slot dequeues multiple aged normal tasks in enqueue order without priority line cutting', async (t) => {
+  const { track, pickNext } = withVerifySlotEnv(t);
+  let now = 1_000_000;
+  const clock = () => now;
+  const agingMs = 60_000;
+
+  const holder = track(await acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', agingMs, now: clock }));
+  const pending = new Map<string, Promise<() => void>>();
+  pending.set('aged-earliest-p0', acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', priority: 0, agingMs, now: clock }));
+  now += 10_000;
+  pending.set('aged-later-p95', acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', priority: 95, agingMs, now: clock }));
+  pending.set('aged-same-ms-p99', acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', priority: 99, agingMs, now: clock }));
+  now += 70_000;
+  pending.set('fresh-p100', acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', priority: 100, agingMs, now: clock }));
+
+  const order: string[] = [];
+  holder();
+  while (pending.size > 0) {
+    const [name, release] = await pickNext(pending);
+    order.push(name);
+    release();
+  }
+  assert.deepEqual(order, ['aged-earliest-p0', 'aged-later-p95', 'aged-same-ms-p99', 'fresh-p100']);
+});
+
+test('verify slot keeps express tasks strictly ahead of aged normal tasks', async (t) => {
+  const { track, pickNext } = withVerifySlotEnv(t);
+  let now = 1_000_000;
+  const clock = () => now;
+  const agingMs = 60_000;
+
+  const holder = track(await acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', agingMs, now: clock }));
+  const pending = new Map<string, Promise<() => void>>();
+  pending.set('aged-normal', acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', priority: 50, agingMs, now: clock }));
+  now += 10 * agingMs;
+  pending.set('express', acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', priority: 0, express: true, agingMs, now: clock }));
+  pending.set('guarded-express', acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', priority: 0, express: true, guarded: true, agingMs, now: clock }));
+
+  const order: string[] = [];
+  holder();
+  while (pending.size > 0) {
+    const [name, release] = await pickNext(pending);
+    order.push(name);
+    release();
+  }
+  assert.deepEqual(order, ['guarded-express', 'express', 'aged-normal']);
+});
+
+test('verify slot reads default aging threshold from KERNEL_AGING_BOOST_MINUTES and respects dynamic env updates', async (t) => {
+  const { track, pickNext } = withVerifySlotEnv(t);
+  let now = 1_000_000;
+  const clock = () => now;
+
+  // Unset env falls back to expressLimits() default (60 minutes).
+  delete process.env.KERNEL_AGING_BOOST_MINUTES;
+  const holderDefault = track(await acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', now: clock }));
+  const pendingDefault = new Map<string, Promise<() => void>>();
+  pendingDefault.set('low', acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', priority: 0, now: clock }));
+  now += 60 * 60_000 - 1;
+  pendingDefault.set('high-before-60m', acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', priority: 95, now: clock }));
+
+  holderDefault();
+  const [defaultFirst, releaseDefaultFirst] = await pickNext(pendingDefault);
+  assert.equal(defaultFirst, 'high-before-60m');
+  now += 1;
+  pendingDefault.set('high-at-60m', acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', priority: 95, now: clock }));
+  releaseDefaultFirst();
+  const [defaultSecond, releaseDefaultSecond] = await pickNext(pendingDefault);
+  assert.equal(defaultSecond, 'low');
+  releaseDefaultSecond();
+  const [defaultThird, releaseDefaultThird] = await pickNext(pendingDefault);
+  assert.equal(defaultThird, 'high-at-60m');
+  releaseDefaultThird();
+
+  // Dynamic KERNEL_AGING_BOOST_MINUTES override applies during drain().
+  process.env.KERNEL_AGING_BOOST_MINUTES = '60';
+  now = 10_000_000;
+  const holderEnv = track(await acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', now: clock }));
+  const pendingEnv = new Map<string, Promise<() => void>>();
+  pendingEnv.set('low-env', acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', priority: 0, now: clock }));
+  now += 2 * 60_000;
+  pendingEnv.set('high-env', acquireVerifySlot('canvas', AbortSignal.timeout(2000), { lane: 'heavy', priority: 95, now: clock }));
+  process.env.KERNEL_AGING_BOOST_MINUTES = '2';
+
+  holderEnv();
+  const [envFirst, releaseEnvFirst] = await pickNext(pendingEnv);
+  assert.equal(envFirst, 'low-env');
+  releaseEnvFirst();
+  const [envSecond, releaseEnvSecond] = await pickNext(pendingEnv);
+  assert.equal(envSecond, 'high-env');
+  releaseEnvSecond();
+});
+
+test('aged slots preserve FIFO across clock changes and re-evaluate express demotion', async t => {
+  const { track, pickNext } = withVerifySlotEnv(t);
+  const hold = track(await acquireVerifySlot('same'));
+  let now = 100;
+  let express = true;
+  const opts = { lane: 'heavy', now: () => now, agingMs: 10 } as const;
+  const pending = new Map<string, Promise<() => void>>();
+  pending.set('first', acquireVerifySlot('same', AbortSignal.timeout(2000), opts));
+  now = 50;
+  pending.set('second', acquireVerifySlot('same', AbortSignal.timeout(2000),
+    { ...opts, express: () => express, guarded: true, priority: 100 }));
+  now = 110;
+  express = false;
+  hold();
+  const [first, release] = await pickNext(pending);
+  assert.equal(first, 'first');
+  release();
+  const [second, finish] = await pickNext(pending);
+  assert.equal(second, 'second');
+  finish();
+});
+
+test('failed or cancelled priority lookups free the heavy reservation without breaking release', async t => {
+  const { track } = withVerifySlotEnv(t);
+  process.env.KERNEL_VERIFY_MAX_CONCURRENT = '1';
+  for (const cancel of [false, true]) {
+    const hold = track(await acquireVerifySlot('holder'));
+    const controller = new AbortController();
+    const error = new Error('Priority unavailable');
+    const heavy = acquireVerifySlot('busy', controller.signal, { lane: 'heavy', express: () => {
+      if (!cancel) throw error;
+      controller.abort(error);
+      return true;
+    } });
+    const rejected = assert.rejects(heavy, error);
+    const fast = acquireVerifySlot('other', AbortSignal.timeout(2000), { lane: 'fast', agingMs: 0 });
+    assert.doesNotThrow(hold);
+    await rejected;
+    track(await fast)();
+  }
+});
+
 async function exportLinkFixture(t: TestContext, target: string, escape = false) {
   const { repo, scratch, git, changedFile } = gitFixture(t);
   changedFile('target', target);
@@ -866,6 +1092,33 @@ const compiled = (name: string) => `${agents}/dist/bridge/${name}.test.js`;
 const source = (name: string) => `${agents}/src/bridge/${name}.test.ts`;
 const nodeTests = (...files: string[]) => ({ file: process.execPath, args: ['--test', ...files] });
 const passing = "import { test } from 'node:test'; test('works', () => {});\n";
+
+test('Node reporter aggregates same-PID runs and rejects missing or duplicate file summaries', async t => {
+  const { scratch, repo, changedFile } = gitFixture(t);
+  const files = [compiled('one'), compiled('two')];
+  for (const file of files) changedFile(file, passing);
+  const baseline = { directory: agents + '/dist', failures: [] };
+  async function run(sequence: number, reported: string[]) {
+    const reporter = await prepareNodeReporter(scratch, repo, sequence, baseline, new Set(files), new Map());
+    const { default: kernelReporter } = await import(reporter.nodeOptions.slice('--test-reporter='.length));
+    for (const path of reported) {
+      const file = join(repo, path);
+      const events = [
+        { type: 'test:pass', data: { file, name: 'works', nesting: 0 } },
+        { type: 'test:summary', data: { file } },
+        { type: 'test:summary', data: { counts: { tests: 1, failed: 0, cancelled: 0 } } },
+      ];
+      assert.equal((await kernelReporter(events).next()).done, true);
+    }
+    const names = readdirSync(join(scratch, `node-reports-${sequence}`));
+    assert.equal(names.length, reported.length);
+    for (const name of names) assert.match(name, new RegExp(`^${process.pid}-[0-9a-f-]{36}\\.json$`));
+    return reporter.read(0);
+  }
+  assert.deepEqual(await run(1, files), { passed: true, executed: 2, failures: [], passedFiles: files });
+  assert.equal((await run(2, files.slice(0, 1))).passed, false);
+  assert.equal((await run(3, [...files, files[0]!])).passed, false);
+});
 
 test('credits untracked tsc outputs to exact new sources with both Node reporters', async t => {
   const f = gitFixture(t);

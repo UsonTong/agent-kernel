@@ -280,6 +280,38 @@ test('dispatch mail closes its temporary coordinator even if the cross-Run send 
   runner.assertFinished();
 });
 
+test('cross-Run cleanup errors preserve the original send receipt or rejection', async () => {
+  const rejected = new OrcaCommandError('dispatch_inactive', 'Dispatch settled');
+  const cleanup = new Error('Failed to close temporary terminal');
+  for (const result of [{ sent: true }, rejected]) {
+    const warnings: unknown[] = [];
+    const { adapter, runner } = adapterFor([
+      mailbox, { command: 'orchestration send', reply: runMismatch },
+      { command: 'terminal create', reply: { terminal: { handle: 'term_temporary' } } },
+      { command: 'orchestration run-use', reply: {} },
+      { command: 'orchestration send', reply: result },
+      { command: 'terminal close', reply: cleanup },
+    ], { onError: error => warnings.push(error) });
+    const send = adapter.sendToDispatch('ctx_old', 'Rework', 'Try again');
+    if (result instanceof Error) await assert.rejects(send, rejected);
+    else assert.deepEqual(await send, result);
+    assert.deepEqual(warnings, [cleanup]);
+    runner.assertFinished();
+  }
+});
+
+test('strict cross-Run peek expands a short inbox window marked as truncated', async () => {
+  const question = { id: 'hidden', type: 'question', read: 0, payload: { dispatchId: 'ctx_old' } };
+  const { adapter, runner } = adapterFor([
+    mailbox, { command: 'orchestration check', reply: runMismatch },
+    { command: 'orchestration inbox', reply: { messages: [], truncated: true } },
+    { command: 'orchestration inbox', reply: { messages: [question] },
+      inspect: args => assert.equal(argument(args, '--limit'), '200') },
+  ]);
+  assert.deepEqual((await adapter.peekRunMessages('run_old', { strict: true })).map(e => e.id), ['hidden']);
+  runner.assertFinished();
+});
+
 test('concurrent peek and poll failures rebuild the adopted mailbox once in its original worktree', async () => {
   const check = (handle: string) => (args: readonly string[]) => assert.equal(argument(args, '--terminal'), handle);
   const { adapter, runner } = adapterFor([
@@ -749,4 +781,915 @@ test('recovers a timed-out start by requestId or taskTitle tag across pages with
   });
   assert.equal(recoveredByTitle.dispatchId, 'ctx_by_title');
   byTaskTitle.runner.assertFinished();
+});
+
+test('peekRunMessages merges inbox and deduplicates overlapping IDs when check returns a saturated batch', async () => {
+  const older = Array.from({ length: 50 }, (_, index) => {
+    const seq = index + 1;
+    return {
+      id: `old-${seq}`,
+      type: 'worker_done',
+      payload: { dispatchId: `ctx_old_${seq}`, outcome: 'succeeded' },
+    };
+  });
+  const { adapter, runner } = adapterFor([
+    mailbox,
+    {
+      command: 'orchestration check',
+      reply: { messages: older },
+      inspect: (args) => assert.deepEqual(args, [
+        'orchestration', 'check', '--terminal', 'term_mailbox', '--run', 'run_kernel', '--peek',
+        '--types', 'worker_done,escalation,question', '--json',
+      ]),
+    },
+    {
+      command: 'orchestration inbox',
+      inspect: (args) => assert.deepEqual(args, [
+        'orchestration', 'inbox', '--terminal', 'run:run_kernel', '--limit', '100', '--full', '--json',
+      ]),
+      reply: {
+        messages: [
+          { id: 'new-escalation', type: 'escalation', read: 0, sequence: 53, payload: { dispatchId: 'ctx_new_3', stopReason: 'start-blocked' } },
+          { id: 'new-question', type: 'question', read: 0, sequence: 52, subject: 'Need decision', body: 'Proceed?', payload: { dispatchId: 'ctx_new_2' } },
+          { id: 'new-done', type: 'worker_done', read: 0, sequence: 51, payload: { dispatchId: 'ctx_new_1', outcome: 'succeeded' } },
+          { id: 'already-read', type: 'worker_done', read: 1, sequence: 50, payload: { dispatchId: 'ctx_read' } },
+          { id: 'old-50', type: 'worker_done', read: 0, sequence: 49, payload: { dispatchId: 'ctx_old_50', outcome: 'succeeded' } },
+          { id: 'old-49', type: 'worker_done', read: 0, sequence: 48, payload: { dispatchId: 'ctx_old_49', outcome: 'succeeded' } },
+        ],
+      },
+    },
+  ]);
+
+  const events = await adapter.peekRunMessages('run_kernel');
+  assert.deepEqual(
+    events.map(({ id }) => id),
+    [...older.map(({ id }) => id), 'new-done', 'new-question', 'new-escalation'],
+  );
+  assert.deepEqual(events.slice(-3).map(({ type }) => type), ['worker_done', 'question', 'escalation']);
+  assert.equal(events[51]?.subject, 'Need decision');
+  assert.equal(events[51]?.body, 'Proceed?');
+  assert.equal(events[52]?.stopReason, 'start-blocked');
+  runner.assertFinished();
+});
+
+test('peekRunMessages merges inbox when check returns fewer than 50 rows with explicit truncation metadata', async () => {
+  const earlier = { id: 'earlier-1', type: 'worker_done', payload: { dispatchId: 'ctx_earlier' } };
+  const newer = { id: 'newer-1', type: 'question', read: 0, sequence: 20, payload: { dispatchId: 'ctx_newer' } };
+  const overlap = { ...earlier, read: 0, sequence: 10 };
+  for (const metadata of [
+    { hasMore: true },
+    { truncated: true },
+    { totalUnread: 2 },
+    { unreadCount: 2 },
+  ]) {
+    const { adapter, runner } = adapterFor([
+      mailbox,
+      { command: 'orchestration check', reply: { messages: [earlier], ...metadata } },
+      {
+        command: 'orchestration inbox',
+        inspect: (args) => assert.deepEqual(args, [
+          'orchestration', 'inbox', '--terminal', 'run:run_kernel', '--limit', '100', '--full', '--json',
+        ]),
+        reply: { messages: [newer, overlap] },
+      },
+    ]);
+    const events = await adapter.peekRunMessages('run_kernel');
+    assert.deepEqual(events.map(({ id }) => id), ['earlier-1', 'newer-1'], JSON.stringify(metadata));
+    runner.assertFinished();
+  }
+});
+
+test('peekRunMessages judges saturation from raw check messages before parseEvent filtering', async () => {
+  const rawMessages: OrcaRecord[] = [
+    { id: 'valid-1', type: 'worker_done', payload: { dispatchId: 'ctx_valid_1' } },
+    { id: 'valid-2', type: 'question', payload: { dispatchId: 'ctx_valid_2' } },
+    ...Array.from({ length: 24 }, (_, index) => ({
+      id: `status-${index + 1}`,
+      type: 'status',
+      payload: { dispatchId: `ctx_status_${index + 1}` },
+    })),
+    ...Array.from({ length: 24 }, (_, index) => ({
+      id: `malformed-${index + 1}`,
+      type: 'worker_done',
+      payload: '{invalid-json',
+    })),
+  ];
+  assert.equal(rawMessages.length, 50);
+
+  const { adapter, runner } = adapterFor([
+    mailbox,
+    { command: 'orchestration check', reply: { messages: rawMessages } },
+    {
+      command: 'orchestration inbox',
+      inspect: (args) => assert.deepEqual(args, [
+        'orchestration', 'inbox', '--terminal', 'run:run_kernel', '--limit', '100', '--full', '--json',
+      ]),
+      reply: {
+        messages: [
+          { id: 'dropped-done', type: 'worker_done', read: 0, sequence: 60, payload: { dispatchId: 'ctx_dropped' } },
+          { id: 'valid-2', type: 'question', read: 0, sequence: 2, payload: { dispatchId: 'ctx_valid_2' } },
+        ],
+      },
+    },
+  ]);
+
+  const events = await adapter.peekRunMessages('run_kernel');
+  assert.deepEqual(events.map(({ id }) => id), ['valid-1', 'valid-2', 'dropped-done']);
+  runner.assertFinished();
+});
+
+test('peekRunMessages skips inbox when check returns fewer than 50 messages without truncation markers', async () => {
+  const underThreshold = Array.from({ length: 49 }, (_, index) => ({
+    id: `small-${index + 1}`,
+    type: 'worker_done',
+    payload: { dispatchId: `ctx_small_${index + 1}` },
+  }));
+  const first = adapterFor([
+    mailbox,
+    { command: 'orchestration check', reply: { messages: underThreshold } },
+  ]);
+  const firstEvents = await first.adapter.peekRunMessages('run_kernel');
+  assert.equal(firstEvents.length, 49);
+  first.runner.assertFinished();
+
+  const second = adapterFor([
+    mailbox,
+    {
+      command: 'orchestration check',
+      reply: {
+        messages: underThreshold.slice(0, 2),
+        hasMore: false,
+        truncated: false,
+        totalUnread: 2,
+        unreadCount: 2,
+      },
+    },
+  ]);
+  const secondEvents = await second.adapter.peekRunMessages('run_kernel');
+  assert.deepEqual(secondEvents.map(({ id }) => id), ['small-1', 'small-2']);
+  second.runner.assertFinished();
+});
+
+test('pollEvents and waitForWorkerSettlement fall back to inbox polling when saturated check misses target dispatch', async () => {
+  const saturatedOthers = Array.from({ length: 50 }, (_, index) => ({
+    id: `other-${index + 1}`,
+    type: 'worker_done',
+    payload: { dispatchId: `ctx_other_${index + 1}` },
+  }));
+  const otherUnread = { id: 'other-50', type: 'worker_done', read: 0, sequence: 50, payload: { dispatchId: 'ctx_other_50' } };
+  const targetDone = {
+    id: 'done-target',
+    type: 'worker_done',
+    read: 0,
+    sequence: 51,
+    payload: { dispatchId: 'ctx_target', outcome: 'succeeded' },
+  };
+  const inspectCheck = (args: readonly string[]) => {
+    assert.ok(args.includes('--peek'));
+    assert.ok(args.includes('--wait'));
+  };
+  const inspectInbox = (args: readonly string[]) => assert.deepEqual(args, [
+    'orchestration', 'inbox', '--terminal', 'run:run_kernel', '--limit', '100', '--full', '--json',
+  ]);
+
+  const polled = adapterFor([
+    mailbox,
+    { command: 'orchestration check', reply: { messages: saturatedOthers }, inspect: inspectCheck },
+    { command: 'orchestration inbox', reply: { messages: [otherUnread] }, inspect: inspectInbox },
+    { command: 'orchestration inbox', reply: { messages: [targetDone, otherUnread] }, inspect: inspectInbox },
+  ]);
+  const polledEvents = await polled.adapter.pollEvents('run_kernel', 'ctx_target', 500);
+  assert.deepEqual(polledEvents.map(({ id }) => id), ['done-target']);
+  polled.runner.assertFinished();
+
+  const settled = adapterFor([
+    mailbox,
+    { command: 'orchestration check', reply: { messages: saturatedOthers }, inspect: inspectCheck },
+    { command: 'orchestration inbox', reply: { messages: [otherUnread] }, inspect: inspectInbox },
+    { command: 'orchestration inbox', reply: { messages: [targetDone, otherUnread] }, inspect: inspectInbox },
+  ]);
+  const settlement = await settled.adapter.waitForWorkerSettlement('run_kernel', 'ctx_target', 500);
+  assert.equal(settlement?.id, 'done-target');
+  assert.equal(settlement?.type, 'worker_done');
+  assert.equal(settlement?.dispatchId, 'ctx_target');
+  settled.runner.assertFinished();
+
+  const immediateMatch = adapterFor([
+    mailbox,
+    {
+      command: 'orchestration check',
+      reply: { messages: [...saturatedOthers.slice(0, 49), targetDone] },
+      inspect: inspectCheck,
+    },
+  ]);
+  assert.deepEqual(
+    (await immediateMatch.adapter.pollEvents('run_kernel', 'ctx_target', 500)).map(({ id }) => id),
+    ['done-target'],
+  );
+  immediateMatch.runner.assertFinished();
+
+  const expiredCalls: string[][] = [];
+  const expiredDeadlineAdapter = new OrcaAdapter({
+    mailboxWorktree: 'current',
+    retryDelayMs: 0,
+    pollIntervalMs: 1,
+    runner: {
+      async run(args) {
+        expiredCalls.push([...args]);
+        if (args[0] === 'terminal') return { terminal: { handle: 'term_mailbox' } };
+        if (args[1] === 'check') {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          return { messages: saturatedOthers };
+        }
+        assert.deepEqual(args, [
+          'orchestration', 'inbox', '--terminal', 'run:run_kernel', '--limit', '100', '--full', '--json',
+        ]);
+        return { messages: [targetDone, otherUnread] };
+      },
+    },
+  });
+  assert.deepEqual(
+    (await expiredDeadlineAdapter.pollEvents('run_kernel', 'ctx_target', 1)).map(({ id }) => id),
+    ['done-target'],
+  );
+  assert.equal(expiredCalls.length, 3);
+});
+
+test('peekRunMessages adaptively doubles inbox limit across middle blind spot without being fooled by high-priority overlap', async () => {
+  const oldDone = (seq: number): OrcaRecord => ({
+    id: `old-${seq}`,
+    type: 'worker_done',
+    priority: 'normal',
+    read: 0,
+    sequence: seq,
+    payload: { dispatchId: `ctx_old_${seq}`, outcome: 'succeeded' },
+  });
+  const statusRow = (seq: number): OrcaRecord => ({
+    id: `status-${seq}`,
+    type: 'status',
+    priority: 'normal',
+    read: 0,
+    sequence: seq,
+    payload: { dispatchId: `ctx_status_${seq}` },
+  });
+  const target101: OrcaRecord = {
+    id: 'target-101',
+    type: 'worker_done',
+    priority: 'normal',
+    read: 0,
+    sequence: 101,
+    payload: { dispatchId: 'ctx_target_101', outcome: 'succeeded' },
+  };
+
+  // Scenario A: 100 old unread worker_done + 101st target worker_done + 100 newest status messages.
+  const fullLogA: OrcaRecord[] = [
+    ...Array.from({ length: 100 }, (_, i) => oldDone(i + 1)),
+    target101,
+    ...Array.from({ length: 100 }, (_, i) => statusRow(i + 102)),
+  ];
+  const warningsA: unknown[] = [];
+  const scenarioA = adapterFor([
+    mailbox,
+    { command: 'orchestration check', reply: { messages: fullLogA.slice(0, 100) } },
+    {
+      command: 'orchestration inbox',
+      inspect: (args) => assert.equal(argument(args, '--limit'), '100'),
+      reply: { messages: fullLogA.slice(-100).reverse() },
+    },
+    {
+      command: 'orchestration inbox',
+      inspect: (args) => assert.equal(argument(args, '--limit'), '200'),
+      reply: { messages: fullLogA.slice(-200).reverse() },
+    },
+  ], { onError: (error) => warningsA.push(error) });
+  const eventsA = await scenarioA.adapter.peekRunMessages('run_kernel');
+  assert.equal(eventsA.length, 101);
+  assert.equal(eventsA[0]?.id, 'old-1');
+  assert.equal(eventsA[99]?.id, 'old-100');
+  assert.equal(eventsA[100]?.id, 'target-101');
+  assert.equal(warningsA.length, 0);
+  scenarioA.runner.assertFinished();
+
+  // Scenario B: high-priority escalation #150 jumps into check batch and overlaps limit=100;
+  // expansion must NOT stop early on the high-priority false overlap and must still find #101.
+  const highEscalation150: OrcaRecord = {
+    id: 'high-esc-150',
+    type: 'escalation',
+    priority: 'high',
+    read: 0,
+    sequence: 150,
+    payload: { dispatchId: 'ctx_high_150', stopReason: 'start-blocked' },
+  };
+  const fullLogB: OrcaRecord[] = [
+    ...Array.from({ length: 100 }, (_, i) => oldDone(i + 1)),
+    target101,
+    ...Array.from({ length: 48 }, (_, i) => statusRow(i + 102)),
+    highEscalation150,
+    ...Array.from({ length: 51 }, (_, i) => statusRow(i + 151)),
+  ];
+  const checkBatchB = [highEscalation150, ...fullLogB.slice(0, 99)];
+  const warningsB: unknown[] = [];
+  const scenarioB = adapterFor([
+    mailbox,
+    { command: 'orchestration check', reply: { messages: checkBatchB } },
+    {
+      command: 'orchestration inbox',
+      inspect: (args) => assert.equal(argument(args, '--limit'), '100'),
+      reply: { messages: fullLogB.slice(-100).reverse() },
+    },
+    {
+      command: 'orchestration inbox',
+      inspect: (args) => assert.equal(argument(args, '--limit'), '200'),
+      reply: { messages: fullLogB.slice(-200).reverse() },
+    },
+  ], { onError: (error) => warningsB.push(error) });
+  const eventsB = await scenarioB.adapter.peekRunMessages('run_kernel');
+  assert.equal(eventsB.length, 102);
+  assert.deepEqual(eventsB.slice(-4).map(({ id }) => id), ['old-99', 'old-100', 'target-101', 'high-esc-150']);
+  assert.equal(warningsB.length, 0);
+  scenarioB.runner.assertFinished();
+
+  // Scenario C: hitting max limit (800) without reaching normal boundary emits a clear rotation warning.
+  const deepStatus = (count: number) => Array.from({ length: count }, (_, i) => statusRow(1000 - i));
+  const warningsC: unknown[] = [];
+  const callsC: string[][] = [];
+  const repliesC: (OrcaRecord | Error)[] = [
+    { terminal: { handle: 'term_mailbox' } },
+    { messages: fullLogA.slice(0, 100) },
+    { messages: deepStatus(100) },
+    { messages: deepStatus(200) },
+    { messages: deepStatus(400) },
+    { messages: deepStatus(800) },
+  ];
+  const adapterC = new OrcaAdapter({
+    mailboxWorktree: 'current',
+    retryDelayMs: 0,
+    pollIntervalMs: 1,
+    onError: (error) => warningsC.push(error),
+    runner: {
+      async run(args) {
+        callsC.push([...args]);
+        const next = repliesC.shift();
+        if (!next) throw new Error(`Unexpected extra call: ${args.join(' ')}`);
+        if (next instanceof Error) throw next;
+        return next;
+      },
+    },
+  });
+  const eventsC = await adapterC.peekRunMessages('run_kernel');
+  assert.equal(repliesC.length, 0);
+  assert.deepEqual(
+    callsC.slice(2).map((args) => [args.slice(0, 2).join(' '), argument(args, '--limit')]),
+    [
+      ['orchestration inbox', '100'],
+      ['orchestration inbox', '200'],
+      ['orchestration inbox', '400'],
+      ['orchestration inbox', '800'],
+    ],
+  );
+  assert.equal(eventsC.length, 100);
+  assert.equal(warningsC.length, 1);
+  assert.ok(warningsC[0] instanceof OrcaCommandError);
+  assert.equal(warningsC[0].code, 'inbox_incomplete');
+  assert.match(warningsC[0].message, /max limit=800.*rotating the Run/i);
+
+  // Scenario D: stdout maxBuffer error during expansion keeps partial limit=100 window and warns.
+  const maxBufferCause = Object.assign(new RangeError('stdout maxBuffer length exceeded'), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' });
+  const maxBufferError = new OrcaCommandError('command_failed', 'Orca orchestration inbox failed (command_failed)', { cause: maxBufferCause });
+  const latestDone: OrcaRecord = {
+    id: 'latest-999',
+    type: 'worker_done',
+    priority: 'normal',
+    read: 0,
+    sequence: 999,
+    payload: { dispatchId: 'ctx_latest', outcome: 'succeeded' },
+  };
+  const warningsD: unknown[] = [];
+  const callsD: string[][] = [];
+  const repliesD: (OrcaRecord | Error)[] = [
+    { terminal: { handle: 'term_mailbox' } },
+    { messages: fullLogA.slice(0, 100) },
+    { messages: [latestDone, ...deepStatus(99)] },
+    maxBufferError,
+  ];
+  const adapterD = new OrcaAdapter({
+    mailboxWorktree: 'current',
+    retryDelayMs: 0,
+    pollIntervalMs: 1,
+    onError: (error) => warningsD.push(error),
+    runner: {
+      async run(args) {
+        callsD.push([...args]);
+        const next = repliesD.shift();
+        if (!next) throw new Error(`Unexpected extra call: ${args.join(' ')}`);
+        if (next instanceof Error) throw next;
+        return next;
+      },
+    },
+  });
+  const eventsD = await adapterD.peekRunMessages('run_kernel');
+  assert.equal(repliesD.length, 0);
+  assert.deepEqual(
+    callsD.slice(2).map((args) => [args.slice(0, 2).join(' '), argument(args, '--limit')]),
+    [['orchestration inbox', '100'], ['orchestration inbox', '200']],
+  );
+  assert.equal(eventsD.length, 101);
+  assert.equal(eventsD[100]?.id, 'latest-999');
+  assert.equal(warningsD.length, 1);
+  assert.ok(warningsD[0] instanceof Error);
+  assert.equal(warningsD[0].cause, maxBufferError);
+  assert.match(warningsD[0].message, /stdout output limit.*limit=200.*rotating the Run/i);
+});
+
+test('mergeEventsById preserves true arrival order when high-priority escalation jumps ahead of normal message in check', async () => {
+  const normalPrefix = Array.from({ length: 99 }, (_, i) => ({
+    id: `norm-${i + 1}`,
+    type: 'worker_done',
+    priority: 'normal',
+    read: 0,
+    sequence: i + 1,
+    payload: { dispatchId: `ctx_other_${i + 1}`, outcome: 'succeeded' },
+  }));
+  const normal100 = {
+    id: 'norm-100',
+    type: 'worker_done',
+    priority: 'normal',
+    read: 0,
+    sequence: 100,
+    payload: { dispatchId: 'ctx_race', outcome: 'succeeded' },
+  };
+  const high101 = {
+    id: 'high-101',
+    type: 'escalation',
+    priority: 'high',
+    read: 0,
+    sequence: 101,
+    payload: { dispatchId: 'ctx_race', stopReason: 'late-warning' },
+  };
+  const inboxSlice = [high101, normal100, ...normalPrefix.slice(1).reverse()];
+
+  for (const checkedBatch of [
+    [high101, ...normalPrefix],
+    [...normalPrefix, high101],
+  ]) {
+    const { adapter, runner } = adapterFor([
+      mailbox,
+      { command: 'orchestration check', reply: { messages: checkedBatch } },
+      { command: 'orchestration inbox', reply: { messages: inboxSlice } },
+    ]);
+    const events = await adapter.peekRunMessages('run_kernel');
+    assert.equal(events.length, 101);
+    assert.deepEqual(events.slice(-3).map(({ id }) => id), ['norm-99', 'norm-100', 'high-101']);
+    const firstForRace = events.find((event) => event.dispatchId === 'ctx_race');
+    assert.equal(firstForRace?.id, 'norm-100');
+    assert.equal(firstForRace?.type, 'worker_done');
+    runner.assertFinished();
+  }
+});
+
+test('pollEvents and waitForWorkerSettlement do not short-circuit on non-terminal question when check batch is saturated', async () => {
+  const otherRows = Array.from({ length: 49 }, (_, i) => ({
+    id: `other-${i + 1}`,
+    type: 'worker_done',
+    priority: 'normal',
+    read: 0,
+    sequence: i + 1,
+    payload: { dispatchId: `ctx_other_${i + 1}`, outcome: 'succeeded' },
+  }));
+  const targetQuestion = {
+    id: 'target-question',
+    type: 'question',
+    priority: 'normal',
+    read: 0,
+    sequence: 50,
+    subject: 'Need input',
+    body: 'Proceed?',
+    payload: { dispatchId: 'ctx_target' },
+  };
+  const targetDone = {
+    id: 'target-done',
+    type: 'worker_done',
+    priority: 'normal',
+    read: 0,
+    sequence: 51,
+    payload: { dispatchId: 'ctx_target', outcome: 'succeeded' },
+  };
+  const saturatedWithQuestion = [...otherRows, targetQuestion];
+
+  // pollEvents merges inbox and continues polling until terminal worker_done arrives.
+  const polled = adapterFor([
+    mailbox,
+    { command: 'orchestration check', reply: { messages: saturatedWithQuestion } },
+    { command: 'orchestration inbox', reply: { messages: [targetQuestion, otherRows[48]!] } },
+    { command: 'orchestration inbox', reply: { messages: [targetDone, targetQuestion, otherRows[48]!] } },
+  ]);
+  const polledEvents = await polled.adapter.pollEvents('run_kernel', 'ctx_target', 500);
+  assert.deepEqual(polledEvents.map(({ id }) => id), ['target-question', 'target-done']);
+  polled.runner.assertFinished();
+
+  // waitForWorkerSettlement receives worker_done without getting stuck re-checking saturated question.
+  const settled = adapterFor([
+    mailbox,
+    { command: 'orchestration check', reply: { messages: saturatedWithQuestion } },
+    { command: 'orchestration inbox', reply: { messages: [targetDone, targetQuestion, otherRows[48]!] } },
+  ]);
+  const settlement = await settled.adapter.waitForWorkerSettlement('run_kernel', 'ctx_target', 500);
+  assert.equal(settlement?.id, 'target-done');
+  assert.equal(settlement?.type, 'worker_done');
+  settled.runner.assertFinished();
+
+  // When deadline expires without terminal event, pollEvents still preserves the matched question.
+  const timedOut = new OrcaAdapter({
+    mailboxWorktree: 'current',
+    retryDelayMs: 0,
+    pollIntervalMs: 1,
+    runner: {
+      async run(args) {
+        if (args[0] === 'terminal') return { terminal: { handle: 'term_mailbox' } };
+        if (args[1] === 'check') return { messages: saturatedWithQuestion };
+        return { messages: [targetQuestion, otherRows[48]!] };
+      },
+    },
+  });
+  const fallbackEvents = await timedOut.pollEvents('run_kernel', 'ctx_target', 25);
+  assert.deepEqual(fallbackEvents.map(({ id }) => id), ['target-question']);
+});
+
+test('peekRunMessages degrades gracefully to checked events when saturated inbox fallback fails', async () => {
+  const checkedRows = Array.from({ length: 50 }, (_, i) => ({
+    id: `checked-${i + 1}`,
+    type: 'worker_done',
+    priority: 'normal',
+    payload: { dispatchId: `ctx_checked_${i + 1}`, outcome: 'succeeded' },
+  }));
+
+  for (const inboxFailure of [
+    new OrcaCommandError('command_failed', 'transient IPC disconnect'),
+    new OrcaCommandError('command_failed', 'stdout maxBuffer length exceeded'),
+  ]) {
+    const warnings: unknown[] = [];
+    const calls: string[][] = [];
+    const replies: (OrcaRecord | Error)[] = [
+      { terminal: { handle: 'term_mailbox' } },
+      { messages: checkedRows },
+      inboxFailure,
+    ];
+    const adapter = new OrcaAdapter({
+      mailboxWorktree: 'current',
+      retryDelayMs: 0,
+      pollIntervalMs: 1,
+      onError: (error) => warnings.push(error),
+      runner: {
+        async run(args) {
+          calls.push([...args]);
+          const next = replies.shift();
+          if (!next) throw new Error(`Unexpected extra call: ${args.join(' ')}`);
+          if (next instanceof Error) throw next;
+          return next;
+        },
+      },
+    });
+    const events = await adapter.peekRunMessages('run_kernel');
+    assert.equal(replies.length, 0);
+    assert.deepEqual(
+      calls.map((args) => args.slice(0, 2).join(' ')),
+      ['terminal create', 'orchestration check', 'orchestration inbox'],
+    );
+    assert.equal(argument(calls[2]!, '--limit'), '100');
+    assert.equal(events.length, 50);
+    assert.equal(events[0]?.id, 'checked-1');
+    assert.equal(events[49]?.id, 'checked-50');
+    assert.equal(warnings.length, 1);
+    assert.ok(warnings[0] instanceof Error);
+    assert.match(warnings[0].message, /inbox fallback failed.*returning 50 checked event/i);
+    const cause = warnings[0].cause;
+    assert.ok(
+      cause === inboxFailure || (cause instanceof Error && cause.cause === inboxFailure),
+      `Expected warning cause to link to inboxFailure, got ${String(cause)}`,
+    );
+  }
+});
+
+test('pollEvents backs off default inbox polling to 1000ms-2000ms while preserving explicit pollIntervalMs', async () => {
+  const saturatedOthers = Array.from({ length: 50 }, (_, i) => ({
+    id: `other-${i + 1}`,
+    type: 'worker_done',
+    priority: 'normal',
+    payload: { dispatchId: `ctx_other_${i + 1}`, outcome: 'succeeded' },
+  }));
+  const otherUnread = { id: 'other-50', type: 'worker_done', read: 0, sequence: 50, payload: { dispatchId: 'ctx_other_50' } };
+  const targetDone = {
+    id: 'done-target',
+    type: 'worker_done',
+    read: 0,
+    sequence: 51,
+    payload: { dispatchId: 'ctx_target', outcome: 'succeeded' },
+  };
+
+  // Default (omitted pollIntervalMs): backs off 1000ms -> 2000ms between saturated inbox polls.
+  const defaultTimestamps: number[] = [];
+  let defaultInboxCalls = 0;
+  const defaultAdapter = new OrcaAdapter({
+    mailboxWorktree: 'current',
+    retryDelayMs: 0,
+    runner: {
+      async run(args) {
+        if (args[0] === 'terminal') return { terminal: { handle: 'term_mailbox' } };
+        if (args[1] === 'check') return { messages: saturatedOthers };
+        defaultTimestamps.push(performance.now());
+        defaultInboxCalls += 1;
+        return { messages: defaultInboxCalls < 3 ? [otherUnread] : [targetDone, otherUnread] };
+      },
+    },
+  });
+  const defaultEvents = await defaultAdapter.pollEvents('run_kernel', 'ctx_target', 5000);
+  assert.deepEqual(defaultEvents.map(({ id }) => id), ['done-target']);
+  assert.equal(defaultInboxCalls, 3);
+  assert.ok(defaultTimestamps[1]! - defaultTimestamps[0]! >= 900,
+    `Expected first default backoff >= 900ms, got ${defaultTimestamps[1]! - defaultTimestamps[0]!}ms`);
+  assert.ok(defaultTimestamps[2]! - defaultTimestamps[1]! >= 1800,
+    `Expected second default backoff >= 1800ms, got ${defaultTimestamps[2]! - defaultTimestamps[1]!}ms`);
+
+  // Explicit pollIntervalMs: honored without artificial 1000ms slowdown.
+  let explicitInboxCalls = 0;
+  const explicitAdapter = new OrcaAdapter({
+    mailboxWorktree: 'current',
+    retryDelayMs: 0,
+    pollIntervalMs: 10,
+    runner: {
+      async run(args) {
+        if (args[0] === 'terminal') return { terminal: { handle: 'term_mailbox' } };
+        if (args[1] === 'check') return { messages: saturatedOthers };
+        explicitInboxCalls += 1;
+        return { messages: explicitInboxCalls < 3 ? [otherUnread] : [targetDone, otherUnread] };
+      },
+    },
+  });
+  const explicitStarted = performance.now();
+  const explicitEvents = await explicitAdapter.pollEvents('run_kernel', 'ctx_target', 500);
+  const explicitElapsed = performance.now() - explicitStarted;
+  assert.deepEqual(explicitEvents.map(({ id }) => id), ['done-target']);
+  assert.equal(explicitInboxCalls, 3);
+  assert.ok(explicitElapsed < 250, `Expected explicit pollIntervalMs=10 to stay fast, got ${explicitElapsed}ms`);
+});
+
+test('peekRunMessages strict mode throws inbox_incomplete on uncovered 800 cap or fallback failure while succeeding when covered', async () => {
+  const oldRows = Array.from({ length: 100 }, (_, i) => ({
+    id: `old-${i + 1}`,
+    type: 'worker_done',
+    priority: 'normal',
+    read: 0,
+    sequence: i + 1,
+    payload: { dispatchId: `ctx_old_${i + 1}`, outcome: 'succeeded' },
+  }));
+  const statusWindow = (count: number) => Array.from({ length: count }, (_, i) => ({
+    id: `status-${2000 - i}`,
+    type: 'status',
+    priority: 'normal',
+    read: 0,
+    sequence: 2000 - i,
+    payload: { dispatchId: `ctx_status_${2000 - i}` },
+  }));
+
+  // 1. Uncovered 800 limit throws OrcaCommandError('inbox_incomplete') under strict: true.
+  const capCalls: string[][] = [];
+  const capReplies: OrcaRecord[] = [
+    { terminal: { handle: 'term_mailbox' } },
+    { messages: oldRows },
+    { messages: statusWindow(100) },
+    { messages: statusWindow(200) },
+    { messages: statusWindow(400) },
+    { messages: statusWindow(800) },
+  ];
+  const capAdapter = new OrcaAdapter({
+    mailboxWorktree: 'current',
+    retryDelayMs: 0,
+    pollIntervalMs: 1,
+    runner: {
+      async run(args) {
+        capCalls.push([...args]);
+        return capReplies.shift()!;
+      },
+    },
+  });
+  await assert.rejects(
+    capAdapter.peekRunMessages('run_kernel', { strict: true }),
+    (error: unknown) => error instanceof OrcaCommandError && error.code === 'inbox_incomplete'
+      && /max limit=800/i.test(error.message),
+  );
+  assert.equal(capReplies.length, 0);
+  assert.deepEqual(
+    capCalls.slice(2).map((args) => argument(args, '--limit')),
+    ['100', '200', '400', '800'],
+  );
+
+  // 2. Fallback failure on 1st window or 2nd window throws OrcaCommandError('inbox_incomplete') under strict: true.
+  const transient = new OrcaCommandError('command_failed', 'transient IPC disconnect');
+  const firstFailCalls: string[][] = [];
+  const firstFailReplies: (OrcaRecord | Error)[] = [
+    { terminal: { handle: 'term_mailbox' } },
+    { messages: oldRows },
+    transient,
+  ];
+  const firstFailAdapter = new OrcaAdapter({
+    mailboxWorktree: 'current',
+    retryDelayMs: 0,
+    pollIntervalMs: 1,
+    runner: {
+      async run(args) {
+        firstFailCalls.push([...args]);
+        const next = firstFailReplies.shift()!;
+        if (next instanceof Error) throw next;
+        return next;
+      },
+    },
+  });
+  await assert.rejects(
+    firstFailAdapter.peekRunMessages('run_kernel', { strict: true }),
+    (error: unknown) => error instanceof OrcaCommandError && error.code === 'inbox_incomplete'
+      && error.failure.cause === transient,
+  );
+  assert.equal(firstFailReplies.length, 0);
+  assert.equal(argument(firstFailCalls[2]!, '--limit'), '100');
+
+  // 3. When adaptive expansion covers the normal boundary, strict: true succeeds cleanly.
+  const targetQuestion = {
+    id: 'target-q-101',
+    type: 'question',
+    priority: 'normal',
+    read: 0,
+    sequence: 101,
+    payload: { dispatchId: 'ctx_target_q' },
+  };
+  const coveredCalls: string[][] = [];
+  const coveredReplies: OrcaRecord[] = [
+    { terminal: { handle: 'term_mailbox' } },
+    { messages: oldRows },
+    { messages: statusWindow(100) },
+    { messages: [...statusWindow(100), targetQuestion, ...oldRows.slice(1).reverse()] },
+  ];
+  const coveredAdapter = new OrcaAdapter({
+    mailboxWorktree: 'current',
+    retryDelayMs: 0,
+    pollIntervalMs: 1,
+    runner: {
+      async run(args) {
+        coveredCalls.push([...args]);
+        return coveredReplies.shift()!;
+      },
+    },
+  });
+  const covered = await coveredAdapter.peekRunMessages('run_kernel', { strict: true });
+  assert.equal(coveredReplies.length, 0);
+  assert.equal(covered.length, 101);
+  assert.equal(covered[100]?.id, 'target-q-101');
+  assert.deepEqual(coveredCalls.slice(2).map((args) => argument(args, '--limit')), ['100', '200']);
+});
+
+test('peekRunInbox preserves first-window events when second expansion window omits messages array', async () => {
+  const oldRows = Array.from({ length: 100 }, (_, i) => ({
+    id: `old-${i + 1}`,
+    type: 'worker_done',
+    priority: 'normal',
+    read: 0,
+    sequence: i + 1,
+    payload: { dispatchId: `ctx_old_${i + 1}`, outcome: 'succeeded' },
+  }));
+  const latestDone = {
+    id: 'latest-done-500',
+    type: 'worker_done',
+    priority: 'normal',
+    read: 0,
+    sequence: 500,
+    payload: { dispatchId: 'ctx_latest', outcome: 'succeeded' },
+  };
+  const windowOne = [
+    latestDone,
+    ...Array.from({ length: 99 }, (_, i) => ({
+      id: `status-${499 - i}`,
+      type: 'status',
+      priority: 'normal',
+      read: 0,
+      sequence: 499 - i,
+      payload: { dispatchId: `ctx_status_${499 - i}` },
+    })),
+  ];
+
+  // Default (non-strict): retains window 1's latestDone merged with checked.events and emits invalid_response warning.
+  const warnings: unknown[] = [];
+  const calls: string[][] = [];
+  const replies: OrcaRecord[] = [
+    { terminal: { handle: 'term_mailbox' } },
+    { messages: oldRows },
+    { messages: windowOne },
+    { unexpected: true },
+  ];
+  const adapter = new OrcaAdapter({
+    mailboxWorktree: 'current',
+    retryDelayMs: 0,
+    pollIntervalMs: 1,
+    onError: (error) => warnings.push(error),
+    runner: {
+      async run(args) {
+        calls.push([...args]);
+        return replies.shift()!;
+      },
+    },
+  });
+  const events = await adapter.peekRunMessages('run_kernel');
+  assert.equal(replies.length, 0);
+  assert.deepEqual(calls.slice(2).map((args) => argument(args, '--limit')), ['100', '200']);
+  assert.equal(events.length, 101);
+  assert.equal(events[100]?.id, 'latest-done-500');
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0] instanceof Error);
+  assert.ok(warnings[0].cause instanceof OrcaCommandError);
+  assert.equal(warnings[0].cause.code, 'invalid_response');
+
+  // Strict mode: rejects with inbox_incomplete caused by invalid_response.
+  const strictReplies: OrcaRecord[] = [
+    { terminal: { handle: 'term_mailbox' } },
+    { messages: oldRows },
+    { messages: windowOne },
+    { unexpected: true },
+  ];
+  const strictAdapter = new OrcaAdapter({
+    mailboxWorktree: 'current',
+    retryDelayMs: 0,
+    pollIntervalMs: 1,
+    runner: {
+      async run() {
+        return strictReplies.shift()!;
+      },
+    },
+  });
+  await assert.rejects(
+    strictAdapter.peekRunMessages('run_kernel', { strict: true }),
+    (error: unknown) => error instanceof OrcaCommandError
+      && error.code === 'inbox_incomplete'
+      && error.failure.cause instanceof OrcaCommandError
+      && error.failure.cause.code === 'invalid_response',
+  );
+  assert.equal(strictReplies.length, 0);
+});
+
+test('pollEvents and waitForWorkerSettlement merge inbox when saturated check matches high-priority escalation ahead of normal worker_done', async () => {
+  const normalPrefix = Array.from({ length: 99 }, (_, i) => ({
+    id: `norm-${i + 1}`,
+    type: 'worker_done',
+    priority: 'normal',
+    read: 0,
+    sequence: i + 1,
+    payload: { dispatchId: `ctx_other_${i + 1}`, outcome: 'succeeded' },
+  }));
+  const normalDone100 = {
+    id: 'norm-100',
+    type: 'worker_done',
+    priority: 'normal',
+    read: 0,
+    sequence: 100,
+    payload: { dispatchId: 'ctx_race', outcome: 'succeeded' },
+  };
+  const highEscalation101 = {
+    id: 'high-101',
+    type: 'escalation',
+    priority: 'high',
+    read: 0,
+    sequence: 101,
+    payload: { dispatchId: 'ctx_race', stopReason: 'late-escalation' },
+  };
+  const checkBatch = [highEscalation101, ...normalPrefix];
+  const inboxWindow = [highEscalation101, normalDone100, ...normalPrefix.slice(1).reverse()];
+
+  const polled = adapterFor([
+    mailbox,
+    { command: 'orchestration check', reply: { messages: checkBatch } },
+    { command: 'orchestration inbox', reply: { messages: inboxWindow } },
+  ]);
+  const polledEvents = await polled.adapter.pollEvents('run_kernel', 'ctx_race', 500);
+  assert.deepEqual(polledEvents.map(({ id }) => id), ['norm-100', 'high-101']);
+  polled.runner.assertFinished();
+
+  const settled = adapterFor([
+    mailbox,
+    { command: 'orchestration check', reply: { messages: checkBatch } },
+    { command: 'orchestration inbox', reply: { messages: inboxWindow } },
+  ]);
+  const settlement = await settled.adapter.waitForWorkerSettlement('run_kernel', 'ctx_race', 500);
+  assert.equal(settlement?.id, 'norm-100');
+  assert.equal(settlement?.type, 'worker_done');
+  settled.runner.assertFinished();
+
+  // Even when both high-101 and an earlier normal worker_done appear in saturated check out of order,
+  // merging inbox restores chronological order so worker_done wins.
+  const bothInCheck = [highEscalation101, ...normalPrefix.slice(0, 98), normalDone100];
+  const reordered = adapterFor([
+    mailbox,
+    { command: 'orchestration check', reply: { messages: bothInCheck } },
+    { command: 'orchestration inbox', reply: { messages: inboxWindow } },
+  ]);
+  const orderedSettlement = await reordered.adapter.waitForWorkerSettlement('run_kernel', 'ctx_race', 500);
+  assert.equal(orderedSettlement?.id, 'norm-100');
+  assert.equal(orderedSettlement?.type, 'worker_done');
+  reordered.runner.assertFinished();
 });
