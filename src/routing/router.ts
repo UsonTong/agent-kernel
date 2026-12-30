@@ -17,6 +17,7 @@ export interface RouteChoice extends Route {
 export type ProviderAvailability = (provider: string) => { allowed: boolean; reason: string | null };
 
 export interface RouterOptions {
+  fastRoute?: Route;
   /** Used when the project has no route for the task kind. */
   defaultRoutes?: Partial<Record<TaskKind, Route>>;
   /** Providers tried in order when the routed provider is unavailable. */
@@ -55,6 +56,20 @@ export function baseRoute(kind: TaskKind, projectRoutes: JsonValue | null, defau
 /** Explicit spec fields win over the project route; unavailable providers fall back unless the spec named one. */
 export function chooseRoute(spec: TaskSpec, projectRoutes: JsonValue | null, options: RouterOptions = {}): RouteDecision {
   const base = baseRoute(spec.kind, projectRoutes, options.defaultRoutes);
+  if (spec.executionProfile === 'readonly_fast' && !spec.provider) {
+    const fast = options.fastRoute ?? { provider: 'antigravity', model: 'gemini-helium', effort: 'medium' };
+    const available = options.availability?.(fast.provider);
+    if (!available || available.allowed) {
+      return { route: { ...launchable(fast), source: options.fastRoute ? 'model_settings' : 'default' }, blocked: [] };
+    }
+    const { executionProfile, ...standard } = spec;
+    const fallback = chooseRoute(standard, projectRoutes, options);
+    if (!fallback.blocked.some(item => item.provider === fast.provider)) {
+      fallback.blocked.unshift({ provider: fast.provider, reason: available.reason ?? 'unavailable' });
+    }
+    if (fallback.route) fallback.route.fallbackFrom = fast.provider;
+    return fallback;
+  }
   let route: RouteChoice;
   if (spec.provider) {
     const same = spec.provider.toLowerCase() === base.route.provider.toLowerCase();

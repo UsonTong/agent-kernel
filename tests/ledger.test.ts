@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import { Ledger, restoreFromBackup, TaskNotClaimableError, TaskStateMachine, verifyBackup } from '../src/index.js';
 
-const tables = ['decision_cards', 'events', 'executions', 'notification_outbox', 'project_rules', 'projects', 'resource_allocations', 'signals', 'step_token_usage', 'task_artifacts', 'task_edges', 'tasks'] as const;
+const tables = ['decision_cards', 'events', 'executions', 'intake_messages', 'intake_threads', 'notification_outbox', 'project_rules', 'projects', 'resource_allocations', 'signals', 'step_token_usage', 'task_artifacts', 'task_edges', 'tasks'] as const;
 
 function openFixture(t: TestContext) {
   const directory = mkdtempSync(join(process.cwd(), '.test-tmp-ledger-'));
@@ -90,7 +90,7 @@ if (!isMainThread) {
     assert.equal(ledger.db.prepare('PRAGMA foreign_keys').get()?.foreign_keys, 1);
     assert.equal(ledger.db.prepare('PRAGMA synchronous').get()?.synchronous, 1);
     const before = ledger.db.prepare('SELECT * FROM schema_migrations').all();
-    assert.deepEqual(before.map((row) => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert.deepEqual(before.map((row) => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 
     seedTask(ledger);
     const concurrentConnection = new Ledger(ledger.path);
@@ -230,7 +230,7 @@ if (!isMainThread) {
     }
     const ledger = new Ledger(path);
     try {
-      assert.deepEqual(ledger.db.prepare('SELECT version FROM schema_migrations').all().map((row) => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+      assert.deepEqual(ledger.db.prepare('SELECT version FROM schema_migrations').all().map((row) => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
       assert.equal(ledger.db.prepare('PRAGMA journal_mode').get()?.journal_mode, 'wal');
       assert.deepEqual(ledger.queryEvents().map(({ entityId }) => entityId).sort(), workers.map((_, index) => String(index)));
     } finally {
@@ -301,5 +301,34 @@ if (isMainThread) test('upgrades populated v2 projects and historical executions
       assert.equal(upgraded.db.prepare('SELECT execution_environment FROM executions').get()?.execution_environment, 'wsl-local');
       assert.deepEqual(upgraded.queryEvents(), history);
     } finally { upgraded.close(); }
+  }
+});
+
+if (isMainThread) test('ADR-25 verified v9 snapshot upgrades twice with original records and intake history intact', t => {
+  const { directory, ledger } = openFixture(t);
+  seedTask(ledger);
+  new TaskStateMachine(ledger).claimTask('task', 'owner', 5000, 1001);
+  const history = ledger.queryEvents();
+  const original = ledger.db.prepare('SELECT * FROM tasks').all();
+  assert.deepEqual(ledger.backupTo(join(directory, 'initial.sqlite')).integrityCheck, ['ok']);
+  ledger.db.exec('DROP TABLE intake_messages; DROP TABLE intake_threads; DROP INDEX digest_tasks; DELETE FROM schema_migrations WHERE version=10');
+  const path = join(directory, 'v9.sqlite');
+  assert.deepEqual(ledger.backupTo(path).integrityCheck, ['ok']);
+  for (let i = 0; i < 2; i++) {
+    const next = new Ledger(path);
+    try {
+      assert.deepEqual(next.queryEvents(), history);
+      assert.deepEqual(next.db.prepare('SELECT * FROM tasks').all(), original);
+      assert.equal(next.db.prepare('SELECT max(version) AS v FROM schema_migrations').get()?.v, 10);
+      if (!i) next.db.exec(`INSERT INTO intake_threads(id,title,lane,status,raw_text,created_at,updated_at)
+        VALUES('a','test','instant','received','q',1,1);
+        INSERT INTO intake_messages(thread_id,role,content,created_at) VALUES('a','user','q',1)`);
+      assert.equal(next.db.prepare('SELECT source FROM intake_messages').get()?.source, 'workbench');
+      assert.equal(next.db.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok');
+      if (i) {
+        next.db.exec("DELETE FROM intake_threads WHERE id='a'");
+        assert.equal(next.db.prepare('SELECT count(*) AS n FROM intake_messages').get()?.n, 0);
+      }
+    } finally { next.close(); }
   }
 });

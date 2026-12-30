@@ -85,6 +85,19 @@ export const KernelPolicySchema = z.object({
     },
   }),
   hardDeny: z.array(z.enum(HARD_DENY_RULE_IDS)).max(8).default([...HARD_DENY_RULE_IDS]),
+  microFast: z.object({
+    enabled: z.boolean().default(false),
+    maxFiles: z.int().nonnegative().default(3),
+    maxLines: z.int().nonnegative().default(80),
+    projects: z.array(z.string().min(1).max(200)).optional(),
+  }).strict().prefault({}),
+  warmWorktreePool: z.object({
+    enabled: z.boolean().default(false),
+    maxPerProject: z.int().nonnegative().default(2),
+    projects: z.record(z.string().min(1).max(200), z.object({
+      size: z.int().nonnegative(), baseRef: z.string().min(1).max(500).optional(),
+    }).strict()).optional(),
+  }).strict().prefault({}),
   blastRadius: z.object({
     enabled: z.boolean().default(true),
     maxFastFiles: z.int().nonnegative().default(15),
@@ -104,6 +117,11 @@ export const KernelPolicySchema = z.object({
 export type KernelPolicy = z.infer<typeof KernelPolicySchema>;
 
 export const DEFAULT_POLICY: KernelPolicy = KernelPolicySchema.parse({});
+
+export function microEnabled(policy: KernelPolicy, projectId?: string): boolean {
+  const { enabled, projects } = policy.microFast;
+  return enabled && !!projectId && (!projects || projects.includes(projectId));
+}
 
 export function createDefaultPolicy(): KernelPolicy {
   return structuredClone(DEFAULT_POLICY);
@@ -610,7 +628,7 @@ export class PolicyStore {
       ...previous,
       ...record,
     };
-    for (const key of ['blastRadius', 'reviewPolicy'] as const) {
+    for (const key of ['blastRadius', 'reviewPolicy', 'microFast', 'warmWorktreePool'] as const) {
       const patch = record[key];
       if (patch && typeof patch === 'object' && !Array.isArray(patch)) merged[key] = { ...previous[key], ...patch };
     }

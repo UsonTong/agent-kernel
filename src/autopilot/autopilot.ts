@@ -3,6 +3,7 @@ import { existsSync, statfsSync, statSync, watch, type FSWatcher } from 'node:fs
 import { basename, dirname, parse, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ScratchWorkspaceProvider } from '../workspace/provider.js';
+import { WarmWorktreePool } from '../worktree/warm-pool.js';
 import { ADHOC_PROJECT_ID, defaultScratchBaseDir, resolveWorkflowMode } from '../v2/workflow-modes.js';
 import { Planner } from '../planner/worker.js';
 import { flushMemory } from '../planner/memory.js';
@@ -254,6 +255,7 @@ export class Autopilot {
   private readonly planner: Planner;
   private readonly scheduler: Scheduler;
   private readonly policyStore: PolicyStore;
+  private readonly warmPool: WarmWorktreePool;
   private readonly processRegistry: ProcessRegistry;
   private readonly clock: () => number;
   private readonly leaseDurationMs: number;
@@ -294,6 +296,7 @@ export class Autopilot {
     }
     this.state = new TaskStateMachine(ledger, options.maxConsecutiveReconcileLost);
     this.policyStore = options.policyStore ?? new PolicyStore();
+    this.warmPool = new WarmWorktreePool(options.tempRoot, options.onError);
     this.processRegistry = options.processRegistry ?? new ProcessRegistry();
     this.budget = options.budgets ? new ProviderBudget(ledger, options.budgets) : undefined;
     this.planner = new Planner(ledger, options, this.clock, env => this.client(env),
@@ -377,6 +380,7 @@ export class Autopilot {
     while (this.inflight.size || this.running) {
       await Promise.allSettled([...this.inflight.values(), ...(this.running ? [this.running] : [])]);
     }
+    await this.warmPool.idle();
   }
 
   async stop(): Promise<void> {
@@ -392,6 +396,7 @@ export class Autopilot {
       this.modelSettingsWatcher = undefined;
     }
     await this.running?.catch(() => undefined);
+    await this.warmPool.close();
   }
 
   /** Protocol-level cancel hook invoked at T=0s when an active task is cancelled via API/MCP. */
@@ -434,6 +439,13 @@ export class Autopilot {
       }
     };
     await guard('heartbeat', () => this.heartbeat());
+    await guard('warmWorktrees', () => {
+      const config = this.policyStore.get().warmWorktreePool;
+      const projects = config.enabled ? this.ledger.db.prepare(`SELECT id,repo_path AS repo,default_branch AS defaultBranch
+        FROM projects WHERE status='active' AND execution_environment=? AND id<>?`)
+        .all(this.localEnvironment, ADHOC_PROJECT_ID) as { id: string; repo: string; defaultBranch: string }[] : [];
+      this.warmPool.maintain(config, projects.filter(p => this.enabled(p.id)));
+    });
     await guard('recover', () => this.recoverInterrupted());
     const mailbox = guard('mailbox', () => this.restoreMailbox());
     await guard('dispatch', () => { report.dispatched = this.dispatch(); });
@@ -697,7 +709,8 @@ export class Autopilot {
           this.noteBlocked(taskId, 'model_settings_provider_unmapped', { provider: spec.provider });
           return undefined;
         }
-        decision = chooseRoute(spec, null, { ...this.options.router, defaultRoutes: { [spec.kind]: selected }, availability });
+        decision = chooseRoute(spec, null, { ...this.options.router, defaultRoutes: { [spec.kind]: selected },
+          ...(models.fast ? { fastRoute: models.fast } : {}), availability });
         const chosen = decision.route;
         if (chosen?.fallbackFrom) {
           const fallback = [models.backend, models.frontend, ...models.council].find((route) =>
@@ -1233,10 +1246,16 @@ export class Autopilot {
           ...(learnedRules.length ? { projectRules: learnedRules } : {}),
           ...(workflowMd.promptBody ? { workflowPrompt: workflowMd.promptBody } : {}),
           ...(priorAttempt ? { priorAttempt } : {}) });
+        const warm = !remote && !previous ? await this.warmPool.claim(task.projectId, task.repoPath, name, baseCommit) : undefined;
+        if (warm) {
+          execution.worktreePath = warm;
+          this.state.recordExecution(task.taskId, execution, { ...credentials, nowMs: this.clock() });
+        }
         worker = await orca.startWorker({
           taskId: task.taskId, fencingToken: plan.task.fencingToken, agent: plan.provider,
           ...(plan.model ? { model: plan.model } : {}), ...(plan.effort ? { effort: plan.effort } : {}),
-          repo, worktree: 'new-top-level', name, baseBranch, setup: 'skip',
+          ...(warm ? { worktree: 'path:' + warm.replaceAll('\\', '/') }
+            : { repo, worktree: 'new-top-level', name, baseBranch, setup: 'skip' as const }),
           startTimeoutMs: this.workerStartTimeoutMs,
           taskTitle: `${task.title} [${task.taskId}]`.slice(0, 200), spec: brief, keepOpen: true,
           onEffortFallback: (effort, rejection) => {
@@ -1257,6 +1276,9 @@ export class Autopilot {
         throw new Error('Orca did not create an isolated host worktree');
       }
       const worktreePath = workspace.includes('::') ? workspace.slice(workspace.indexOf('::') + 2) : workspace;
+      if (execution.worktreePath && resolve(execution.worktreePath) !== resolve(worktreePath)) {
+        throw new Error('Unexpected warm worktree in dispatch receipt');
+      }
       if (!worktreePath.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(worktreePath)) throw new Error('Orca did not report the worker worktree path');
       const branch = remote ? await orca.worktreeBranch!('id:' + workspace) : await withKernelGit(this.options.tempRoot, async (git) =>
         (await git.run(worktreePath, ['symbolic-ref', '--short', 'HEAD'])).trim()).catch(() => fallbackBranchName);
@@ -1365,6 +1387,8 @@ export class Autopilot {
         worktree: worktreeSelector, startTimeoutMs: this.workerStartTimeoutMs, keepOpen: true,
         taskTitle: `${task.title} [${task.taskId}]`.slice(0, 200),
         spec: [
+          ...(spec.executionProfile === 'readonly_fast'
+            ? ['只读排查，禁止更改文件、配置或外部状态。直接给出简短结论和关键证据，无需长篇报告或扩展调研。'] : []),
           spec.goal,
           ...(spec.ownerVerbatim ? [`## Owner verbatim request\n${spec.ownerVerbatim}`] : []),
           ...(spec.attachments?.length ? [`## Attached reference files\n${spec.attachments.join('\n')}`] : []),
@@ -1432,7 +1456,7 @@ export class Autopilot {
           startError: message(error),
           outcomeUnknown: true,
           effort: plan.effort ?? null,
-          worktreeName: `ak-${slug(task.taskId)}-${plan.task.fencingToken}`,
+          worktreeName: execution.worktreePath ? basename(execution.worktreePath) : `ak-${slug(task.taskId)}-${plan.task.fencingToken}`,
         } }, credentials);
       return;
     }

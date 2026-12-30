@@ -3,11 +3,11 @@ import type { VerifyProfile } from '../verify/contract.js';
 import { isRepoPath } from '../verify/git.js';
 import { hasTestFileName } from '../verify/new-test-runners.js';
 import { isReferencePath, isTestPath, sensitivePaths } from '../verify/protected-tests.js';
-import { DEFAULT_POLICY, matchRiskPaths, type MatchRiskPathsOptions } from './policy.js';
+import { DEFAULT_POLICY, matchRiskPaths, microEnabled, type MatchRiskPathsOptions } from './policy.js';
 
 export type ReviewDepth = 'bypass' | 'light' | 'full';
 export type BlastRadius = {
-  tier: 'L0_docs' | 'L1_fast' | 'L2_full';
+  tier: 'L0_docs' | 'L1_micro' | 'L1_fast' | 'L2_full';
   effectiveVerifyProfile: VerifyProfile | 'docs_only';
   reviewDepth: ReviewDepth;
   reasons: string[];
@@ -23,6 +23,9 @@ export interface BlastRadiusInput extends MatchRiskPathsOptions {
   forceFullVerify?: boolean;
   protectedEdit?: boolean;
   allowDocsOnly?: boolean;
+  allowMicro?: boolean;
+  protectedPaths?: readonly string[];
+  addedTests?: readonly string[];
 }
 
 const buildInput = /(?:^|\/)(?:package\.json|(?:pnpm|package)-lock\..+|pnpm-workspace\.ya?ml|npm-shrinkwrap\.json|\.npmrc|\.pnpmrc|\.yarnrc(?:\.yml)?|[^/]+\.lock|bun\.lockb|[tj]sconfig[^/]*\.json|(?:vite|webpack|rollup|babel|next)\.config\.[^/]+|makefile|dockerfile(?:\.[^/]+)?|cmakelists\.txt|(?:requirements|constraints)(?:-[^/]+)?\.txt|pyproject\.toml|pom\.xml|(?:build|settings)\.gradle(?:\.kts)?|gradle\.properties|go\.(?:mod|sum)|cargo\.toml)$/i;
@@ -63,6 +66,14 @@ export function classifyBlastRadius(input: BlastRadiusInput): BlastRadius {
   }
   if (input.allowDocsOnly !== false && changedPaths.every(nonRuntime)) {
     return { tier: 'L0_docs', effectiveVerifyProfile: 'docs_only', reviewDepth: 'bypass', reasons: ['docs_only'] };
+  }
+  const { maxFiles, maxLines } = policy.microFast;
+  if (input.allowMicro !== false && microEnabled(policy, input.projectId)
+    && changedPaths.length <= maxFiles && changedLines <= maxLines
+    && changedPaths.every(path => isRepoPath(path) && (!isTestPath(path) || input.addedTests?.includes(path)))
+    && !matchRiskPaths(changedPaths, { ...input, excludePaths: [], ignoreTestPaths: false,
+      contractRiskPaths: [...(input.contractRiskPaths ?? []), ...(input.protectedPaths ?? [])] }).length) {
+    return { tier: 'L1_micro', effectiveVerifyProfile: 'fast', reviewDepth: 'bypass', reasons: ['micro_fast_policy'] };
   }
   const intermediate = input.waveRole === 'intermediate';
   return { tier: 'L1_fast', effectiveVerifyProfile: 'fast',

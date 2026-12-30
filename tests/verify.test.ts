@@ -2353,3 +2353,80 @@ test('ADR-23 same-commit and non-ancestor re-reviews use the baseline diff', asy
     assert.equal(result.evidence.review.status, 'approved');
   }
 });
+test('ADR-25 micro gate checks limits, project, risk, protected files and every mandatory full route', async () => {
+  const { classifyBlastRadius } = await import('../src/policy/blast-radius.js');
+  const policy = parsePolicy({ microFast: { enabled: true, projects: ['demo'] }, riskPaths: ['private'] });
+  const boundary = { policy, changedPaths: ['a.ts', 'b.ts', 'c.ts'], changedLines: 80, projectId: 'demo' };
+  assert.deepEqual(classifyBlastRadius(boundary), {
+    tier: 'L1_micro', effectiveVerifyProfile: 'fast', reviewDepth: 'bypass', reasons: ['micro_fast_policy'],
+  });
+  for (const extra of [{ changedLines: 81 }, { changedPaths: ['a.ts','b.ts','c.ts','d.ts'] },
+    { projectId: 'other' }, { policy: createDefaultPolicy() }, { changedPaths: ['a.test.ts'] }, { protectedPaths: ['a.ts'] }]) {
+    assert.equal(classifyBlastRadius({ ...boundary, ...extra }).tier, 'L1_fast');
+  }
+  for (const extra of [{ forceFullVerify: true }, { waveRole: 'join' as const }, { workflowMode: 'v2_guarded' as const },
+    { changedPaths: ['private/x.ts'] }, { alwaysFullPaths: ['b.ts'] }, { protectedEdit: true }]) {
+    assert.equal(classifyBlastRadius({ ...boundary, ...extra }).tier, 'L2_full');
+  }
+});
+
+test('ADR-25 real diff selects only matched micro checks and restores review past the line cap', async t => {
+  const f = gitFixture(t);
+  const head = f.commit({ 'src/greet.cjs': legalSource });
+  const commands = [
+    { file: process.execPath, args: ['-e','process.exit(1)'] },
+    { file: process.execPath, whenPaths: ['other'], args: ['-e','process.exit(1)'] },
+    { file: process.execPath, args: ['-e','process.exit(1)'], fastArgs: ['tests/greet.test.cjs'] },
+  ];
+  const verify = (maxLines: number) => verifyCommit(f.request(head, {
+    contract: { commands }, projectId: 'demo', policy: parsePolicy({ microFast: { enabled: true, maxLines } }),
+  }));
+  const fast = await verify(2);
+  assert.equal(fast.verdict, 'verified', JSON.stringify(fast.evidence));
+  assert.equal(fast.evidence.tier, 'L1_micro');
+  assert.equal(fast.evidence.reviewBypassReason, 'micro_fast_policy');
+  assert.deepEqual(fast.evidence.commands.map(c => Boolean(c.skipped)), [true,true,false]);
+  const overflow = await verify(1);
+  assert.equal(overflow.evidence.tier, 'L1_fast');
+  assert.equal(overflow.evidence.reviewDepth, 'light');
+  assert.equal(overflow.verdict, 'falsified');
+});
+
+test('ADR-25 warm pool reserves once, resets to exact commit, refills and falls back for dirty or mismatched slots', async t => {
+  const { WarmWorktreePool } = await import('../src/worktree/warm-pool.js');
+  const f = gitFixture(t);
+  // The fixture's git helper uses LF, including when checking the tree before removal.
+  f.git('config', 'core.autocrlf', 'false');
+  const head = f.commit({ 'src/greet.cjs': legalSource });
+  const pool = new WarmWorktreePool(f.scratch);
+  const projects = [{ id: 'demo', repo: f.repo, defaultBranch: 'main' }];
+  const policy = parsePolicy({ warmWorktreePool: { enabled: true, maxPerProject: 1, projects: { demo: { size: 2 } } } });
+  const claim = (name: string) => pool.claim('demo', f.repo, name, f.baseCommit);
+  try {
+    pool.maintain(createDefaultPolicy().warmWorktreePool, projects);
+    assert.equal(await claim('disabled'), undefined);
+    pool.maintain(policy.warmWorktreePool, projects);
+    assert.equal(await claim('empty'), undefined);
+    await pool.idle();
+    assert.equal(await pool.claim('demo', f.scratch, 'other', head), undefined);
+    const [hit, miss] = await Promise.all([claim('first'), claim('second')]);
+    assert.ok(hit);
+    assert.equal(miss, undefined);
+    assert.equal(f.git('-C', hit, 'rev-parse', 'HEAD'), f.baseCommit);
+    assert.equal(f.git('-C', hit, 'branch', '--show-current'), 'first');
+    assert.equal(f.git('-C', hit, 'status', '--porcelain'), '');
+    assert.equal(f.git('rev-parse', 'HEAD'), head);
+    f.git('worktree', 'remove', hit);
+    await pool.idle();
+    const root = join(f.scratch, 'kernel-warm');
+    assert.equal(readdirSync(root).length, 1);
+    const dirty = join(root, readdirSync(root)[0]!);
+    writeFileSync(join(dirty, 'untracked'), 'preserved');
+    assert.equal(await claim('dirty'), undefined);
+    await pool.idle();
+    assert.equal(readFileSync(join(dirty, 'untracked'), 'utf8'), 'preserved');
+    const replacement = await claim('replacement');
+    assert.ok(replacement);
+    f.git('worktree', 'remove', replacement);
+  } finally { await pool.close(); }
+});

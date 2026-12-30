@@ -2897,3 +2897,58 @@ test('ADR-23 full review skips same-provider fallback and retains the actual una
   assert.equal(evidence.reviewDepth, 'full');
   assert.match(evidence.review.summary, /Reviewer offline/);
 });
+test('ADR-25 readonly_fast prefers fast settings, falls back through regular providers and dispatches a concise scratch brief', async t => {
+  const f = fixture(t);
+  const spec = parseTaskSpec({ executionProfile: 'readonly_fast', kind: 'research' }, 'inspect');
+  assert.deepEqual(chooseRoute(spec, null).route, {
+    provider: 'antigravity', model: 'gemini-helium', effort: 'medium', source: 'default',
+  });
+  const fallback = chooseRoute(spec, null, { fallbackProviders: ['backup'],
+    availability: provider => ({ allowed: provider === 'backup', reason: 'unavailable' }) });
+  assert.equal(fallback.route?.provider, 'backup');
+  assert.deepEqual(fallback.blocked.map(row => row.provider), ['antigravity', 'codex']);
+  assert.throws(() => f.service.enqueueTask({ title: 'bad', spec: { executionProfile: 'invalid' } }), /executionProfile/);
+  const modelSettingsPath = join(f.root, 'model-config.json');
+  const normal = { agent: 'codex', model: 'regular' };
+  writeFileSync(modelSettingsPath, JSON.stringify({ roles: { backend: normal, frontend: normal,
+    fast: { agent: 'claude', model: 'quick', effort: 'low' } } }));
+  f.service.enqueueTask({ id: 'read', title: 'inspect', spec });
+  const pilot = f.make(f.orca, { projectIds: ['adhoc'], scratchRoot: f.root, modelSettingsPath,
+    localEnvironment: process.platform === 'win32' ? 'win-native' : 'wsl-local' });
+  assert.deepEqual((await pass(pilot)).dispatched, ['read']);
+  const start = f.orca.starts[0]!;
+  assert.deepEqual([start.agent, start.model, start.effort], ['claude', 'quick', 'low']);
+  assert.match(start.spec!, /只读.*关键证据/);
+  f.orca.post('ctx_1', 'worker_done', 'report');
+  await pass(pilot);
+  assert.equal(f.status('read').status, 'done');
+  assert.equal(f.orca.starts.length, 1);
+  await pilot.stop();
+});
+test('ADR-25 dispatch uses the checked-out warm path and falls back to new-top-level outside the pilot', async t => {
+  const f = fixture(t);
+  const policyStore = new PolicyStore(undefined, parsePolicy({ warmWorktreePool: { enabled: true, projects: { p1: { size: 1 } } } }));
+  class WarmOrca extends FakeOrca {
+    override async startWorker(request: WorkerStartRequest): Promise<OrcaWorkerHandle> {
+      if (!request.worktree?.startsWith('path:')) return super.startWorker(request);
+      this.starts.push(request);
+      const path = request.worktree.slice(5);
+      assert.equal(git(path, 'rev-parse', 'HEAD'), f.baseCommit);
+      assert.equal(git(path, 'branch', '--show-current'), 'ak-warm-1');
+      return { dispatchId: 'warm', runId: 'run', requestId: undefined, terminalHandle: undefined,
+        worktree: 'repo-1::' + path, state: 'ready' };
+    }
+  }
+  const orca = new WarmOrca(f.repo, f.root);
+  const pilot = f.make(orca, { policyStore });
+  try {
+    await pass(pilot);
+    f.enqueue('warm');
+    f.enqueue('cold', 'p2');
+    await pass(pilot);
+    assert.equal(f.status('warm').status, 'running');
+    assert.equal(f.status('cold').status, 'running');
+    assert.match(orca.starts.find(r => r.taskId === 'warm')!.worktree!, /^path:/);
+    assert.equal(orca.starts.find(r => r.taskId === 'cold')!.worktree, 'new-top-level');
+  } finally { await pilot.stop(); }
+});

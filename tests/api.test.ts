@@ -1198,3 +1198,145 @@ test('single and bulk replay reject invalid current destinations before mutating
   assert.equal((await post('/api/outbox/replay', { useCurrentTarget: false })).body.replayed, 1);
   assert.deepEqual(ledger.outbox.list(['pending'], 10).map(row => row.target), ['bot:demo', 'bot:demo']);
 });
+async function awaitIntake(port: number, id: string, status: string) {
+  const until = Date.now() + 3000;
+  for (;;) {
+    const result = await http(port, '/api/intake/' + id, { headers: auth });
+    if (result.body.thread?.status === status) return result.body;
+    if (Date.now() >= until) assert.fail(JSON.stringify(result.body));
+    await delay(10);
+  }
+}
+
+test('ADR-25 accepts concurrent intake while eight classifiers are suspended and ignores stale answers', async t => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let calls = 0;
+  const { port, ledger } = await fixture(t, { classifier: async context => {
+    calls++;
+    assert.ok(context.recentMessages.length <= 20);
+    assert.equal(context.digest.online, true);
+    await gate;
+    return 'readonly_fast';
+  } });
+  const receive = (text: string, threadId?: string) => http(port, '/api/intake', { method: 'POST', headers: auth, body: { text, threadId } });
+  assert.equal((await http(port, '/api/intake')).status, 401);
+  assert.equal((await http(port, '/api/intake/stream')).status, 401);
+  assert.equal((await http(port, '/api/digest')).status, 401);
+  assert.equal((await receive(' ')).status, 400);
+  const all = await Promise.all(Array.from({ length: 12 }, (_, i) => receive('question ' + i)));
+  for (const { status, body } of all) {
+    assert.equal(status, 202);
+    assert.equal(body.thread.status, 'received');
+    assert.equal(body.message.role, 'user');
+  }
+  assert.equal(new Set(all.map(r => r.body.thread.id)).size, 12);
+  for (let i = 0; calls < 8 && i < 100; i++) await delay(5);
+  assert.equal(calls, 8);
+  const busy = (await http(port, '/api/intake?status=triaging', { headers: auth })).body.threads;
+  assert.equal(busy.length, 8);
+  await receive('查看进度', busy[0].id);
+  release();
+  const complete = await awaitIntake(port, busy[0].id, 'done');
+  assert.equal(complete.thread.lane, 'instant');
+  assert.equal(complete.messages.length, 3);
+  for (const r of all) if (r.body.thread.id !== busy[0].id) await awaitIntake(port, r.body.thread.id, 'running');
+  assert.equal(ledger.db.prepare('SELECT count(*) AS n FROM tasks').get()?.n, 11);
+});
+
+test('ADR-25 coalesces pending source messages, steers active work, streams committed replies and reopens', async t => {
+  const sent: string[] = [];
+  const { port, ledger } = await fixture(t, { hooks: { deliverSteer: async request => {
+    sent.push(request.mode + ' ' + request.message);
+    return { delivered: true };
+  } } });
+  const client = request({ host: 'localhost', family: 4, port, path: '/api/intake/stream', headers: auth });
+  client.end();
+  const [res] = await once(client, 'response');
+  assert.match(res.headers['content-type'], /^text\/event-stream/);
+  let stream = '';
+  res.on('data', (chunk: Buffer) => { stream += chunk.toString(); });
+  const post = (body: object, path = '/api/intake') => http(port, path, { method: 'POST', headers: auth, body });
+  const first = await post({ text: '排查日志', coalesceWindowMs: 150, attachments: ['a.log'] });
+  const id = first.body.thread.id;
+  const second = await post({ text: '关注超时', coalesceWindowMs: 150 });
+  assert.equal(second.body.thread.id, id);
+  assert.equal(second.body.coalesced, true);
+  const other = await post({ text: '待办', source: 'mobile', coalesceWindowMs: 150 });
+  assert.notEqual(other.body.thread.id, id);
+  const { thread } = await awaitIntake(port, id, 'running');
+  assert.equal(thread.taskStatus, 'queued');
+  const taskId = thread.linkedTaskId;
+  const task = ledger.db.prepare('SELECT project_id,spec_json FROM tasks WHERE id=?').get(taskId)!;
+  const spec = JSON.parse(String(task.spec_json));
+  assert.equal(task.project_id, 'adhoc');
+  assert.deepEqual([spec.workflowMode, spec.verifyProfile, spec.executionProfile, spec.workspaceKind],
+    ['v0_direct','fast','readonly_fast','scratch']);
+  assert.match(spec.goal, /关注超时/);
+  assert.deepEqual(spec.attachments, ['a.log']);
+  const state = new TaskStateMachine(ledger);
+  const { fencingToken } = state.claimTask(taskId, 'owner', 60_000, Date.now());
+  const lease = { ownerId: 'owner', fencingToken };
+  const append = '/api/intake/' + id + '/append';
+  assert.equal((await post({ text: '补充' }, append)).status, 202);
+  assert.equal(ledger.db.prepare("SELECT count(*) AS n FROM signals WHERE kind='steer'").get()?.n, 1);
+  state.recordExecution(taskId, { id: 'dispatch', provider: 'fixture', dispatchId: 'live', status: 'running', startedAt: Date.now() }, lease);
+  state.transitionTask(taskId, 'running', lease);
+  await post({ text: '第二条', attachments: ['b.log'] }, append);
+  assert.deepEqual(sent, ['steer 第二条\nb.log']);
+  ledger.appendEvent({ entityType: 'decision', entityId: 'd', taskId, eventType: 'decision.opened', payload: { title: '确认范围' } });
+  const waiting = await awaitIntake(port, id, 'running');
+  assert.match(waiting.thread.summaryMd, /确认范围/);
+  state.completeDirectTask(taskId, { ...lease, summary: { report: '已定位' } });
+  const closed = await awaitIntake(port, id, 'done');
+  assert.equal(closed.thread.summaryMd, '已定位');
+  assert.equal(closed.messages.filter((m: { content: string }) => m.content === '已定位').length, 1);
+  assert.ok(closed.thread.finishedAt);
+  assert.equal((await post({ text: '再看日志' }, append)).body.thread.status, 'triaging');
+  const next = await awaitIntake(port, id, 'running');
+  assert.notEqual(next.thread.linkedTaskId, taskId);
+  assert.match(String(ledger.db.prepare('SELECT spec_json FROM tasks WHERE id=?').get(next.thread.linkedTaskId)?.spec_json), /已定位/);
+  state.forceCancelTask(next.thread.linkedTaskId, { reason: 'cancelled', receipt: {
+    terminatedPids: [], indexLockCleaned: false, worktreePreserved: true, elapsedMs: 0,
+  } });
+  await awaitIntake(port, id, 'failed');
+  for (let i = 0; !stream.includes('event: intake.failed') && i < 100; i++) await delay(5);
+  for (const event of ['created','updated','completed','failed']) assert.ok(stream.includes('event: intake.' + event));
+  client.destroy();
+});
+
+test('ADR-25 digest filters live SQLite state, caps history and exposes MCP intake tools and guarded routing', async t => {
+  const { port, ledger, api } = await fixture(t);
+  const service = new KernelApiService(ledger);
+  service.registerProject({ id: 'sample', name: '示例项目', repoPath: process.cwd(), verifyCommand: 'test' });
+  api.policyStore.update({ microFast: { enabled: true, projects: ['sample'] } });
+  const state = new TaskStateMachine(ledger);
+  for (let i = 0; i < 31; i++) {
+    service.enqueueTask({ id: String(i), projectId: 'sample', title: 'history' });
+    state.completeDirectTask(String(i));
+  }
+  service.enqueueTask({ title: 'other' });
+  const rpc = async (name: string, args: unknown) => {
+    const result = await http(port, '/mcp', { headers: auth, method: 'POST', body: {
+      jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args },
+    } });
+    return JSON.parse(result.body.result.content[0].text);
+  };
+  assert.equal((await rpc('kernel_digest', {})).recentFinished.length, 8);
+  const input = await rpc('intake_message', { text: '示例项目修改一处文案' });
+  assert.equal((await awaitIntake(port, input.thread.id, 'running')).thread.lane, 'micro_code');
+  assert.equal((await rpc('list_intake', { threadId: input.thread.id })).thread.projectId, 'sample');
+  const guarded = await rpc('intake_message', { text: '重构并发版', projectId: 'sample' });
+  const job = (await awaitIntake(port, guarded.thread.id, 'running')).thread;
+  assert.equal(job.lane, 'guarded');
+  assert.equal(ledger.db.prepare("SELECT json_extract(spec_json,'$.workflowMode') AS mode FROM tasks WHERE id=?")
+    .get(job.linkedTaskId)?.mode, 'v2_guarded');
+  const result = (await http(port, '/api/digest?project=sample&recent=100', { headers: auth })).body;
+  assert.equal(result.counts.done, 31);
+  assert.equal(result.activeTasks.length, 2);
+  assert.equal(result.activeIntakeThreads.length, 2);
+  assert.equal(result.recentFinished.length, 30);
+  assert.equal(result.status, 'ok');
+  const instant = await rpc('intake_message', { text: '当前进度？', projectId: 'sample' });
+  assert.match((await awaitIntake(port, instant.thread.id, 'done')).thread.summaryMd, /2 项未结任务/);
+});

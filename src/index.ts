@@ -183,3 +183,5 @@ export type {
   StepUsageView, TaskUsageReport, TaskUsageTotals, TopTaskUsage, UsageAnalyticsFilter,
   UsageAnalyticsReport, UsageAnalyticsSummary, UsageAnomaly, UsageSource,
 } from './telemetry/step-usage.js';
+export type { IntakeClassifier, IntakeContext, IntakeLane, IntakeMessage } from './intake/classifier.js';
+export { IntakeGateway, type IntakeOptions } from './intake/gateway.js';

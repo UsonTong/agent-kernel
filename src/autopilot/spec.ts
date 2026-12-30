@@ -22,6 +22,7 @@ export interface TaskSpec {
   model?: string;
   effort?: string;
   verifyProfile: VerifyProfile;
+  executionProfile?: 'standard' | 'readonly_fast';
   forceFullVerify?: boolean;
   waveRole?: 'intermediate' | 'join';
   allowNoRepoChanges?: true;
@@ -35,7 +36,8 @@ export interface TaskSpec {
 
 export function allowsReadOnlyDelivery(spec: TaskSpec): boolean {
   return spec.waveRole !== 'join' &&
-    (spec.kind === 'research' || (spec.workflowMode === 'v0_direct' && spec.allowNoRepoChanges === true));
+    (spec.executionProfile === 'readonly_fast' || spec.kind === 'research'
+      || (spec.workflowMode === 'v0_direct' && spec.allowNoRepoChanges === true));
 }
 
 const routeToken = /^[A-Za-z0-9][\w.:/@+-]{0,99}$/;
@@ -150,6 +152,8 @@ export function parseTaskSpec(spec: JsonValue, title: string): TaskSpec {
     ...(model ? { model } : {}),
     ...(effort ? { effort } : {}),
     verifyProfile,
+    ...(data.executionProfile === 'readonly_fast' || data.executionProfile === 'standard'
+      ? { executionProfile: data.executionProfile } : {}),
     ...(typeof data.forceFullVerify === 'boolean' ? { forceFullVerify: data.forceFullVerify } : {}),
     ...(waveRole ? { waveRole } : {}),
     ...(data.readOnly === true && data.allowNoRepoChanges === true ? { allowNoRepoChanges: true } : {}),

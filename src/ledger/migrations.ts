@@ -398,6 +398,30 @@ export const migrations: readonly Migration[] = [
       DROP TABLE notification_outbox_v8;
     `,
   },
+  {
+    version: 10,
+    sql: `
+      CREATE TABLE IF NOT EXISTS intake_threads (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, project_id TEXT,
+        lane TEXT NOT NULL CHECK(lane IN ('instant','readonly_fast','micro_code','guarded')),
+        status TEXT NOT NULL CHECK(status IN ('received','triaging','running','done','failed')),
+        raw_text TEXT NOT NULL, attachments_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(attachments_json)),
+        linked_task_id TEXT, summary_md TEXT, error_text TEXT, source TEXT NOT NULL DEFAULT 'workbench',
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS intake_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        thread_id TEXT NOT NULL REFERENCES intake_threads(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK(role IN ('user','assistant','system')), content TEXT NOT NULL,
+        attachments_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(attachments_json)),
+        source TEXT NOT NULL DEFAULT 'workbench', created_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS intake_updated ON intake_threads(updated_at DESC);
+      CREATE INDEX IF NOT EXISTS intake_link ON intake_threads(linked_task_id);
+      CREATE INDEX IF NOT EXISTS intake_history ON intake_messages(thread_id,id);
+      CREATE INDEX IF NOT EXISTS intake_received ON intake_threads(source,updated_at DESC) WHERE status='received';
+    `,
+  },
 ] as const;
 
 export function migrate(database: DatabaseSync): void {
@@ -432,6 +456,7 @@ export function migrate(database: DatabaseSync): void {
     }
     const taskColumns = database.prepare('PRAGMA table_info(tasks)').all().map((column) => column.name);
     if (!taskColumns.length) return;
+    database.exec('CREATE INDEX IF NOT EXISTS digest_tasks ON tasks(status,updated_at DESC)');
     if (!taskColumns.includes('fanout_parent_id')) {
       database.exec('ALTER TABLE tasks ADD COLUMN fanout_parent_id TEXT REFERENCES tasks(id)');
     }

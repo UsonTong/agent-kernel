@@ -1,4 +1,5 @@
 import { apiError, object, stringField, type KernelApiService } from './service.js';
+import type { IntakeGateway } from '../intake/gateway.js';
 
 const versions = ['2025-06-18', '2025-03-26'];
 const str = { type: 'string' };
@@ -9,7 +10,7 @@ const laneFields = {
   demoteActiveExpress: { type: 'boolean' },
 };
 
-function tools(service: KernelApiService) {
+function tools(service: KernelApiService, intake: IntakeGateway) {
   function tool(description: string, properties: Record<string, object>, required: string[], call: (a: Record<string, unknown>) => unknown | Promise<unknown>) {
     return { description, inputSchema: { type: 'object', properties, required }, call };
   }
@@ -18,6 +19,12 @@ function tools(service: KernelApiService) {
     (a) => service.reprioritizeTask(stringField(a, 'taskId'), a));
   return new Map(Object.entries({
     kernel_status: tool('Read kernel health and counts', {}, [], () => service.health()),
+    kernel_digest: tool('Read queue, decisions and active intake threads', { project: str, recent: num }, [], a => intake.digest(a)),
+    intake_message: tool('Receive a message or append to a thread', {
+      text: str, attachments: { type: 'array', items: str }, projectId: str, source: str, threadId: str, coalesceWindowMs: num,
+    }, ['text'], a => intake.receive(a)),
+    list_intake: tool('List intake threads or read one conversation', { limit: num, status: str, threadId: str }, [],
+      a => a.threadId === undefined ? intake.list(a) : intake.detail(stringField(a, 'threadId', 200))),
     get_policy: tool('Read the active declarative permission policy', {}, [], () => service.getPolicy()),
     update_policy: tool('Validate and update the declarative permission policy with an audit event', {
       version: num,
@@ -27,7 +34,7 @@ function tools(service: KernelApiService) {
       hardDeny: { type: 'array', items: str },
       riskPaths: { type: 'array', items: str },
       projectRiskPaths: obj,
-      blastRadius: obj, reviewPolicy: obj,
+      blastRadius: obj, reviewPolicy: obj, microFast: obj, warmWorktreePool: obj,
       sessionGrants: { type: 'array', items: obj },
       policy: obj,
       reason: str,
@@ -150,8 +157,8 @@ export function rpcError(id: string | number | null, code: number, message: stri
   return { jsonrpc: '2.0', id, error: { code, message } };
 }
 
-export function createMcpHandler(service: KernelApiService) {
-  const available = tools(service);
+export function createMcpHandler(service: KernelApiService, intake: IntakeGateway) {
+  const available = tools(service, intake);
   return async (body: unknown): Promise<{ status: number; body?: object }> => {
     if (!body || typeof body !== 'object' || Array.isArray(body)) return { status: 400, body: rpcError(null, -32600, 'Invalid Request') };
     const request = body as Record<string, unknown>;

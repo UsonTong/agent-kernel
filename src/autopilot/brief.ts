@@ -46,6 +46,11 @@ function bullets(items: readonly string[], empty: string): string {
 /** The kernel's dispatch text. It never contains ledger paths, tokens or fingerprints. */
 export function buildWorkerBrief(input: WorkerBriefInput): string {
   const { contract, spec } = input;
+  if (spec.executionProfile === 'readonly_fast') {
+    return [cardLanguage, '只读排查，禁止修改文件、配置或外部状态。直接返回简短结论和关键证据，避免长篇报告。',
+      input.title, spec.goal, ...(spec.attachments ?? []), ...spec.acceptance, ...spec.constraints,
+      ...(input.projectRules ?? []), input.workflowPrompt, input.priorAttempt].filter(Boolean).join('\n');
+  }
   const known = contract.commands.flatMap((command) => command.knownVitestFailures ?? command.nodeTestBaseline?.failures ?? []);
   const sections = [
     cardLanguage,

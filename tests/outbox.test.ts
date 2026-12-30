@@ -394,7 +394,7 @@ test('v8 snapshot upgrades twice without losing pending, claimed, dead or delive
   for (let i = 0; i < 2; i++) {
     const upgraded = new Ledger(snapshot, undefined, env);
     try {
-      assert.equal(upgraded.db.prepare('SELECT max(version) AS v FROM schema_migrations').get()?.v, 9);
+      assert.equal(upgraded.db.prepare('SELECT max(version) AS v FROM schema_migrations').get()?.v, 10);
       assert.deepEqual(upgraded.db.prepare('SELECT * FROM notification_outbox ORDER BY id').all().map(r => ({ ...r })),
         original.map(r => ({ ...r, superseded_reason: null })));
       assert.equal(upgraded.db.prepare("SELECT seq FROM sqlite_sequence WHERE name='notification_outbox'").get()?.seq, 99);

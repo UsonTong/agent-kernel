@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { vacuumInto, type BackupVerification } from './backup.js';
 import { appendEvent, queryEvents, type EventInput, type EventQuery, type LedgerEvent } from './events.js';
 import { migrate } from './migrations.js';
-import { writeTransaction } from './transaction.js';
+import { afterCommit, writeTransaction } from './transaction.js';
 import { OutboxStore, notificationType } from '../outbox/store.js';
 
 const busyTimeoutMs = 5000;
@@ -59,6 +59,12 @@ export class Ledger {
   readonly db: DatabaseSync;
   readonly docsDir: string;
   readonly outbox: OutboxStore;
+  private readonly listeners = new Set<(event: LedgerEvent) => void>();
+
+  onCommittedEvent(listener: (event: LedgerEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
 
   constructor(path: string, docsDir?: string, env: NodeJS.ProcessEnv = process.env) {
     const isMemory = isMemoryDatabasePath(path);
@@ -92,10 +98,13 @@ export class Ledger {
 
   appendEvent(input: EventInput): LedgerEvent {
     const type = this.outbox.enabled && notificationType(input);
-    if (!type) return appendEvent(this.db, input);
+    if (!type && !this.listeners.size) return appendEvent(this.db, input);
     return writeTransaction(this.db, () => {
       const event = appendEvent(this.db, input);
-      this.outbox.enqueue(event, type);
+      if (type) this.outbox.enqueue(event, type);
+      if (this.listeners.size) afterCommit(this.db, () => {
+        for (const listener of this.listeners) listener(event);
+      });
       return event;
     });
   }

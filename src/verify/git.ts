@@ -174,16 +174,18 @@ export class VerificationGit {
   }
 
   /** NUL records preserve arbitrary paths. Count both sides of renames, as in the protected tree comparison. */
-  async diffStats(base: string, head: string): Promise<{ paths: string[]; lines: number }> {
+  async diffStats(base: string, head: string): Promise<{ paths: string[]; lines: number; binary: boolean }> {
     const output = await this.run(['diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', `${base}..${head}`, '--']);
     let lines = 0;
+    let binary = false;
     const paths = decoder.decode(output).split('\0').filter(Boolean).map(record => {
       const match = /^(\d+|-)\t(\d+|-)\t([\s\S]+)$/.exec(record);
       if (!match) throw new Error('Invalid Git numstat record');
       if (match[1] !== '-') lines += Number(match[1]) + Number(match[2]);
+      else binary = true;
       return match[3]!;
     });
-    return { paths, lines };
+    return { paths, lines, binary };
   }
 
   async changedTestCandidates(base: string, head: string): Promise<string[]> {

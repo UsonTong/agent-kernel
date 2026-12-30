@@ -370,6 +370,7 @@ function parallelMax(): number {
 }
 
 export interface CleanCommandScope {
+  micro?: boolean;
   changedPaths: readonly string[];
   alwaysFullPaths?: readonly string[];
   forceFull?: boolean;
@@ -430,6 +431,9 @@ function commandSkips(commands: readonly VerificationCommand[], newTests: Readon
   const skips = commands.map((command, index) => {
     if (index >= (scope.contractCommandCount ?? commands.length)) return undefined;
     const whenPaths = commandPaths(command);
+    if (scope.micro && !whenPaths && !command.fastArgs && !isSnapshotInstall(command)) {
+      return 'Micro verification requires fastArgs or a matching path scope';
+    }
     if (whenPaths && !shouldRunCommand({ whenPaths }, scope.changedPaths, newTests, scope.alwaysFullPaths)) {
       return `Scoped skip: no changed paths matched whenPaths (${whenPaths.join(', ')})`;
     }
@@ -784,7 +788,17 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
       workflowMode: workflowDecision.effectiveMode, verifyProfile,
       forceFullVerify: request.forceFullVerify === true, protectedEdit: usedGrant,
       allowDocsOnly: safeRegularDiff && !protectedFiles.addedTests.length,
+      allowMicro: safeRegularDiff && !stats.binary && !request.previousReview && !blocked.length,
+      protectedPaths: contract.protectedPaths ?? [], addedTests: protectedFiles.addedTests,
     });
+    if (route.tier === 'L1_micro') {
+      const skips = commandSkips(contract.commands, new Set(protectedFiles.addedTests), { changedPaths: changed, micro: true });
+      if (!contract.commands.some((command, i) => !skips[i] && !isSnapshotInstall(command))) {
+        route.tier = 'L1_fast';
+        route.reviewDepth = policy.reviewPolicy.standaloneDepth;
+        route.reasons = ['no_matching_micro_command'];
+      }
+    }
     const forceFull = route.tier === 'L2_full';
     if (legacy && !forceFull && workflowDecision.requiresCrossModelReview) route.reviewDepth = 'light';
     if (request.previousReview && route.reviewDepth === 'bypass') {
@@ -853,6 +867,7 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
       const allCommands = [...withEntryCoverage(selected, protectedFiles.appendedFiles),
         ...runnerCommands.map(command => resolveCommandArgs(command, base))];
       const scope: CleanCommandScope = {
+        micro: route.tier === 'L1_micro',
         changedPaths: changed,
         ...(contract.alwaysFullPaths ? { alwaysFullPaths: contract.alwaysFullPaths } : {}),
         ...(forceFull ? { forceFull: true } : {}),
@@ -937,7 +952,8 @@ export async function verifyCommit(request: VerifyCommitRequest): Promise<Verifi
 
     current = 'cross_model_review';
     if (route.reviewDepth === 'bypass') {
-      const reason = docsOnly ? 'docs_only' : fastIntermediate ? 'intermediate' : legacy ? 'legacy_fast' : 'standalone_policy';
+      const reason = route.tier === 'L1_micro' ? 'micro_fast_policy'
+        : docsOnly ? 'docs_only' : fastIntermediate ? 'intermediate' : legacy ? 'legacy_fast' : 'standalone_policy';
       evidence.reviewBypassReason = evidence.review.reviewBypassReason = reason;
       const fastDetail = docsOnly ? 'Docs-only fast path: review bypassed' : fastIntermediate ? 'Intermediate wave: deterministic gates passed. Final join runs cross-model review.'
         : requestedWorkflowMode === 'v0_direct'

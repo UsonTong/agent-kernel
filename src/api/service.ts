@@ -127,7 +127,7 @@ function taskDagFields(status: unknown, dependency?: DagDependencyStatus): {
   };
 }
 
-function validateAttachmentsInput(value: unknown): string[] | undefined {
+export function validateAttachmentsInput(value: unknown): string[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value) || value.length > MAX_ATTACHMENTS) {
     throw new ApiError(400, 'Invalid attachments');
@@ -1043,6 +1043,11 @@ export class KernelApiService {
     }
     if (rawSpec !== null && typeof rawSpec === 'object' && !Array.isArray(rawSpec)) {
       const specRecord = { ...(rawSpec as Record<string, unknown>) };
+      const profile = data.executionProfile ?? specRecord.executionProfile;
+      if (profile !== undefined) {
+        if (profile !== 'standard' && profile !== 'readonly_fast') throw new ApiError(400, 'Invalid executionProfile');
+        specRecord.executionProfile = profile;
+      }
       Object.assign(specRecord, fullVerifyFlag(defaults?.forceFullVerify, data.forceFullVerify, specRecord.forceFullVerify));
       const topAttachments = validateAttachmentsInput(data.attachments);
       const specAttachments = validateAttachmentsInput(specRecord.attachments);

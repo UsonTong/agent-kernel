@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import type { Route } from '../routing/router.js';
 
 type Role = 'backend' | 'frontend';
-type Roles = Record<Role, Route> & { planner?: Route; council: Route[] };
+type Roles = Record<Role, Route> & { planner?: Route; fast?: Route; council: Route[] };
 
 export interface ModelSettings {
   roles: Roles;
@@ -42,6 +42,7 @@ export function readModelSettings(path: string, plannerFallback?: string): Model
     const override = object(entry);
     const selected = { ...override, ...object(override.roles ?? {}) };
     projectOverrides.set(projectId, {
+      ...(selected.fast === undefined ? {} : { fast: route(selected.fast) }),
       ...(selected.planner === undefined ? {} : { planner: route(selected.planner) }),
       ...(selected.backend === undefined ? {} : { backend: route(selected.backend) }),
       ...(selected.frontend === undefined ? {} : { frontend: route(selected.frontend) }),
@@ -49,6 +50,7 @@ export function readModelSettings(path: string, plannerFallback?: string): Model
     });
   }
   return { roles: { ...(roles.planner === undefined ? {} : { planner: route(roles.planner) }),
+    ...(roles.fast === undefined ? {} : { fast: route(roles.fast) }),
     backend: model(roles.backend), frontend: model(roles.frontend), council: council(roles.council ?? []) }, projectOverrides };
 }
 

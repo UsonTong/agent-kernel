@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import type { AddressInfo } from 'node:net';
 import { ProcessRegistry } from '../control/process-registry.js';
 import type { Ledger } from '../ledger/ledger.js';
+import { IntakeGateway, type IntakeOptions } from '../intake/gateway.js';
 import { PolicyStore } from '../policy/policy.js';
 import type { KernelRuntimeMode } from '../runtime/windows-native.js';
 import type { Scheduler } from '../scheduler/scheduler.js';
@@ -11,7 +12,7 @@ import { createMcpHandler, rpcError } from './mcp.js';
 import { apiError, ApiError, integer, KernelApiService, object, type KernelApiHooks } from './service.js';
 import { EventSocket, rejectUpgrade, upgradeKey } from './websocket.js';
 
-export interface KernelApiOptions extends CompletionEventHubOptions {
+export interface KernelApiOptions extends CompletionEventHubOptions, IntakeOptions {
   ledger: Ledger;
   token: string;
   scheduler?: Scheduler;
@@ -121,7 +122,8 @@ export function createKernelApiServer(options: KernelApiOptions) {
     processRegistry,
     options.runtimeMode,
   );
-  const mcp = createMcpHandler(service);
+  const intake = new IntakeGateway(options.ledger, service, options);
+  const mcp = createMcpHandler(service, intake);
   const server = createServer({ headersTimeout: 15_000, requestTimeout: 15_000, keepAliveTimeout: 5000, maxHeaderSize: 16_384 }, handle);
 
   function authorize(request: IncomingMessage): 401 | 403 | null {
@@ -172,7 +174,21 @@ export function createKernelApiServer(options: KernelApiOptions) {
       else { response.writeHead(result.status); response.end(); }
       return;
     }
+    if (method === 'POST' && path === '/api/intake') {
+      json(response, 202, intake.receive(object(await readBody(request))));
+      return;
+    }
+    const append = method === 'POST' && /^\/api\/intake\/([^/]+)\/append$/.exec(path);
+    if (append) {
+      json(response, 202, intake.receive(object(await readBody(request)), idFromPath(append[1]!)));
+      return;
+    }
     if (method === 'GET') {
+      if (path === '/api/digest') { json(response, 200, intake.digest(query)); return; }
+      if (path === '/api/intake') { json(response, 200, intake.list(query)); return; }
+      if (path === '/api/intake/stream') { intake.stream(response); return; }
+      const thread = /^\/api\/intake\/([^/]+)$/.exec(path);
+      if (thread) { json(response, 200, intake.detail(idFromPath(thread[1]!))); return; }
       const memory = /^\/api\/projects\/([^/]+)\/memory$/.exec(path);
       if (memory) { json(response, 200, service.getProjectMemory(idFromPath(memory[1]!))); return; }
       const projectRules = /^\/api\/projects\/([^/]+)\/rules$/.exec(path);
@@ -337,6 +353,7 @@ export function createKernelApiServer(options: KernelApiOptions) {
       });
     },
     async close(): Promise<void> {
+      intake.close();
       for (const client of sockets) client.close();
       await Promise.all([hub.close(), new Promise<void>((resolve, reject) => {
         if (!server.listening) { resolve(); return; }
