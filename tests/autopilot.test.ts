@@ -2952,3 +2952,22 @@ test('ADR-25 dispatch uses the checked-out warm path and falls back to new-top-l
     assert.equal(orca.starts.find(r => r.taskId === 'cold')!.worktree, 'new-top-level');
   } finally { await pilot.stop(); }
 });
+
+test('ADR-25 queued additions retain the full goal and reach the worker beyond the original brief window', async t => {
+  const f = fixture(t);
+  const { IntakeGateway } = await import('../src/intake/gateway.js');
+  const intake = new IntakeGateway(f.ledger, f.service);
+  const pilot = f.make();
+  try {
+    const text = '修改按钮' + 'a'.repeat(7970);
+    const { thread } = intake.receive({ text, projectId: 'p1' });
+    await waitUntil(() => !!intake.detail(thread.id).thread.linkedTaskId, 'intake admission');
+    const extra = '增加测试' + 'b'.repeat(80) + '仅改一处';
+    const result = intake.receive({ threadId: thread.id, text: extra });
+    const id = result.thread.linkedTaskId!;
+    assert.equal(f.ledger.db.prepare("SELECT json_extract(spec_json,'$.goal') AS goal FROM tasks WHERE id=?")
+      .get(id)?.goal, `[user] ${text}\n[user] ${extra}`);
+    await pass(pilot);
+    assert.ok(f.orca.starts.find(start => start.taskId === id)?.spec?.includes(extra));
+  } finally { intake.close(); await pilot.stop(); }
+});

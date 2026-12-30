@@ -1124,7 +1124,13 @@ export class Autopilot {
   }
 
   private authorizedSpec(task: TaskRow): TaskSpec {
-    const spec = parseTaskSpec(JSON.parse(task.specJson) as JsonValue, task.title);
+    const raw = JSON.parse(task.specJson) as JsonValue;
+    // Keep the full queued conversation in SQLite. Only the intake brief uses the most recent window.
+    if (raw && typeof raw === 'object' && !Array.isArray(raw) && typeof raw.goal === 'string' && raw.goal.length > 8000
+      && this.ledger.db.prepare('SELECT 1 FROM intake_threads WHERE linked_task_id=?').get(task.taskId)) {
+      raw.goal = raw.goal.slice(-8000);
+    }
+    const spec = parseTaskSpec(raw, task.title);
     if (spec.allowedProtectedFiles && !this.state.hasProtectedFileGrant(task.taskId, spec.allowedProtectedFiles)) {
       delete spec.allowedProtectedFiles;
     }

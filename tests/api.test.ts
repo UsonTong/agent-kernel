@@ -1340,3 +1340,139 @@ test('ADR-25 digest filters live SQLite state, caps history and exposes MCP inta
   const instant = await rpc('intake_message', { text: '当前进度？', projectId: 'sample' });
   assert.match((await awaitIntake(port, instant.thread.id, 'done')).thread.summaryMd, /2 项未结任务/);
 });
+
+test('ADR-25 ordinary code keeps ADR-23 routing while explicit risky changes force guarded verification', async t => {
+  const { port, ledger, api } = await fixture(t);
+  new KernelApiService(ledger).registerProject({ id: 'sample', repoPath: process.cwd(), name: '示例', verifyCommand: 'test' });
+  const route = async (text: string) => {
+    const result = await http(port, '/api/intake', { method: 'POST', headers: auth, body: { text, projectId: 'sample' } });
+    const { thread } = await awaitIntake(port, result.body.thread.id, 'running');
+    const spec = JSON.parse(String(ledger.db.prepare('SELECT spec_json FROM tasks WHERE id=?').get(thread.linkedTaskId)?.spec_json));
+    return [thread.lane, spec.workflowMode];
+  };
+  assert.deepEqual(await route('修一下为什么报错'), ['guarded', 'v1_standard']);
+  assert.deepEqual(await route('修改按钮颜色'), ['guarded', 'v1_standard']);
+  api.policyStore.update({ microFast: { enabled: true } });
+  assert.deepEqual(await route('修改按钮颜色'), ['micro_code', 'v1_standard']);
+  for (const word of ['重构','发版','发布','部署','迁移','删除','大改','权限','支付','安全修复','通宵','全量',
+    'refactor','deploy','RELEASE','delete','migrate']) {
+    assert.deepEqual(await route(word + ' 修改一处文案'), ['guarded', 'v2_guarded'], word);
+  }
+});
+
+test('ADR-25 natural questions and unknown requests without a project go to read-only scratch, writes require a project', async t => {
+  const { port, ledger } = await fixture(t);
+  const send = async (text: string, status: string) => {
+    const result = await http(port, '/api/intake', { method: 'POST', headers: auth, body: { text } });
+    return (await awaitIntake(port, result.body.thread.id, status)).thread;
+  };
+  for (const text of ['帮我查一下为什么按钮点不动','看看这个报错怎么回事','总结一下','how to check it','请帮个忙']) {
+    const thread = await send(text, 'running');
+    assert.equal(thread.lane, 'readonly_fast');
+    const row = ledger.db.prepare('SELECT project_id,spec_json FROM tasks WHERE id=?').get(thread.linkedTaskId)!;
+    assert.equal(row.project_id, 'adhoc');
+    assert.equal(JSON.parse(String(row.spec_json)).executionProfile, 'readonly_fast');
+  }
+  assert.equal((await send('看看当前进度', 'done')).lane, 'instant');
+  const write = await send('修一下为什么报错', 'failed');
+  assert.match(write.errorText, /请指定/);
+  assert.equal(write.linkedTaskId, null);
+});
+
+test('ADR-25 follow-ups inherit only a recent same-source project and prefer explicit mentions', async t => {
+  const { port, ledger } = await fixture(t);
+  const service = new KernelApiService(ledger);
+  for (const [id, name] of [['alpha', '示例甲'], ['beta', '示例乙']] as const) {
+    service.registerProject({ id, name, repoPath: process.cwd(), verifyCommand: 'test' });
+  }
+  const send = async (text: string, source = 'desktop', status = 'running') => {
+    const result = await http(port, '/api/intake', { method: 'POST', headers: auth, body: { text, source } });
+    return (await awaitIntake(port, result.body.thread.id, status)).thread;
+  };
+  await send('示例乙 修改按钮');
+  await send('示例甲 修改按钮');
+  await send('示例乙 修改按钮', 'mobile');
+  const follow = await send('把刚才那个再改一下');
+  assert.equal(follow.projectId, 'alpha');
+  assert.equal(ledger.db.prepare('SELECT project_id FROM tasks WHERE id=?').get(follow.linkedTaskId)?.project_id, 'alpha');
+  assert.equal((await send('继续修改示例乙')).projectId, 'beta');
+  assert.equal((await send('看看这个报错怎么回事')).lane, 'readonly_fast');
+  assert.equal((await send('修一下', 'desktop', 'failed')).projectId, null);
+  ledger.db.prepare('UPDATE intake_threads SET updated_at=? WHERE source=?').run(Date.now() - 601_000, 'desktop');
+  assert.equal((await send('继续修改', 'desktop', 'failed')).projectId, null);
+});
+
+test('ADR-25 queued and rework additions are atomic, preserve task settings and never send live signals', async t => {
+  const { port, ledger } = await fixture(t);
+  const post = (body: object, path = '/api/intake') => http(port, path, { method: 'POST', headers: auth, body });
+  const first = await post({ text: '查一下日志', attachments: ['first.log'] });
+  const id = first.body.thread.id;
+  const { thread } = await awaitIntake(port, id, 'running');
+  const task = thread.linkedTaskId;
+  const spec = () => JSON.parse(String(ledger.db.prepare('SELECT spec_json FROM tasks WHERE id=?').get(task)?.spec_json));
+  const initial = spec();
+  const append = '/api/intake/' + id + '/append';
+  const queued = await post({ text: '补充 "a" 与换行\n细节', attachments: ['first.log','next.log'] }, append);
+  assert.equal(queued.status, 202);
+  assert.deepEqual(spec(), { ...initial, goal: initial.goal + '\n[user] 补充 "a" 与换行\n细节', attachments: ['first.log','next.log'] });
+  const state = new TaskStateMachine(ledger);
+  const { fencingToken } = state.claimTask(task, 'owner', 60_000, Date.now());
+  const lease = { ownerId: 'owner', fencingToken };
+  state.transitionTask(task, 'running', lease);
+  state.transitionTask(task, 'rework_queued', lease);
+  const rework = await post({ text: '返工补充', threadId: id, attachments: ['next.log','last.log'] });
+  assert.equal(rework.body.thread.taskStatus, 'rework_queued');
+  const merged = spec();
+  assert.match(merged.goal, /细节\n\[user\] 返工补充$/);
+  assert.deepEqual(merged.attachments, ['first.log','next.log','last.log']);
+  assert.equal(state.listSignals(task).length, 0);
+  ledger.db.exec("CREATE TRIGGER reject_spec BEFORE UPDATE OF spec_json ON tasks BEGIN SELECT RAISE(ABORT,'fixture'); END");
+  assert.equal((await post({ text: 'rollback', attachments: ['reject.log'] }, append)).status, 500);
+  const detail = await awaitIntake(port, id, 'running');
+  assert.equal(detail.messages.length, 3);
+  assert.deepEqual(detail.thread.attachments, merged.attachments);
+  assert.deepEqual(spec(), merged);
+});
+
+test('ADR-25 SSE disables timeouts and streams system notices for rejected and failed live steering', async t => {
+  const { port, ledger, api } = await fixture(t, { hooks: { deliverSteer: async () => { throw new Error('private detail'); } } });
+  const calls: string[] = [];
+  api.server.prependOnceListener('request', (req, res) => {
+    const timeout = req.setTimeout.bind(req);
+    req.setTimeout = ms => { calls.push('request ' + ms); return timeout(ms); };
+    const responseTimeout = res.setTimeout.bind(res);
+    res.setTimeout = ms => { calls.push('response ' + ms); return responseTimeout(ms); };
+    const socket = req.socket;
+    const keepAlive = socket.setKeepAlive.bind(socket);
+    socket.setKeepAlive = enabled => { calls.push('keepAlive ' + enabled); return keepAlive(enabled); };
+    const flush = res.flushHeaders.bind(res);
+    res.flushHeaders = () => { calls.push('flush'); flush(); };
+  });
+  const client = request({ host: 'localhost', family: 4, port, path: '/api/intake/stream', headers: auth });
+  client.end();
+  const [response] = await once(client, 'response');
+  assert.deepEqual(calls, ['request 0','response 0','keepAlive true','flush']);
+  let stream = '';
+  response.setEncoding('utf8').on('data', (chunk: string) => { stream += chunk; });
+  const post = (text: string, threadId?: string) => http(port, '/api/intake', { method: 'POST', headers: auth, body: { text, threadId } });
+  const id = (await post('看看日志')).body.thread.id;
+  const { thread } = await awaitIntake(port, id, 'running');
+  const task = thread.linkedTaskId;
+  await post('排队补充', id);
+  const state = new TaskStateMachine(ledger);
+  const { fencingToken } = state.claimTask(task, 'owner', 60_000, Date.now());
+  const lease = { ownerId: 'owner', fencingToken };
+  t.mock.method(KernelApiService.prototype, 'steerTask', async () => { throw new Error('private detail'); }, { times: 1 });
+  assert.equal((await post('认领补充', id)).status, 202);
+  state.recordExecution(task, { id: 'worker', provider: 'fixture', dispatchId: 'live', status: 'running', startedAt: Date.now() }, lease);
+  state.transitionTask(task, 'running', lease);
+  assert.equal((await post('执行补充', id)).status, 202);
+  const detail = await awaitIntake(port, id, 'running');
+  assert.deepEqual(detail.messages.map((m: { role: string }) => m.role), ['user','user','user','system','user','system']);
+  for (let i = 0; (stream.match(/未能送达/g) ?? []).length < 2 && i < 100; i++) await delay(5);
+  const events = stream.split('\n\n').filter(s => s.startsWith('event: intake.updated\n')).map(s => JSON.parse(s.split('data: ')[1]!));
+  assert.ok(events.some(e => e.message?.content === '排队补充'));
+  assert.equal(events.filter(e => e.message?.role === 'system' && e.message.content.includes('未能送达')).length, 2);
+  assert.doesNotMatch(stream, /private detail/);
+  client.destroy();
+});

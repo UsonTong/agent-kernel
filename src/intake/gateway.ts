@@ -6,7 +6,7 @@ import type { Ledger } from '../ledger/ledger.js';
 import { afterCommit, writeTransaction } from '../ledger/transaction.js';
 import { microEnabled } from '../policy/policy.js';
 import { ADHOC_PROJECT_ID } from '../v2/workflow-modes.js';
-import { classify, identifyProject, type IntakeClassifier, type IntakeLane, type IntakeMessage } from './classifier.js';
+import { classify, identifyProject, requiresGuardedWorkflow, type IntakeClassifier, type IntakeLane, type IntakeMessage } from './classifier.js';
 import { digest, progressReply } from './digest.js';
 
 export interface IntakeOptions {
@@ -62,8 +62,12 @@ export class IntakeGateway {
   }
 
   stream(response: ServerResponse) {
+    response.req?.setTimeout?.(0);
+    response.setTimeout?.(0);
+    response.socket?.setKeepAlive?.(true);
     response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform',
       'X-Accel-Buffering': 'no' });
+    response.flushHeaders?.();
     response.write(': connected\n\n');
     this.streams.add(response);
     const timer = setInterval(() => { if (!response.write(': heartbeat\n\n')) response.end(); }, 15_000);
@@ -143,17 +147,49 @@ export class IntakeGateway {
       const thread = this.thread(id);
       this.publish(thread, previous ? 'updated' : 'created', message);
       const task = thread.linkedTaskId;
-      if (task) {
+      if (task && (thread.taskStatus === 'queued' || thread.taskStatus === 'rework_queued')) {
+        this.appendQueued(task, message);
+      } else if (task) {
         const content = [text, ...attachments].join('\n');
         if (content.length > 16_000) throw new ApiError(400, 'Steer message too long');
         afterCommit(this.db, () => {
-          if (!this.closed) void this.service.steerTask(task, { message: content, mode: 'steer' })
-            .catch(error => this.options.onError?.(error));
+          if (!this.closed) void this.steer(id, task, content).catch(error => this.options.onError?.(error));
         });
       } else {
         afterCommit(this.db, () => this.schedule(id, thread.status === 'received' ? window : 0));
       }
       return { thread, message, coalesced: Boolean(match) };
+    });
+  }
+
+  // The outer intake transaction holds the SQLite writer lock until both updates commit.
+  private appendQueued(taskId: string, message: IntakeMessage) {
+    const row = this.db.prepare(`SELECT spec_json FROM tasks WHERE id=? AND json_type(spec_json)='object'
+      AND status IN ('queued','rework_queued')`).get(taskId);
+    if (!row) throw new ApiError(409, 'Queued task cannot be updated');
+    const spec = JSON.parse(String(row.spec_json)) as Record<string, unknown>;
+    const previous = validateAttachmentsInput(spec.attachments) ?? [];
+    const attachments = validateAttachmentsInput([...new Set([...previous, ...message.attachments])]);
+    if (attachments?.length) spec.attachments = attachments;
+    spec.goal = [spec.goal, `[user] ${message.content}`].filter(Boolean).join('\n');
+    if (spec.workflowMode === 'v1_standard' && requiresGuardedWorkflow(message.content)) spec.workflowMode = 'v2_guarded';
+    this.db.prepare('UPDATE tasks SET spec_json=?,updated_at=? WHERE id=?')
+      .run(JSON.stringify(spec), message.createdAt, taskId);
+  }
+
+  private async steer(threadId: string, taskId: string, content: string) {
+    try {
+      const result = await this.service.steerTask(taskId, { message: content, mode: 'steer' });
+      if (result.action !== 'delivery_failed') return;
+    } catch (error) {
+      this.options.onError?.(error);
+    }
+    if (this.closed) return;
+    writeTransaction(this.db, () => {
+      const now = Date.now();
+      const warning = this.message(threadId, 'system', '补充内容已保存，但未能送达工位。请检查任务状态后重新发送。', 'kernel', now);
+      this.db.prepare('UPDATE intake_threads SET updated_at=? WHERE id=?').run(now, threadId);
+      this.publish(this.thread(threadId), 'updated', warning);
     });
   }
 
@@ -183,6 +219,15 @@ export class IntakeGateway {
     }
   }
 
+  private recentProject(thread: Thread, text: string): string | null {
+    if (!/刚才|上面|上一个|顺便|继续|再改|那个|这个/.test(text)) return null;
+    const row = this.db.prepare(`SELECT i.project_id FROM intake_threads i JOIN projects p ON p.id=i.project_id
+      WHERE i.source=? AND i.id<>? AND i.project_id<>? AND p.status='active' AND i.updated_at>=?
+      ORDER BY i.updated_at DESC,i.rowid DESC LIMIT 1`)
+      .get(thread.source, thread.id, ADHOC_PROJECT_ID, Date.now() - 10 * 60_000);
+    return row ? String(row.project_id) : null;
+  }
+
   private async triage(id: string) {
     writeTransaction(this.db, () => {
       this.db.prepare("UPDATE intake_threads SET status='triaging',updated_at=? WHERE id=?").run(Date.now(), id);
@@ -194,26 +239,28 @@ export class IntakeGateway {
       const text = history.slice(history.map(m => m.role).lastIndexOf('assistant') + 1).map(m => m.content).join('\n');
       const projects = this.db.prepare("SELECT id,name FROM projects WHERE status='active' AND id<>?")
         .all(ADHOC_PROJECT_ID) as { id: string; name: string }[];
-      const projectId = thread.projectId ?? identifyProject(text, projects);
+      const projectId = thread.projectId ?? identifyProject(text, projects) ?? this.recentProject(thread, text);
       const snapshot = this.digest(projectId ? { project: projectId } : {});
       const recentMessages = this.db.prepare(`SELECT thread_id AS threadId,role,substr(content,1,240) AS content
         FROM intake_messages ORDER BY id DESC LIMIT 20`).all() as Pick<IntakeMessage,'threadId'|'role'|'content'>[];
       const micro = microEnabled(this.service.getPolicy(), projectId ?? undefined);
-      let lane = classify(text, micro);
+      const rule = classify(text, micro);
+      let lane = rule;
       if (!lane && this.options.classifier) {
         lane = await this.options.classifier({ text, projectId, history, projects, recentMessages, digest: snapshot })
-          .catch(() => 'guarded' as const);
+          .catch(() => undefined);
       }
       if (this.closed) return;
       // A follow-up may have arrived while classification was in flight.
       if (this.db.prepare('SELECT max(id) AS id FROM intake_messages WHERE thread_id=?').get(id)?.id !== last.id) continue;
+      if (!rule && (!projectId || projectId === ADHOC_PROJECT_ID) && lane !== 'instant') lane = 'readonly_fast';
       if (!lane || (lane === 'micro_code' && !micro)) lane = 'guarded';
-      this.dispatch(thread, history, projectId, lane);
+      this.dispatch(thread, history, projectId, lane, requiresGuardedWorkflow(text));
       return;
     }
   }
 
-  private dispatch(thread: Thread, history: IntakeMessage[], projectId: string | null, lane: IntakeLane) {
+  private dispatch(thread: Thread, history: IntakeMessage[], projectId: string | null, lane: IntakeLane, highRisk: boolean) {
     const id = thread.id;
     writeTransaction(this.db, () => {
       this.db.prepare('UPDATE intake_threads SET lane=?,project_id=? WHERE id=?').run(lane, projectId, id);
@@ -231,7 +278,7 @@ export class IntakeGateway {
       const repo = read && projectId ? this.db.prepare('SELECT repo_path FROM projects WHERE id=?').get(projectId)?.repo_path : null;
       const result = this.service.enqueueTask({
         id: taskId, title: thread.title, projectId: read ? ADHOC_PROJECT_ID : projectId, attachments: thread.attachments,
-        workflowMode: read ? 'v0_direct' : lane === 'micro_code' ? 'v1_standard' : 'v2_guarded',
+        workflowMode: read ? 'v0_direct' : highRisk ? 'v2_guarded' : 'v1_standard',
         spec: { goal, ...(read ? { kind: 'research', executionProfile: 'readonly_fast', ...(repo ? { cwd: repo } : {}) } : {}) },
       });
       // No supersedes are requested, so enqueue and binding share this transaction.
